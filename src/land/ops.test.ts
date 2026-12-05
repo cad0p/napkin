@@ -89,6 +89,18 @@ describe("parseOpsFile", () => {
     expect(all).toContain("op must be one of");
   });
 
+  test("an unknown field is a closed-schema error, not a silent default", () => {
+    const parsed = parseOpsFile(
+      JSON.stringify({
+        version: 1,
+        ops: [
+          { op: "append", path: "a.md", headingg: "Log", text: "- x" },
+        ],
+      }),
+    );
+    expect(parsed.errors.join("\n")).toContain('unknown field "headingg"');
+  });
+
   test("rejects a non-object and invalid JSON", () => {
     expect(parseOpsFile("[]").errors[0]).toMatch(/JSON object/);
     expect(parseOpsFile("{").errors[0]).toMatch(/not JSON/);

@@ -104,6 +104,14 @@ export interface ApplyOptions {
 }
 
 const NOTE_EXTENSION = /\.md$/i;
+
+/** The closed field set of each op: anything else is a model typo. */
+const OP_FIELDS: Readonly<Record<string, ReadonlySet<string>>> = {
+  create: new Set(["op", "path", "template", "frontmatter", "body"]),
+  append: new Set(["op", "path", "heading", "text"]),
+  replace: new Set(["op", "path", "old", "new"]),
+  daily: new Set(["op", "namespace", "text", "heading", "date"]),
+};
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 
 /** An error message for a malformed ops file, or undefined when it is valid. */
@@ -236,6 +244,10 @@ export function parseOpsFile(raw: string): OpsParseResult {
     return { errors };
   }
   const ops: LandOp[] = [];
+  const topLevel = new Set(["version", "summary", "ops"]);
+  for (const key of Object.keys(parsed)) {
+    if (!topLevel.has(key)) errors.push(`unknown field "${key}"`);
+  }
   rawOps.forEach((entry, index) => {
     const at = `ops[${index}]`;
     if (!isPlainObject(entry)) {
@@ -243,6 +255,16 @@ export function parseOpsFile(raw: string): OpsParseResult {
       return;
     }
     const kind = entry.op;
+    // Closed schema: a typo (headingg) must fail here, not silently write
+    // to the wrong section of a note.
+    const allowed = OP_FIELDS[String(kind)];
+    if (allowed !== undefined) {
+      for (const key of Object.keys(entry)) {
+        if (!allowed.has(key)) {
+          errors.push(`${at}: unknown field "${key}" for ${String(kind)}`);
+        }
+      }
+    }
     if (kind === "create") {
       const path = stringField(entry, "path", errors, true);
       const template = stringField(entry, "template", errors, false);
@@ -484,7 +506,8 @@ function mergeFrontmatter(
     const kept: string[] = [];
     let skip = false;
     for (const line of lines) {
-      if (skip && /^[ \t]/.test(line)) continue;
+      // Block values continue with indentation or an indentless "- " list.
+      if (skip && (/^[ \t]/.test(line) || /^- /.test(line))) continue;
       skip = false;
       const key = /^([A-Za-z0-9_-]+):/.exec(line)?.[1];
       if (key !== undefined && keys.has(key)) {

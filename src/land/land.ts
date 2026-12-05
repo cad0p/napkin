@@ -1040,6 +1040,14 @@ export function continueOptions(options: LandOptions): LandOptions {
       `the state file was written for ${state.origin}/${state.defaultBranch}, not ${options.origin}/${options.defaultBranch}; pass the same --origin and --default-branch`,
     );
   }
+  // The boundary advances the next run's window: a bare --continue with
+  // neither the wrapper's env nor the flag is refused rather than landing a
+  // commit (b) that re-reads the same delta.
+  if (state.through !== undefined && options.through === undefined) {
+    throw new LandError(
+      `this run pinned the boundary "${state.through}"; pass --through ${state.through} (the printed command does)`,
+    );
+  }
   const run = options.run ?? state.run;
   const summary = options.summary ?? state.summary;
   const label = options.label ?? state.label;
