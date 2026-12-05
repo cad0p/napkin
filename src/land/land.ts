@@ -352,10 +352,18 @@ function isInside(root: string, candidate: string): boolean {
   return candidate === root || candidate.startsWith(root + path.sep);
 }
 
+/** True when a value holds a C0 control (\x1e/\x1f split a log record). */
+function hasControlCharacter(value: string): boolean {
+  for (const character of value) {
+    const code = character.codePointAt(0) ?? 0;
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
 /** A state-derived value that becomes a commit message must stay one line. */
 function requireSingleLine(value: string, name: string): void {
-  // C0 controls (\x1e/\x1f included) would split a log record or a trailer.
-  if (/[\x00-\x1f\x7f]/.test(value)) {
+  if (hasControlCharacter(value)) {
     throw new LandError(`${name} in the state file holds a control character`);
   }
 }
