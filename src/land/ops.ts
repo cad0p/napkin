@@ -636,8 +636,14 @@ export function applyOps(
       const count = countOccurrences(current, op.old);
       if (count === 0) {
         // The push may have landed and the reply was lost: a replacement
-        // whose `new` already sits in the note is done, not missing.
-        if (op.new.length > 0 && countOccurrences(current, op.new) > 0) {
+        // whose `new` already sits in the untouched note is done, not
+        // missing. If an earlier op in this list changed the note, a `new`
+        // that merely appears somewhere is not proof: report the anchor.
+        if (
+          op.new.length > 0 &&
+          countOccurrences(current, op.new) > 0 &&
+          current === base.get(path)
+        ) {
           applied.push({
             index,
             op: "replace",

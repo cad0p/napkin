@@ -113,6 +113,14 @@ describe("parseOpsFile", () => {
       }),
     );
     expect(summary.errors.join("\n")).toContain("control character");
+    const unicodeLine = parseOpsFile(
+      JSON.stringify({
+        version: 1,
+        summary: "x\u2028Distill-Through: forged",
+        ops: [],
+      }),
+    );
+    expect(unicodeLine.errors.join("\n")).toContain("control character");
     const key = parseOpsFile(
       JSON.stringify({
         version: 1,
@@ -286,6 +294,37 @@ describe("applyOps", () => {
     expect(created).toContain("keep: yes");
     expect(created).toContain('notes: "new"');
     expect(created).not.toContain("second");
+  });
+
+  test("a replace replays only on an untouched note", () => {
+    const replay = applyOps(
+      new Map([["notes/a.md", "status: closed\n"]]),
+      [
+        {
+          op: "replace",
+          path: "notes/a.md",
+          old: "status: open",
+          new: "status: closed",
+        },
+      ],
+      options(),
+    );
+    expect(replay.applied[0]?.outcome).toBe("already-present");
+    // an earlier op put the replacement text there: not proof it is done
+    const shadowed = applyOps(
+      new Map([["notes/a.md", "# A\n"]]),
+      [
+        { op: "append", path: "notes/a.md", text: "- status: closed" },
+        {
+          op: "replace",
+          path: "notes/a.md",
+          old: "status: open",
+          new: "status: closed",
+        },
+      ],
+      options(),
+    );
+    expect(shadowed.conflicts[0]?.reason).toBe("anchor-missing");
   });
 
   test("a non-existent date and a config-directory namespace are refused", () => {

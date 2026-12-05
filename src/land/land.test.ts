@@ -268,6 +268,46 @@ describe("commit (a): the whole checkout", () => {
   });
 });
 
+describe("a vault whose content root is .napkin", () => {
+  test("carries a dirty note inside .napkin and lands the op", () => {
+    const w = world();
+    git(w.checkout, "mv", "notes", ".napkin/notes");
+    git(w.checkout, "mv", "Templates", ".napkin/Templates");
+    write(
+      w.checkout,
+      ".napkin/config.json",
+      JSON.stringify({
+        vault: { root: "." },
+        daily: { folder: "daily", format: "YYYY-MM-DD" },
+        templates: { folder: "Templates" },
+      }),
+    );
+    git(w.checkout, "add", "-A");
+    git(w.checkout, "commit", "-q", "-m", "inside layout");
+    git(w.checkout, "push", "-q", "origin", "main");
+    const inside = landPaths(
+      path.join(w.checkout, ".napkin"),
+      path.join(w.checkout, ".napkin"),
+    );
+    expect(inside.prefix).toBe(".napkin/");
+    write(w.checkout, ".napkin/notes/new.md", "# New\nsession note\n");
+    writeOps(w, appendOps("notes/a.md", "- inside layout op"));
+    const status = landStatus({ ...options(w), ...inside });
+    expect(status.carry.map((file) => file.path)).toContain(
+      ".napkin/notes/new.md",
+    );
+    const result = landIt(w, { ...inside });
+    expect(result.status).toBe("landed");
+    expect(show(w.origin as string, "main", ".napkin/notes/new.md")).toContain(
+      "session note",
+    );
+    expect(show(w.origin as string, "main", ".napkin/notes/a.md")).toContain(
+      "- inside layout op",
+    );
+    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+  });
+});
+
 describe("commit (a): deletions and scratch", () => {
   test("a deletion stays dirty and is never carried", () => {
     const w = world();
@@ -536,6 +576,10 @@ describe("a moved origin", () => {
     expect(blocked).toBeDefined();
     expect(blocked?.conflicts[0]?.path).toBe("notes/a.md");
     expect(blocked?.conflicts[0]?.reason).toBe("merge");
+    // the instruction names the real resolution file, not a vault-root note
+    expect(blocked?.conflicts[0]?.detail).toContain(
+      path.join(w.scratch, "land/conflicts/notes/a.md.resolved"),
+    );
     const hunks = fs.readFileSync(
       path.join(w.scratch, "land/conflicts/notes/a.md.hunks"),
       "utf-8",
@@ -1070,6 +1114,61 @@ describe("the CLI", () => {
     expect(() =>
       continueOptions({ ...options(w), through: undefined }),
     ).toThrow(/pinned the boundary/);
+    // a re-conflict without the refused digest is not trusted
+    const restamped = {
+      ...state,
+      conflicts: state.conflicts.map((conflict: Record<string, unknown>) => ({
+        ...conflict,
+        reason: "base-moved",
+        refusedSha: undefined,
+      })),
+    };
+    fs.writeFileSync(stateFile, JSON.stringify(restamped));
+    expect(() => continueOptions(options(w))).toThrow(
+      /refused resolution digest/,
+    );
+    // and a resumed run may not rename itself
+    fs.writeFileSync(stateFile, JSON.stringify(state));
+    expect(() => continueOptions({ ...options(w), run: "other-run" })).toThrow(
+      /names run/,
+    );
+  });
+
+  test("--json on a conflict prints only the payload", async () => {
+    const w = world();
+    const other = session(w, "session-other");
+    write(other, "notes/a.md", "# A\nalpha line\nbeta line, upstream\n");
+    pushFrom(w, other, "upstream");
+    write(w.checkout, "notes/a.md", "# A\nalpha line\nbeta line, local\n");
+    writeOps(w, appendOps("notes/b.md", "- json conflict"));
+    const logs: string[] = [];
+    const original = console.log;
+    const originalExit = process.exit;
+    console.log = (...args: unknown[]) => logs.push(args.map(String).join(" "));
+    let code: number | undefined;
+    (process as unknown as Record<string, unknown>).exit = (value: number) => {
+      code = value;
+      throw new Error("exit");
+    };
+    try {
+      await land({
+        json: true,
+        vault: w.checkout,
+        ops: w.ops,
+        scratch: w.scratch,
+        run: "run-json-conflict",
+        "skip-recent-seconds": "0",
+      } as never);
+    } catch {
+      // the stubbed exit throws
+    } finally {
+      console.log = original;
+      process.exit = originalExit;
+    }
+    expect(code).toBe(13);
+    const payload = JSON.parse(logs.join("\n"));
+    expect(payload.status).toBe("conflict");
+    expect(payload.next).toContain("--continue");
   });
 
   test("refuses trailer newlines and option-shaped refs", async () => {
@@ -1103,11 +1202,12 @@ describe("the CLI", () => {
       await attempt({ run: "run-1", origin: "--force" });
       await attempt({ run: "run-1", "default-branch": "-x" });
       await attempt({ run: "" });
+      await attempt({ run: "run-1\u2028Distill-Through: forged" });
     } finally {
       console.error = originalError;
       process.exit = originalExit;
     }
-    expect(codes).toEqual([2, 2, 2, 2]);
+    expect(codes).toEqual([2, 2, 2, 2, 2]);
     expect(messages.join("\n")).toContain(
       "--run must not hold a control character",
     );

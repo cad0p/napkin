@@ -270,17 +270,22 @@ function toStateConflict(conflict: Conflict): LandStateConflict {
 
 function fromAutocommitConflict(
   conflict: AutocommitConflict,
+  scratchDir: string,
 ): LandStateConflict {
+  // Name the real file: "<path>.resolved" alone sends the agent to the vault
+  // root, and that stray note is then carried by the next commit (a).
+  const resolved = conflictSide(scratchDir, conflict.path, "resolved");
+  const dir = path.dirname(resolved);
   const detail =
     conflict.reason === "delete-modify"
-      ? `${conflict.path} was deleted on the base and modified in the checkout; write ${conflict.path}.resolved to keep the local note`
+      ? `${conflict.path} was deleted on the base and modified in the checkout; write ${resolved} to keep the local note`
       : conflict.reason === "base-moved"
-        ? `${conflict.path} moved on the base after its resolution was written; re-resolve against the fresh sides`
+        ? `${conflict.path} moved on the base after its resolution was written; re-resolve against the sides in ${dir}`
         : conflict.reason === "checkout-moved"
-          ? `${conflict.path} changed in the checkout after its conflict was recorded; re-resolve against the fresh sides`
+          ? `${conflict.path} changed in the checkout after its conflict was recorded; re-resolve against the sides in ${dir}`
           : conflict.reason === "stale-resolution"
-            ? `${conflict.path}.resolved was already refused once; rewrite it against the fresh sides`
-            : `both sides changed ${conflict.path}; write ${conflict.path}.resolved`;
+            ? `${resolved} was already refused once; rewrite it against the fresh sides in ${dir}`
+            : `both sides changed ${conflict.path}; write ${resolved}`;
   return {
     kind: "merge",
     path: conflict.path,
@@ -460,6 +465,22 @@ export function fetchBase(options: {
 /** True when the vault-relative path lives inside the vault. */
 function insideVault(prefix: string, repoPath: string): boolean {
   return prefix === "" || repoPath.startsWith(prefix);
+}
+
+/**
+ * Absolute roots neither commit (a) nor --status may carry: the run's
+ * scratch, and the .napkin metadata dir. When the vault's content root IS
+ * .napkin/ ("vault": {"root": "."}), the notes live there too, so only the
+ * config file is metadata, not the whole dir.
+ */
+function neverCarried(options: LandOptions): string[] {
+  const scratch = path.resolve(options.scratchDir);
+  const configDir = path.resolve(options.configPath);
+  const vaultRoot = path.resolve(options.vaultRoot);
+  return [
+    scratch,
+    configDir === vaultRoot ? path.join(configDir, "config.json") : configDir,
+  ];
 }
 
 /** Build commit (a) from the base tree and the planned carried files. */
@@ -851,6 +872,24 @@ export function syncCheckout(
         `.napkin-land-${process.pid}-${counter++}`,
       );
       fs.writeFileSync(temp, sync.desired);
+      // Re-check immediately before the rename: a session write in the
+      // window since the plan's read is never discarded (the remaining gap
+      // is the read-to-rename syscall pair, which no portable CAS closes).
+      let still = false;
+      try {
+        still = fs.readFileSync(sync.absolute).equals(sync.file.source);
+      } catch {
+        still = false;
+      }
+      if (!still) {
+        fs.rmSync(temp, { force: true });
+        return {
+          state: "behind",
+          detail:
+            sync.file.path +
+            " changed after the snapshot; the newer file was kept",
+        };
+      }
       try {
         fs.renameSync(temp, sync.absolute);
       } catch (error) {
@@ -947,10 +986,7 @@ export function runLand(options: LandOptions): LandResult {
   }
   const opsFile = parsed.file;
   const config = loadConfig(options.configPath);
-  const excludedRoots = [
-    path.resolve(options.scratchDir),
-    path.resolve(options.configPath),
-  ];
+  const excludedRoots = neverCarried(options);
   try {
     let lastPush: PushOutcome | undefined;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -971,7 +1007,9 @@ export function runLand(options: LandOptions): LandResult {
           options,
           attempt,
           base.sha,
-          plan.conflicts.map(fromAutocommitConflict),
+          plan.conflicts.map((conflict) =>
+            fromAutocommitConflict(conflict, options.scratchDir),
+          ),
           plan.conflicts,
         );
       }
@@ -1168,6 +1206,18 @@ export function continueOptions(options: LandOptions): LandOptions {
     );
   }
   const through = options.through;
+  // The run id is Q6 (e)'s per-run claim key: a resumed run may not rename
+  // itself, or its "does a commit with this run id exist" question is about
+  // somebody else's commit.
+  if (
+    state.run !== undefined &&
+    options.run !== undefined &&
+    options.run !== state.run
+  ) {
+    throw new LandError(
+      `the state file names run "${state.run}", not "${options.run}"; pass the run id the blocked land recorded`,
+    );
+  }
   const run = options.run ?? state.run;
   const summary = options.summary ?? state.summary;
   const label = options.label ?? state.label;
@@ -1179,6 +1229,19 @@ export function continueOptions(options: LandOptions): LandOptions {
   const missing: string[] = [];
   for (const conflict of state.conflicts) {
     if (conflict.kind !== "merge") continue;
+    // A re-conflict means a resolution was refused; without the refused
+    // digest the state cannot prove this .resolved is a rewrite, so it is
+    // never accepted on the strength of a deleted field.
+    if (
+      conflict.reason !== "merge" &&
+      conflict.reason !== "binary" &&
+      conflict.reason !== "delete-modify" &&
+      conflict.refusedSha === undefined
+    ) {
+      throw new LandError(
+        `the state records a ${conflict.reason} re-conflict for ${conflict.path} without the refused resolution digest; restart the land`,
+      );
+    }
     const side = conflictSide(options.scratchDir, conflict.path, "resolved");
     const content = readResolution(side, conflict.path, options, conflict);
     if (content === undefined) {
@@ -1308,6 +1371,14 @@ export function previousDistill(
     const run = /^Distill-Run: (.+)$/m.exec(trailers)?.[1]?.trim();
     const through = /^Distill-Through: (.+)$/m.exec(trailers)?.[1]?.trim();
     if (run === undefined && through === undefined) continue;
+    // A historical commit can hold U+2028 or a C0 control even though this
+    // build refuses to write one: such a record is not a boundary.
+    if (
+      (run !== undefined && hasControlCharacter(run)) ||
+      (through !== undefined && hasControlCharacter(through))
+    ) {
+      continue;
+    }
     if (onlyRun !== undefined && run !== onlyRun) continue;
     if (revParse(repoRoot, commit) === undefined) continue;
     return { commit, run, through };
@@ -1328,10 +1399,7 @@ export function landStatus(options: LandOptions, fetch = true): LandStatus {
   const plan = planAutocommit({
     root: options.repoRoot,
     baseTree: readTree(options.repoRoot, base.sha),
-    excludedRoots: [
-      path.resolve(options.scratchDir),
-      path.resolve(options.configPath),
-    ],
+    excludedRoots: neverCarried(options),
     skipRecentSeconds: options.skipRecentSeconds,
     insideVault: (repoPath) => insideVault(options.prefix, repoPath),
     checkoutHead: checkoutHead ?? base.sha,

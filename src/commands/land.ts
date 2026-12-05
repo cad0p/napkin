@@ -445,12 +445,15 @@ export async function land(opts: LandCommandOptions): Promise<void> {
   } catch (e) {
     if (e instanceof LandConflictError) {
       if (opts.json) {
+        // Exclusive: a human nextStep on stdout after the payload makes
+        // stdout unparseable for the child that reads it.
         jsonOutput({
           status: "conflict",
           conflicts: e.conflicts,
           state: e.state,
           next: continueCommand(e.state),
         });
+        process.exit(EXIT_CONFLICT);
       }
       error(`land blocked: ${e.conflicts.length} conflict(s)`);
       for (const conflict of e.conflicts) {
