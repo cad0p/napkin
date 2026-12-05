@@ -809,6 +809,30 @@ function blockOnConflicts(
   for (const conflict of autocommit) {
     writeConflictSides(options.scratchDir, conflict);
   }
+  // A fresh land under the same run rewrites this file. Carry forward the
+  // refused digest for a .resolved that is still byte-identical to the one a
+  // previous conflict refused: otherwise a new conflict resets the "refused
+  // until rewritten" gate and an unchanged resolution lands stale.
+  const previous =
+    options.run === undefined ? undefined : readState(options, options.run);
+  for (const conflict of conflicts) {
+    if (conflict.kind !== "merge" || previous === undefined) continue;
+    const prior = previous.conflicts.find(
+      (entry) =>
+        entry.kind === "merge" &&
+        entry.path === conflict.path &&
+        entry.refusedSha !== undefined,
+    );
+    if (prior?.refusedSha === undefined) continue;
+    try {
+      const side = conflictSide(options.scratchDir, conflict.path, "resolved");
+      if (digest(fs.readFileSync(side)) === prior.refusedSha) {
+        conflict.refusedSha = prior.refusedSha;
+      }
+    } catch {
+      // no resolution written yet: nothing to carry
+    }
+  }
   const state: LandState = {
     version: 1,
     phase: "conflict",

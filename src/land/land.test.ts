@@ -770,6 +770,52 @@ describe("a moved origin", () => {
     expect(landed).not.toContain("resolved one");
   });
 
+  test("a fresh land under the same run cannot reset a refused resolution", () => {
+    const w = world();
+    const other = session(w, "session-other");
+    write(other, "notes/a.md", "# A\nalpha line\nbeta line, upstream one\n");
+    pushFrom(w, other, "upstream one");
+    write(w.checkout, "notes/a.md", "# A\nalpha line\nbeta line, local\n");
+    writeOps(w, appendOps("notes/b.md", "- after the reset"));
+    expect(() => landIt(w)).toThrow(LandConflictError);
+    write(
+      w.scratch,
+      "land/conflicts/notes/a.md.resolved",
+      "# A\nalpha line\nbeta line, resolved one\n",
+    );
+    write(other, "notes/a.md", "# A\nalpha line\nbeta line, upstream two\n");
+    pushFrom(w, other, "upstream two");
+    expect(() => landIt(w, continueOptions(options(w)))).toThrow(
+      LandConflictError,
+    );
+    const baseMoved = readState(options(w), "run-1");
+    expect(baseMoved?.conflicts[0]?.reason).toBe("base-moved");
+    expect(baseMoved?.conflicts[0]?.refusedSha).toBeDefined();
+    // a plain land (not --continue) under the same run rebuilds the state;
+    // the unchanged resolution must still be refused
+    expect(() => landIt(w)).toThrow(LandConflictError);
+    const fresh = readState(options(w), "run-1");
+    expect(fresh?.conflicts[0]?.refusedSha).toBe(
+      baseMoved?.conflicts[0]?.refusedSha,
+    );
+    expect(() => landIt(w, continueOptions(options(w)))).toThrow(
+      LandConflictError,
+    );
+    expect(readState(options(w), "run-1")?.conflicts[0]?.reason).toBe(
+      "stale-resolution",
+    );
+    write(
+      w.scratch,
+      "land/conflicts/notes/a.md.resolved",
+      "# A\nalpha line\nbeta line, upstream two\nbeta line, resolved two\n",
+    );
+    const resumed = landIt(w, continueOptions(options(w)));
+    expect(resumed.status).toBe("landed");
+    expect(show(w.origin as string, "main", "notes/a.md")).toContain(
+      "upstream two",
+    );
+  });
+
   test("an op cannot rewrite a symlink entry", () => {
     const w = world();
     const other = session(w, "session-other");
