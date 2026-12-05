@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -64,6 +65,8 @@ export interface LandPaths {
   repoRoot: string;
   /** The vault root inside the checkout, "" or "sub/" (slash-terminated). */
   prefix: string;
+  /** Absolute path of the shared git dir; the private land state lives here. */
+  commonDir: string;
 }
 
 export interface LandOptions extends LandPaths {
@@ -121,6 +124,8 @@ export interface LandStateConflict {
   theirsSha?: string;
   /** A resolution digest that was refused: the same bytes are not fresh. */
   refusedSha?: string;
+  /** Content digests of the .base/.ours/.theirs files the agent reads. */
+  sideSha?: { base?: string; ours?: string; theirs?: string };
 }
 
 export interface LandState {
@@ -128,6 +133,9 @@ export interface LandState {
   phase: "conflict" | "landed";
   ops: string;
   scratch: string;
+  /** The checkout and vault geometry the run was written for. */
+  repoRoot: string;
+  prefix: string;
   run?: string;
   through?: string;
   summary?: string;
@@ -165,6 +173,7 @@ export class LandError extends Error {
 }
 
 const LAND_DIR = "land";
+const PRIVATE_DIR = "napkin-land";
 const STATE_FILE = "state.json";
 const CONFLICTS_DIR = "conflicts";
 const MAX_ATTEMPTS = 5;
@@ -173,12 +182,32 @@ export function landDir(scratchDir: string): string {
   return path.join(scratchDir, LAND_DIR);
 }
 
-export function statePath(scratchDir: string): string {
-  return path.join(landDir(scratchDir), STATE_FILE);
-}
-
 export function conflictsDir(scratchDir: string): string {
   return path.join(landDir(scratchDir), CONFLICTS_DIR);
+}
+
+/**
+ * Where land keeps the facts it trusts: base, run, boundary, origin,
+ * branch, attempt, the conflict list and its side pins. This is under the
+ * git common dir, which the #171 fence refuses to write in every mode (a
+ * `.git` segment is refused before a path is considered, and in ops mode
+ * the child may run only `napkin`). The child-writable scratch keeps only
+ * the conflict sides it reads and the `.resolved` files it writes.
+ */
+export function landStateDir(
+  paths: { commonDir: string },
+  run: string,
+): string {
+  const hash = createHash("sha256").update(run).digest("hex").slice(0, 16);
+  const safe = run.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 40) || "run";
+  return path.join(paths.commonDir, PRIVATE_DIR, `${safe}-${hash}`);
+}
+
+export function landStatePath(
+  paths: { commonDir: string },
+  run: string,
+): string {
+  return path.join(landStateDir(paths, run), STATE_FILE);
 }
 
 /** Resolve the vault-in-checkout geometry from the vault root. */
@@ -187,7 +216,13 @@ export function landPaths(vaultRoot: string, configPath: string): LandPaths {
   const relative = path.relative(repo.root, vaultRoot);
   const prefix =
     relative === "" ? "" : `${relative.split(path.sep).join("/")}/`;
-  return { vaultRoot, configPath, repoRoot: repo.root, prefix };
+  return {
+    vaultRoot,
+    configPath,
+    repoRoot: repo.root,
+    prefix,
+    commonDir: repo.commonDir,
+  };
 }
 
 /**
@@ -295,24 +330,45 @@ function fromAutocommitConflict(
     baseSha: conflict.oursSha,
     theirsSha: conflict.theirsSha,
     refusedSha: conflict.refusedSha,
+    // The exact bytes written to .base/.ours/.theirs: a resolution is only
+    // read against the sides this land recorded, never altered ones.
+    sideSha: {
+      base: digest(conflict.base),
+      ours: digest(conflict.ours),
+      theirs: digest(conflict.theirs),
+    },
   };
 }
 
-function writeState(state: LandState): void {
-  const file = statePath(state.scratch);
+function digest(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function writeState(paths: LandPaths, state: LandState): void {
+  const run = state.run;
+  if (run === undefined || run.trim().length === 0) {
+    throw new LandError("a land that writes state needs a run id");
+  }
+  const file = landStatePath(paths, run);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const temp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(temp, `${JSON.stringify(state, null, 2)}\n`);
   fs.renameSync(temp, file);
 }
 
-/** A shape check: `--continue` acts on this file, so it is untrusted JSON. */
+/**
+ * A shape check for the private file. The child cannot write it, so this
+ * guards corruption, not a hostile author: a corrupt file is treated as
+ * absent (fail closed), never as a partial state.
+ */
 function isLandState(value: unknown): value is LandState {
   if (typeof value !== "object" || value === null) return false;
   const state = value as Record<string, unknown>;
   const strings = [
     "ops",
     "scratch",
+    "repoRoot",
+    "prefix",
     "label",
     "origin",
     "defaultBranch",
@@ -343,14 +399,26 @@ function isLandState(value: unknown): value is LandState {
       typeof entry.detail === "string" &&
       (entry.baseSha === undefined || typeof entry.baseSha === "string") &&
       (entry.theirsSha === undefined || typeof entry.theirsSha === "string") &&
-      (entry.refusedSha === undefined || typeof entry.refusedSha === "string")
+      (entry.refusedSha === undefined ||
+        typeof entry.refusedSha === "string") &&
+      (entry.sideSha === undefined ||
+        (typeof entry.sideSha === "object" &&
+          entry.sideSha !== null &&
+          ["base", "ours", "theirs"].every((side) => {
+            const value = (entry.sideSha as Record<string, unknown>)[side];
+            return value === undefined || typeof value === "string";
+          })))
     );
   });
 }
 
-export function readState(scratchDir: string): LandState | undefined {
+/** Read the private state for one run; an absent or corrupt file is undefined. */
+export function readState(
+  paths: { commonDir: string },
+  run: string,
+): LandState | undefined {
   try {
-    const raw = fs.readFileSync(statePath(scratchDir), "utf-8");
+    const raw = fs.readFileSync(landStatePath(paths, run), "utf-8");
     const parsed: unknown = JSON.parse(raw);
     return isLandState(parsed) ? parsed : undefined;
   } catch {
@@ -746,6 +814,8 @@ function blockOnConflicts(
     phase: "conflict",
     ops: options.opsPath,
     scratch: options.scratchDir,
+    repoRoot: options.repoRoot,
+    prefix: options.prefix,
     run: options.run,
     through: options.through,
     summary: options.summary,
@@ -758,7 +828,7 @@ function blockOnConflicts(
     conflicts,
     at: new Date().toISOString(),
   };
-  writeState(state);
+  writeState(options, state);
   throw new LandConflictError(state);
 }
 
@@ -1103,11 +1173,13 @@ export function runLand(options: LandOptions): LandResult {
             `land gave up after ${maxAttempts} attempts: ${lastPush.stderr}`,
           );
         }
-        writeState({
+        writeState(options, {
           version: 1,
           phase: "landed",
           ops: options.opsPath,
           scratch: options.scratchDir,
+          repoRoot: options.repoRoot,
+          prefix: options.prefix,
           run: options.run,
           through: options.through,
           summary: options.summary,
@@ -1148,21 +1220,53 @@ export function runLand(options: LandOptions): LandResult {
   }
 }
 
-/** Resolve --continue: read the state and the merge resolutions. */
+/**
+ * Resolve --continue from the private state and the scratch resolutions.
+ *
+ * The run id names the private file under the git common dir; every fact
+ * that decides a commit (boundary, origin, branch, base, attempt, the
+ * conflict list and its side pins) is read from there. The scratch supplies
+ * only the `.resolved` bytes the agent wrote, each checked against the
+ * pinned sides.
+ */
 export function continueOptions(options: LandOptions): LandOptions {
-  const state = readState(options.scratchDir);
-  if (state === undefined || state.phase !== "conflict") {
+  const run = options.run;
+  if (run === undefined || run.trim().length === 0) {
     throw new LandError(
-      `no blocked land in ${statePath(options.scratchDir)}; nothing to continue`,
+      "the run id is required to resume a land; the printed command carries --run <id>",
     );
   }
-  // The state file lives in the run's scratch, which the fenced child can
-  // write: it may not retarget the scratch, the ops file, the remote or the
-  // branch. Only the run's identity (run id, summary, label) is advisory.
+  const stateFile = landStatePath(options, run);
+  const state = readState(options, run);
+  if (state === undefined) {
+    throw new LandError(
+      `no private land state at ${stateFile} for run "${run}"; a land whose .git state was removed cannot be resumed — restart the land`,
+    );
+  }
+  if (state.phase !== "conflict") {
+    throw new LandError(
+      `the private land state at ${stateFile} is "${state.phase}", not a conflict; nothing to continue`,
+    );
+  }
+  if (state.run !== run) {
+    throw new LandError(
+      `the private land state at ${stateFile} names run "${state.run ?? "-"}", not "${run}"`,
+    );
+  }
+  if (
+    path.resolve(state.repoRoot) !== path.resolve(options.repoRoot) ||
+    state.prefix !== options.prefix
+  ) {
+    throw new LandError(
+      `the private state was written for ${state.repoRoot} (prefix "${state.prefix}"), not ${options.repoRoot} (prefix "${options.prefix}"); refusing`,
+    );
+  }
+  // The scratch holds the sides and the resolutions, so it must be the one
+  // the blocked land recorded; the value itself is land's, not the child's.
   const stateScratch = path.resolve(state.scratch);
   if (stateScratch !== path.resolve(options.scratchDir)) {
     throw new LandError(
-      `the state file names a different scratch dir (${state.scratch}); refusing to resolve from it`,
+      `the private state names scratch ${state.scratch}, not ${options.scratchDir}; pass the scratch the blocked land used`,
     );
   }
   const stateOps = path.resolve(state.ops);
@@ -1170,12 +1274,7 @@ export function continueOptions(options: LandOptions): LandOptions {
     options.opsPath.length > 0 ? path.resolve(options.opsPath) : undefined;
   if (cliOps !== undefined && cliOps !== stateOps) {
     throw new LandError(
-      `the state file names a different ops file (${state.ops}) than --ops; refusing`,
-    );
-  }
-  if (cliOps === undefined && !isInside(stateScratch, stateOps)) {
-    throw new LandError(
-      `the state file names an ops file outside the scratch (${state.ops}); refusing`,
+      `the private state names ops ${state.ops}, not ${options.opsPath}; refusing`,
     );
   }
   if (
@@ -1183,17 +1282,7 @@ export function continueOptions(options: LandOptions): LandOptions {
     state.defaultBranch !== options.defaultBranch
   ) {
     throw new LandError(
-      `the state file was written for ${state.origin}/${state.defaultBranch}, not ${options.origin}/${options.defaultBranch}; pass the same --origin and --default-branch`,
-    );
-  }
-  // The boundary advances the next run's window, so it is never taken from
-  // the state file: the scratch is the fenced child's writable surface, and
-  // a state-only boundary would let it forge the trailer a bare --continue
-  // carries. The printed command and the wrapper's environment both supply
-  // it; either must match what the blocked run pinned.
-  if (state.through !== undefined && options.through === undefined) {
-    throw new LandError(
-      `this run pinned the boundary "${state.through}"; pass --through ${shellWord(state.through)} (the printed command does)`,
+      `the private state was written for ${state.origin}/${state.defaultBranch}, not ${options.origin}/${options.defaultBranch}; pass the same --origin and --default-branch`,
     );
   }
   if (
@@ -1205,23 +1294,12 @@ export function continueOptions(options: LandOptions): LandOptions {
       `this run pinned the boundary "${state.through}", not "${options.through}"; pass --through ${shellWord(state.through)}`,
     );
   }
-  const through = options.through;
-  // The run id is Q6 (e)'s per-run claim key: a resumed run may not rename
-  // itself, or its "does a commit with this run id exist" question is about
-  // somebody else's commit.
-  if (
-    state.run !== undefined &&
-    options.run !== undefined &&
-    options.run !== state.run
-  ) {
-    throw new LandError(
-      `the state file names run "${state.run}", not "${options.run}"; pass the run id the blocked land recorded`,
-    );
-  }
-  const run = options.run ?? state.run;
+  // The boundary lives in the private state now: a bare --continue restores
+  // it, and the child-writable scratch can never supply or alter one.
+  const through = state.through ?? options.through;
   const summary = options.summary ?? state.summary;
   const label = options.label ?? state.label;
-  if (run !== undefined) requireSingleLine(run, "run");
+  requireSingleLine(run, "run");
   if (summary !== undefined) requireSingleLine(summary, "summary");
   if (through !== undefined) requireSingleLine(through, "through");
   requireSingleLine(label, "label");
@@ -1230,8 +1308,8 @@ export function continueOptions(options: LandOptions): LandOptions {
   for (const conflict of state.conflicts) {
     if (conflict.kind !== "merge") continue;
     // A re-conflict means a resolution was refused; without the refused
-    // digest the state cannot prove this .resolved is a rewrite, so it is
-    // never accepted on the strength of a deleted field.
+    // digest the private state cannot prove this .resolved is a rewrite, so
+    // it is never accepted on the strength of a deleted field.
     if (
       conflict.reason !== "merge" &&
       conflict.reason !== "binary" &&
@@ -1239,10 +1317,36 @@ export function continueOptions(options: LandOptions): LandOptions {
       conflict.refusedSha === undefined
     ) {
       throw new LandError(
-        `the state records a ${conflict.reason} re-conflict for ${conflict.path} without the refused resolution digest; restart the land`,
+        `the private state records a ${conflict.reason} re-conflict for ${conflict.path} without the refused resolution digest; restart the land`,
       );
     }
-    const side = conflictSide(options.scratchDir, conflict.path, "resolved");
+    // The agent reads the sides; a changed side invalidates any resolution
+    // written against it. The pins are land's, the bytes are the child's.
+    const pins = conflict.sideSha;
+    if (pins === undefined) {
+      throw new LandError(
+        `the private state has no side pins for ${conflict.path}; restart the land`,
+      );
+    }
+    for (const sideName of ["base", "ours", "theirs"] as const) {
+      const expected = pins[sideName];
+      if (expected === undefined) continue;
+      const sideFile = conflictSide(stateScratch, conflict.path, sideName);
+      let actual: string;
+      try {
+        actual = digest(fs.readFileSync(sideFile));
+      } catch {
+        throw new LandError(
+          `the ${sideName} side for ${conflict.path} is missing (${sideFile}); restart the land`,
+        );
+      }
+      if (actual !== expected) {
+        throw new LandError(
+          `the ${sideName} side for ${conflict.path} changed after the conflict was recorded; refusing the resolution`,
+        );
+      }
+    }
+    const side = conflictSide(stateScratch, conflict.path, "resolved");
     const content = readResolution(side, conflict.path, options, conflict);
     if (content === undefined) {
       missing.push(side);
@@ -1260,13 +1364,52 @@ export function continueOptions(options: LandOptions): LandOptions {
       `write the resolution(s) first:\n  ${missing.join("\n  ")}`,
     );
   }
+  // A .resolved the private list never asked for is forged or stale: name
+  // it rather than silently ignoring it.
+  const known = new Set(
+    state.conflicts
+      .filter((conflict) => conflict.kind === "merge")
+      .map((conflict) => conflict.path),
+  );
+  const root = conflictsDir(stateScratch);
+  const forged: string[] = [];
+  const walk = (dir: string): void => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!entry.name.endsWith(".resolved")) continue;
+      const repoPath = path
+        .relative(root, full)
+        .split(path.sep)
+        .join("/")
+        .slice(0, -".resolved".length);
+      if (!known.has(repoPath)) forged.push(full);
+    }
+  };
+  walk(root);
+  if (forged.length > 0) {
+    throw new LandError(
+      `a resolution is not part of this land's conflicts; refusing it:\n  ${forged.join("\n  ")}`,
+    );
+  }
   return {
     ...options,
     opsPath: stateOps,
+    scratchDir: stateScratch,
     run,
     summary,
     label,
     through,
+    skipRecentSeconds: state.skipRecentSeconds,
     overrides,
   };
 }
@@ -1386,9 +1529,12 @@ export function previousDistill(
   return null;
 }
 
-/** The blocked run in the state file, if the state is a conflict. */
-function pendingConflict(scratchDir: string): LandState | undefined {
-  const state = readState(scratchDir);
+/** The blocked run in the private state, when a run id is known. */
+function pendingConflict(options: LandOptions): LandState | undefined {
+  if (options.run === undefined || options.run.trim().length === 0) {
+    return undefined;
+  }
+  const state = readState(options, options.run);
   return state?.phase === "conflict" ? state : undefined;
 }
 
@@ -1431,6 +1577,6 @@ export function landStatus(options: LandOptions, fetch = true): LandStatus {
       reason: conflict.reason,
     })),
     previous: previousDistill(options.repoRoot, base.sha, options.run),
-    pending: pendingConflict(options.scratchDir),
+    pending: pendingConflict(options),
   };
 }

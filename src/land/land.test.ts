@@ -10,6 +10,7 @@ import {
   type LandOptions,
   type LandResult,
   landPaths,
+  landStatePath,
   landStatus,
   readState,
   runLand,
@@ -593,7 +594,7 @@ describe("a moved origin", () => {
         ),
       ).toBe(true);
     }
-    const state = readState(w.scratch);
+    const state = readState(options(w), "run-1");
     expect(state?.phase).toBe("conflict");
     expect(state?.attempt).toBe(1);
     // the agent resolves; nothing was written to the vault or the checkout
@@ -623,7 +624,7 @@ describe("a moved origin", () => {
     );
     expect(read(w.checkout, "notes/a.md")).toContain("beta line, merged");
     expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
-    expect(readState(w.scratch)?.phase).toBe("landed");
+    expect(readState(options(w), "run-1")?.phase).toBe("landed");
   });
 
   test("two lands both land and nothing is reverted", () => {
@@ -753,7 +754,7 @@ describe("a moved origin", () => {
     expect(() => landIt(w, continueOptions(options(w)))).toThrow(
       LandConflictError,
     );
-    const state = readState(w.scratch);
+    const state = readState(options(w), "run-1");
     expect(state?.conflicts[0]?.reason).toBe("stale-resolution");
     expect(state?.conflicts[0]?.refusedSha).toBeDefined();
     write(
@@ -1082,7 +1083,7 @@ describe("the CLI", () => {
     }
   });
 
-  test("a forged state cannot retarget the ops file or the scratch", () => {
+  test("the scratch cannot retarget or forge anything but .resolved", () => {
     const w = world();
     const other = session(w, "session-other");
     write(other, "notes/a.md", "# A\nalpha line\nbeta line, upstream\n");
@@ -1090,47 +1091,93 @@ describe("the CLI", () => {
     write(w.checkout, "notes/a.md", "# A\nalpha line\nbeta line, local\n");
     writeOps(w, appendOps("notes/b.md", "- state"));
     expect(() => landIt(w)).toThrow(LandConflictError);
-    const stateFile = path.join(w.scratch, "land/state.json");
-    const state = JSON.parse(fs.readFileSync(stateFile, "utf-8"));
-    const foreignOps = path.join(w.root, "faraway", "ops.json");
-    fs.mkdirSync(path.dirname(foreignOps), { recursive: true });
-    writeOps(w, appendOps("notes/a.md", "- foreign"), foreignOps);
+    const privateFile = landStatePath(options(w), "run-1");
+    const state = readState(options(w), "run-1");
+    expect(state?.through).toBe("entry-9");
+    expect(privateFile.startsWith(path.join(w.checkout, ".git"))).toBe(true);
+    const conflicts = path.join(w.scratch, "land/conflicts");
+    // A forged scratch state (the old location) decides nothing: the
+    // private file supplies the boundary, run, origin, branch and ops.
     fs.writeFileSync(
-      stateFile,
+      path.join(w.scratch, "land/state.json"),
       JSON.stringify({
         ...state,
-        ops: foreignOps,
-        scratch: path.join(w.root, "faraway"),
+        through: "ENTRY-EVIL",
+        run: "other-run",
+        origin: "elsewhere",
+        defaultBranch: "trunk",
+        ops: path.join(w.root, "faraway", "ops.json"),
       }),
     );
-    expect(() => continueOptions(options(w))).toThrow(/different scratch dir/);
-    fs.writeFileSync(stateFile, JSON.stringify({ ...state, ops: foreignOps }));
-    expect(() => continueOptions(options(w))).toThrow(/different ops file/);
-    fs.writeFileSync(stateFile, JSON.stringify({ ...state, conflicts: "x" }));
-    expect(() => readState(w.scratch)).not.toThrow();
-    expect(readState(w.scratch)).toBeUndefined();
-    // the boundary is never taken from the child-writable state
-    fs.writeFileSync(stateFile, JSON.stringify(state));
-    expect(() =>
-      continueOptions({ ...options(w), through: undefined }),
-    ).toThrow(/pinned the boundary/);
-    // a re-conflict without the refused digest is not trusted
-    const restamped = {
-      ...state,
-      conflicts: state.conflicts.map((conflict: Record<string, unknown>) => ({
-        ...conflict,
-        reason: "base-moved",
-        refusedSha: undefined,
-      })),
-    };
-    fs.writeFileSync(stateFile, JSON.stringify(restamped));
+    write(
+      w.scratch,
+      "land/conflicts/notes/a.md.resolved",
+      "# A\nalpha line\nbeta line, merged\n",
+    );
+    const resumed = continueOptions(options(w));
+    expect(resumed.through).toBe("entry-9");
+    expect(resumed.run).toBe("run-1");
+    expect(resumed.origin).toBe("origin");
+    expect(resumed.defaultBranch).toBe("main");
+    expect(resumed.opsPath).toBe(w.ops);
+    expect(resumed.scratchDir).toBe(w.scratch);
+    // a bare --continue restores the boundary from the private state, and
+    // --status finds the pending run by its id alone
+    expect(continueOptions({ ...options(w), through: undefined }).through).toBe(
+      "entry-9",
+    );
+    expect(landStatus(options(w)).pending?.phase).toBe("conflict");
+    // A re-conflict without the refused digest is not trusted.
+    const stashState = fs.readFileSync(privateFile);
+    fs.writeFileSync(
+      privateFile,
+      JSON.stringify({
+        ...state,
+        conflicts: state?.conflicts.map((conflict) => ({
+          ...conflict,
+          reason: "base-moved",
+          refusedSha: undefined,
+        })),
+      }),
+    );
     expect(() => continueOptions(options(w))).toThrow(
       /refused resolution digest/,
     );
-    // and a resumed run may not rename itself
-    fs.writeFileSync(stateFile, JSON.stringify(state));
+    fs.writeFileSync(privateFile, stashState);
+    // A side changed after the conflict was recorded is refused.
+    const oursPath = path.join(conflicts, "notes/a.md.ours");
+    const ours = fs.readFileSync(oursPath);
+    fs.appendFileSync(oursPath, "\ntampered\n");
+    expect(() => continueOptions(options(w))).toThrow(
+      /side for notes\/a.md changed/,
+    );
+    fs.writeFileSync(oursPath, ours);
+    // A .resolved the private conflict list never asked for is refused.
+    write(w.scratch, "land/conflicts/notes/forged.md.resolved", "# forged\n");
+    expect(() => continueOptions(options(w))).toThrow(
+      /not part of this land's conflicts/,
+    );
+    fs.rmSync(path.join(conflicts, "notes/forged.md.resolved"));
+    // A deleted or corrupt private state fails closed by name.
+    fs.rmSync(privateFile);
+    expect(() => continueOptions(options(w))).toThrow(
+      /no private land state .* cannot be resumed/,
+    );
+    fs.mkdirSync(path.dirname(privateFile), { recursive: true });
+    fs.writeFileSync(privateFile, "{not json");
+    expect(readState(options(w), "run-1")).toBeUndefined();
+    fs.writeFileSync(privateFile, stashState);
     expect(() => continueOptions({ ...options(w), run: "other-run" })).toThrow(
-      /names run/,
+      /no private land state/,
+    );
+    // and the halted run still lands with the private facts, not the forge
+    const result = landIt(w, continueOptions(options(w)));
+    expect(result.status).toBe("landed");
+    const landedBody = body(w.origin as string, result.sha);
+    expect(landedBody).toMatch(/^Distill-Run: run-1$/m);
+    expect(landedBody).toMatch(/^Distill-Through: entry-9$/m);
+    expect(show(w.origin as string, "main", "notes/a.md")).toContain(
+      "beta line, merged",
     );
   });
 
@@ -1260,6 +1307,7 @@ describe("the CLI", () => {
         json: false,
         vault: w.checkout,
         continue: true,
+        run: "run-env",
         through: "entry-cli-continue",
         label: "distill",
         "skip-recent-seconds": "0",

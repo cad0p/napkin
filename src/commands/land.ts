@@ -9,7 +9,6 @@ import {
   type LandResult,
   landPaths,
   landStatus,
-  readState,
   runLand,
 } from "../land/land.js";
 import {
@@ -118,8 +117,10 @@ For merge and delete-modify, a resolution must be inside the vault, valid
 UTF-8, and contain no <<<<<<< / ======= / >>>>>>> markers; for binary it is
 raw bytes, written raw. A resolution is stamped with the base and worktree
 bytes it saw: if either moved, land re-conflicts and refuses the same bytes
-until the file is rewritten. The state file is <scratch>/land/state.json;
-the exit code is 13.
+until the file is rewritten. The authoritative state is private:
+<git-common-dir>/napkin-land/<run>-<hash>/state.json, which the fenced child
+cannot write; the scratch holds only the sides and the .resolved files. The
+exit code is 13.
 
 topics: ops, commits, conflicts, status, retry`,
   status: `napkin land --status reports what a land would use and do, without
@@ -133,7 +134,8 @@ writing:
   previous    the newest commit with Distill-Run / Distill-Through
               trailers (of the run in --run, when one is given): the
               previous distill commit and the boundary entry it recorded
-  pending     a blocked run in <scratch>/land/state.json, if any
+  pending     a blocked run for --run, from the private state under the git
+              common dir (no --run, no pending: the run id names the file)
 
 --json returns the same payload.
 
@@ -414,10 +416,10 @@ export async function land(opts: LandCommandOptions): Promise<void> {
   try {
     let options = baseOptions(opts, vault, opsPath ?? "", scratchDir);
     if (opts.continue) {
-      const pending = readState(scratchDir);
-      if (pending === undefined || pending.phase !== "conflict") {
-        error(`no blocked land in ${scratchDir}/land/state.json`);
-        error("run napkin land --ops <file> … without --continue first");
+      if (options.run === undefined || options.run.trim().length === 0) {
+        error(
+          "--run <id> is required to resume a land; the printed command carries it",
+        );
         process.exit(EXIT_USER_ERROR);
       }
       options = continueOptions(options);
