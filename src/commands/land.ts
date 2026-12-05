@@ -104,13 +104,15 @@ topics: ops, commits, conflicts, status, retry`,
            <path>.theirs   the file on disk in the main checkout
            <path>.hunks    zdiff3, labelled base / origin / checkout
          Write <path>.resolved, then run the printed napkin land
-         --continue command (it carries --through when the run pinned one;
-         the state file is never the source of a boundary). A binary path
-         carries raw bytes, and its resolution is written raw too.
+         --continue command (it carries --run, which names the private state,
+         and --through when the run pinned one; the child-writable scratch is
+         never the source of a boundary). A binary path carries raw bytes,
+         and its resolution is written raw too.
 
   ops    an op cannot be applied: path missing, heading missing or not
          unique, anchor missing or ambiguous, template missing. Fix the ops
-         file (<scratch>/ops.json) and run napkin land --continue.
+         file (<scratch>/ops.json) and run the printed napkin land
+         --continue command (it carries --run).
 
 --continue re-fetches, rebuilds (a) and replays the ops on the fresh base.
 For merge and delete-modify, a resolution must be inside the vault, valid
@@ -338,7 +340,7 @@ export async function land(opts: LandCommandOptions): Promise<void> {
 
   if (opts.status) {
     // --status needs no scratch: only the `pending` field does, and a path
-    // that cannot hold a state file reports none.
+    // that cannot name a private state reports none.
     const statusScratch =
       scratchDir ?? path.join(os.tmpdir(), "napkin-land-status-no-scratch");
     try {

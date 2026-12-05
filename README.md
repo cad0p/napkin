@@ -266,11 +266,11 @@ The deterministic integration step of a distill run: it autocommits the main che
 ```bash
 napkin land --ops <file> --run <id> --scratch <dir>  # Land a run's ops (prints "landed <sha>")
 napkin land --status                                # Base, files commit (a) would carry, previous run
-napkin land --continue                              # Resume after a conflict, exit 13
+napkin land --continue --run <id>                   # Resume after a conflict (use the printed command)
 napkin land --explain conflicts                     # Also: --help <topic>
 ```
 
-A conflict writes `<scratch>/land/conflicts/` and `<scratch>/land/state.json`, prints the sides and the next command, and exits 13.
+A conflict writes the sides to `<scratch>/land/conflicts/` and the authoritative state to `<git-common-dir>/napkin-land/<run>-<hash>/state.json` (outside the child-writable scratch), prints the sides and the exact next command, and exits 13. The printed `--continue` carries `--run`, which names the private state.
 
 ### Files & Folders - `napkin file`
 

@@ -216,12 +216,23 @@ export function landPaths(vaultRoot: string, configPath: string): LandPaths {
   const relative = path.relative(repo.root, vaultRoot);
   const prefix =
     relative === "" ? "" : `${relative.split(path.sep).join("/")}/`;
+  // The private state's guarantee is the #171 fence: it refuses a write
+  // whose canonical path has a .git segment. A repository created with
+  // --separate-git-dir (or a .git symlink) puts the common dir somewhere
+  // else, where the fence would allow the write: fail closed rather than
+  // keep the trusted facts in a file the child can write.
+  const commonDir = fs.realpathSync(repo.commonDir);
+  if (!commonDir.split(path.sep).includes(".git")) {
+    throw new LandError(
+      `the git common dir ${commonDir} has no .git segment, so the distill fence would not refuse writes there; refusing to keep the land state in it`,
+    );
+  }
   return {
     vaultRoot,
     configPath,
     repoRoot: repo.root,
     prefix,
-    commonDir: repo.commonDir,
+    commonDir,
   };
 }
 
@@ -350,6 +361,20 @@ function writeState(paths: LandPaths, state: LandState): void {
     throw new LandError("a land that writes state needs a run id");
   }
   const file = landStatePath(paths, run);
+  // The run id is the key. A different checkout, scratch or ops reusing it
+  // must not take the file over: the blocked land would lose the state its
+  // printed --continue needs.
+  const existing = readState(paths, run);
+  if (
+    existing !== undefined &&
+    (path.resolve(existing.repoRoot) !== path.resolve(state.repoRoot) ||
+      path.resolve(existing.scratch) !== path.resolve(state.scratch) ||
+      existing.prefix !== state.prefix)
+  ) {
+    throw new LandError(
+      `run "${run}" already has a land for ${existing.repoRoot} (scratch ${existing.scratch}); a different checkout, scratch or ops may not reuse the id`,
+    );
+  }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const temp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(temp, `${JSON.stringify(state, null, 2)}\n`);
@@ -434,7 +459,9 @@ function isInside(root: string, candidate: string): boolean {
 /** A state-derived value that becomes a commit message must stay one line. */
 function requireSingleLine(value: string, name: string): void {
   if (hasControlCharacter(value)) {
-    throw new LandError(`${name} in the state file holds a control character`);
+    throw new LandError(
+      `${name} in the private state holds a control character`,
+    );
   }
 }
 
@@ -1446,8 +1473,16 @@ function readResolution(
 ): Buffer | undefined {
   let content: Buffer;
   try {
+    // A resolution is a regular file; a symlink would read a target the
+    // agent cannot write here (and is not one of the recorded sides).
+    if (!fs.lstatSync(file).isFile()) {
+      throw new LandError(
+        `${file} is not a regular file; refusing the resolution`,
+      );
+    }
     content = fs.readFileSync(file);
-  } catch {
+  } catch (error) {
+    if (error instanceof LandError) throw error;
     return undefined;
   }
   if (!insideVault(options.prefix, repoPath)) {

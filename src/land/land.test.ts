@@ -309,6 +309,30 @@ describe("a vault whose content root is .napkin", () => {
   });
 });
 
+describe("a git common dir without a .git segment", () => {
+  test("is refused: the fence would not keep the private state safe", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "napkin-land-gitdir-"));
+    const dir = path.join(root, "repo");
+    fs.mkdirSync(dir, { recursive: true });
+    try {
+      git(
+        dir,
+        "init",
+        "-q",
+        "--separate-git-dir",
+        path.join(root, "gitdata"),
+        "-b",
+        "main",
+      );
+      expect(() => landPaths(dir, path.join(dir, ".napkin"))).toThrow(
+        /has no .git segment/,
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("commit (a): deletions and scratch", () => {
   test("a deletion stays dirty and is never carried", () => {
     const w = world();
@@ -770,6 +794,25 @@ describe("a moved origin", () => {
     expect(landed).not.toContain("resolved one");
   });
 
+  test("another scratch cannot take over a run id", () => {
+    const w = world();
+    const other = session(w, "session-other");
+    write(other, "notes/a.md", "# A\nalpha line\nbeta line, upstream\n");
+    pushFrom(w, other, "upstream");
+    write(w.checkout, "notes/a.md", "# A\nalpha line\nbeta line, local\n");
+    writeOps(w, appendOps("notes/b.md", "- takeover"));
+    expect(() => landIt(w)).toThrow(LandConflictError);
+    const original = readState(options(w), "run-1");
+    const otherScratch = path.join(w.root, "other-scratch");
+    fs.mkdirSync(otherScratch, { recursive: true });
+    const otherOps = path.join(otherScratch, "ops.json");
+    writeOps(w, appendOps("notes/b.md", "- other"), otherOps);
+    expect(() =>
+      landIt(w, { scratchDir: otherScratch, opsPath: otherOps }),
+    ).toThrow(/may not reuse the id/);
+    expect(readState(options(w), "run-1")?.scratch).toBe(original?.scratch);
+  });
+
   test("a fresh land under the same run cannot reset a refused resolution", () => {
     const w = world();
     const other = session(w, "session-other");
@@ -1204,6 +1247,16 @@ describe("the CLI", () => {
       /not part of this land's conflicts/,
     );
     fs.rmSync(path.join(conflicts, "notes/forged.md.resolved"));
+    // A symlinked .resolved is not a regular file: refused, not followed.
+    const resolvedFile = path.join(conflicts, "notes/a.md.resolved");
+    const savedResolution = fs.readFileSync(resolvedFile);
+    const victim = path.join(w.root, "victim.md");
+    fs.writeFileSync(victim, "# victim\n");
+    fs.rmSync(resolvedFile);
+    fs.symlinkSync(victim, resolvedFile);
+    expect(() => continueOptions(options(w))).toThrow(/not a regular file/);
+    fs.rmSync(resolvedFile);
+    fs.writeFileSync(resolvedFile, savedResolution);
     // A deleted or corrupt private state fails closed by name.
     fs.rmSync(privateFile);
     expect(() => continueOptions(options(w))).toThrow(
