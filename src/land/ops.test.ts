@@ -1,0 +1,291 @@
+import { describe, expect, test } from "vitest";
+import {
+  appendText,
+  applyOps,
+  checkNotePath,
+  countOccurrences,
+  parseOpsFile,
+  renderFrontmatter,
+} from "./ops.js";
+
+/**
+ * The pure half of `napkin land`: the ops model and its replay semantics
+ * (#175). No repository, no clock: every rule the deterministic replay
+ * promises is pinned here.
+ */
+
+const templates = new Map([
+  ["Templates/Debugging.md", "# {{title}}\n\n## Log\n"],
+  ["Templates/Daily Note.md", "# {{date}}\n\n- morning\n"],
+]);
+
+function options(overrides: Record<string, unknown> = {}) {
+  return {
+    formatDaily: () => "daily/2026-12-05.md",
+    today: new Date(2026, 11, 5),
+    templateFolder: "Templates",
+    templates,
+    dailyTemplate: templates.get("Templates/Daily Note.md"),
+    ...overrides,
+  };
+}
+
+describe("checkNotePath", () => {
+  test("accepts a vault-relative markdown path", () => {
+    expect(checkNotePath("notes/a.md")).toBeUndefined();
+  });
+
+  test("refuses absolute, climbing, .git and non-markdown paths", () => {
+    expect(checkNotePath("/etc/passwd.md")).toMatch(/absolute/);
+    expect(checkNotePath("../outside.md")).toMatch(/climbs out/);
+    expect(checkNotePath("notes/../../x.md")).toMatch(/climbs out/);
+    expect(checkNotePath(".git/config.md")).toMatch(/inside .git/);
+    expect(checkNotePath("notes/image.png")).toMatch(/not a markdown note/);
+    expect(checkNotePath("")).toMatch(/empty/);
+  });
+});
+
+describe("parseOpsFile", () => {
+  test("parses every op kind", () => {
+    const parsed = parseOpsFile(
+      JSON.stringify({
+        version: 1,
+        summary: "s",
+        ops: [
+          { op: "create", path: "a.md", template: "Debugging", body: "# a" },
+          { op: "append", path: "a.md", heading: "Log", text: "- x" },
+          { op: "replace", path: "a.md", old: "x", new: "y" },
+          { op: "daily", namespace: "work", text: "- d", date: "2026-01-02" },
+        ],
+      }),
+    );
+    expect(parsed.errors).toEqual([]);
+    expect(parsed.file?.ops).toHaveLength(4);
+  });
+
+  test("reports every error rather than throwing", () => {
+    const parsed = parseOpsFile(
+      JSON.stringify({
+        version: 2,
+        ops: [
+          { op: "append", path: "/abs.md", text: "" },
+          {
+            op: "daily",
+            namespace: "../escape",
+            text: "- x",
+            date: "05-12-2026",
+          },
+          { op: "nope" },
+        ],
+      }),
+    );
+    expect(parsed.file).toBeUndefined();
+    const all = parsed.errors.join("\n");
+    expect(all).toContain("version must be 1");
+    expect(all).toContain("is absolute");
+    expect(all).toContain("text is empty");
+    expect(all).toContain("is not a label");
+    expect(all).toContain("is not YYYY-MM-DD");
+    expect(all).toContain("op must be one of");
+  });
+
+  test("rejects a non-object and invalid JSON", () => {
+    expect(parseOpsFile("[]").errors[0]).toMatch(/JSON object/);
+    expect(parseOpsFile("{").errors[0]).toMatch(/not JSON/);
+  });
+});
+
+describe("appendText", () => {
+  const note = "# A\n\n## Log\n\n- one\n\n## Next\n\n- two\n";
+
+  test("appends at the end of a heading's section", () => {
+    const result = appendText(note, "- two-ish", "Log");
+    // the section ends after its last line; a blank line separates the block
+    expect(result.content).toBe(
+      "# A\n\n## Log\n\n- one\n\n- two-ish\n\n## Next\n\n- two\n",
+    );
+  });
+
+  test("appends at the end of the document without a heading", () => {
+    expect(appendText("# A\n", "- x").content).toBe("# A\n\n- x\n");
+  });
+
+  test("is idempotent by content, at the end and in a section", () => {
+    expect(appendText(note, "- two", "Next").alreadyPresent).toBe(true);
+    expect(appendText(note, "- two").alreadyPresent).toBe(true);
+    expect(appendText(note, "- two", "Log").alreadyPresent).not.toBe(true);
+    expect(appendText(note, "- one\n- two", "Log").alreadyPresent).not.toBe(
+      true,
+    );
+  });
+
+  test("a missing or ambiguous heading is reported with the headings it saw", () => {
+    const missing = appendText(note, "- x", "Nope");
+    expect(missing.reason).toBe("heading-missing");
+    expect(missing.headings).toEqual(["# A", "## Log", "## Next"]);
+    const twice = appendText("## Log\n- a\n## Log\n- b\n", "- x", "Log");
+    expect(twice.reason).toBe("heading-missing");
+  });
+});
+
+describe("applyOps", () => {
+  test("create renders frontmatter, template and body", () => {
+    const result = applyOps(
+      new Map(),
+      [
+        {
+          op: "create",
+          path: "notes/new.md",
+          template: "Debugging",
+          frontmatter: { tags: ["x"], date: "2026-12-05" },
+          body: "# New\n\nBody.",
+        },
+      ],
+      options(),
+    );
+    expect(result.conflicts).toEqual([]);
+    expect(result.files.get("notes/new.md")).toBe(
+      '---\ntags: ["x"]\ndate: "2026-12-05"\n---\n\n# {{title}}\n\n## Log\n\n# New\n\nBody.\n',
+    );
+    expect(result.applied[0]?.outcome).toBe("created");
+  });
+
+  test("create on an existing path degrades to an append", () => {
+    const base = new Map([["notes/a.md", "# A\n"]]);
+    const result = applyOps(
+      base,
+      [{ op: "create", path: "notes/a.md", body: "- appended" }],
+      options(),
+    );
+    expect(result.applied[0]?.outcome).toBe("degraded:append");
+    expect(result.files.get("notes/a.md")).toBe("# A\n\n- appended\n");
+  });
+
+  test("a missing template is a conflict, not a guess", () => {
+    const result = applyOps(
+      new Map(),
+      [{ op: "create", path: "notes/a.md", template: "Nope" }],
+      options(),
+    );
+    expect(result.conflicts[0]).toMatchObject({
+      kind: "ops",
+      path: "notes/a.md",
+      reason: "template-missing",
+    });
+    expect(result.conflicts[0]?.detail).toContain("Templates/Debugging.md");
+  });
+
+  test("append replays on a moved file and is idempotent", () => {
+    const base = new Map([["notes/a.md", "# A\n\n## Log\n- one\n"]]);
+    const first = applyOps(
+      base,
+      [{ op: "append", path: "notes/a.md", heading: "Log", text: "- two" }],
+      options(),
+    );
+    expect(first.applied[0]?.outcome).toBe("appended");
+    const replay = applyOps(
+      first.files,
+      [{ op: "append", path: "notes/a.md", heading: "Log", text: "- two" }],
+      options(),
+    );
+    expect(replay.applied[0]?.outcome).toBe("already-present");
+    expect(replay.files.get("notes/a.md")).toBe(first.files.get("notes/a.md"));
+  });
+
+  test("append to a missing path is a conflict", () => {
+    const result = applyOps(
+      new Map(),
+      [{ op: "append", path: "notes/missing.md", text: "- x" }],
+      options(),
+    );
+    expect(result.conflicts[0]?.reason).toBe("path-missing");
+    expect(result.conflicts[0]?.detail).toContain("use create");
+  });
+
+  test("replace is exact-once", () => {
+    const base = new Map([["notes/a.md", "status: open\nstatus: open\n"]]);
+    const one = applyOps(
+      new Map([["notes/a.md", "status: open\n"]]),
+      [{ op: "replace", path: "notes/a.md", old: "open", new: "closed" }],
+      options(),
+    );
+    expect(one.files.get("notes/a.md")).toBe("status: closed\n");
+    const ambiguous = applyOps(
+      base,
+      [{ op: "replace", path: "notes/a.md", old: "open", new: "closed" }],
+      options(),
+    );
+    expect(ambiguous.conflicts[0]?.reason).toBe("anchor-ambiguous");
+    expect(ambiguous.conflicts[0]?.detail).toContain("occurs 2 times");
+    const missing = applyOps(
+      base,
+      [{ op: "replace", path: "notes/a.md", old: "gone", new: "x" }],
+      options(),
+    );
+    expect(missing.conflicts[0]?.reason).toBe("anchor-missing");
+  });
+
+  test("ops apply in array order, and a conflict stops the replay", () => {
+    const base = new Map([["notes/a.md", "# A\n"]]);
+    const result = applyOps(
+      base,
+      [
+        { op: "append", path: "notes/a.md", text: "- one" },
+        {
+          op: "replace",
+          path: "notes/a.md",
+          old: "- one",
+          new: "- one, renamed",
+        },
+        { op: "replace", path: "notes/a.md", old: "gone", new: "x" },
+        { op: "append", path: "notes/a.md", text: "- never" },
+      ],
+      options(),
+    );
+    expect(result.files.get("notes/a.md")).toContain("- one, renamed");
+    expect(result.files.get("notes/a.md")).not.toContain("- never");
+    expect(result.conflicts).toHaveLength(1);
+  });
+
+  test("daily uses the configured folder and date, created from the template", () => {
+    const result = applyOps(
+      new Map(),
+      [{ op: "daily", namespace: "work", text: "- shipped" }],
+      options(),
+    );
+    expect(result.files.get("work/daily/2026-12-05.md")).toBe(
+      "# {{date}}\n\n- morning\n\n- shipped\n",
+    );
+    const dated = applyOps(
+      new Map(),
+      [{ op: "daily", namespace: "work", text: "- x", date: "2026-01-02" }],
+      options({
+        formatDaily: (date: Date) =>
+          `daily/${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}.md`,
+      }),
+    );
+    expect(dated.files.has("work/daily/2026-01-02.md")).toBe(true);
+  });
+
+  test("daily appends to an existing note without the template", () => {
+    const result = applyOps(
+      new Map([["work/daily/2026-12-05.md", "# Day\n"]]),
+      [{ op: "daily", namespace: "work", text: "- x" }],
+      options(),
+    );
+    expect(result.files.get("work/daily/2026-12-05.md")).toBe("# Day\n\n- x\n");
+  });
+});
+
+describe("helpers", () => {
+  test("renderFrontmatter is a YAML mapping", () => {
+    expect(renderFrontmatter({ tags: ["a"], n: 1 })).toBe(
+      '---\ntags: ["a"]\nn: 1\n---',
+    );
+  });
+
+  test("countOccurrences never overlaps", () => {
+    expect(countOccurrences("aaaa", "aa")).toBe(2);
+    expect(countOccurrences("abc", "")).toBe(0);
+  });
+});

@@ -1,9 +1,10 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import {
-  hashObject,
   mergeFile,
   readBlob,
+  readBlobBySha,
   statusEntries,
   type TreeEntry,
 } from "../utils/git.js";
@@ -18,12 +19,16 @@ import {
  * origin's. A real conflict is handed back, never guessed.
  *
  * Deliberately NOT carried: deletions (re-landing a deleted note is the
- * data-loss class), renames, the run's scratch directory, and the vault's
- * .napkin config.
+ * data-loss class), renames, the run's scratch directory, the vault's
+ * .napkin config and symlinks. A path modified inside the recent window is
+ * skipped: it may still be mid-write and lands next time.
  */
 export interface CarriedFile {
+  /** Path relative to the checkout root. */
   path: string;
   content: Buffer;
+  /** "100644" or "100755", from the on-disk executable bit. */
+  mode: string;
 }
 
 export interface SkippedFile {
@@ -39,6 +44,8 @@ export interface AutocommitConflict {
   theirs: string;
   /** zdiff3 output with markers, for the human report. */
   hunks: string;
+  /** What the agent must write before --continue ("merge" or "binary"). */
+  reason: "merge" | "binary";
 }
 
 export interface AutocommitPlan {
@@ -50,16 +57,16 @@ export interface AutocommitPlan {
 export interface PlanOptions {
   /** The checkout root. */
   root: string;
-  /** Vault-relative prefix inside the checkout ("" or "sub/"). */
-  prefix: string;
-  /** Path -> entry of the base tree commit (a) sits on. */
+  /** Path -> entry of the base tree commit (a) sits on (repo-relative). */
   baseTree: Map<string, TreeEntry>;
-  /** Absolute paths that are never carried (the run's scratch dir, ...). */
+  /** Absolute paths that are never carried (the run's scratch dir, .napkin). */
   excludedRoots: readonly string[];
   /** Modified within this many seconds: possibly mid-write, lands next time. */
   skipRecentSeconds: number;
   /** The checkout's HEAD commit, for the 3-way base. */
   checkoutHead: string;
+  /** Resolution overrides from a --continue: path -> content it must use. */
+  overrides?: ReadonlyMap<string, Buffer>;
   now?: number;
 }
 
@@ -69,19 +76,27 @@ function isUnderAny(candidate: string, roots: readonly string[]): boolean {
   );
 }
 
-/** True when the checkout's copy of `rel` must be skipped by age. */
+/** True when the checkout's copy of `absolute` is too young to trust. */
 function tooRecent(absolute: string, seconds: number, now: number): boolean {
   try {
-    const stat = fs.statSync(absolute);
+    const stat = fs.lstatSync(absolute);
     return (now - stat.mtimeMs) / 1000 < seconds;
   } catch {
     return true;
   }
 }
 
+function blobText(content: Buffer | undefined): string {
+  return content === undefined ? "" : content.toString("utf-8");
+}
+
+function isBinary(content: Buffer): boolean {
+  return content.subarray(0, 8000).includes(0);
+}
+
 /**
- * Plan commit (a). Pure-ish: reads the checkout and the two blob sets, and
- * writes nothing. The caller hashes the carried bytes into the tree.
+ * Plan commit (a). Reads the checkout and the two blob sets, and writes
+ * nothing: the caller hashes the carried bytes into a temporary index.
  */
 export function planAutocommit(options: PlanOptions): AutocommitPlan {
   const now = options.now ?? Date.now();
@@ -100,11 +115,23 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
       skipped.push({ path: entry.path, reason: "inside the run's scratch" });
       continue;
     }
-    const vaultRelative = entry.path.startsWith(options.prefix)
-      ? entry.path.slice(options.prefix.length)
-      : entry.path;
-    if (vaultRelative.startsWith(".napkin/")) {
-      skipped.push({ path: entry.path, reason: "the vault's own config" });
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(absolute);
+    } catch {
+      skipped.push({ path: entry.path, reason: "unreadable" });
+      continue;
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      skipped.push({ path: entry.path, reason: "not a regular file" });
+      continue;
+    }
+    const mode = stat.mode & 0o111 ? "100755" : "100644";
+    const override = options.overrides?.get(entry.path);
+    if (override !== undefined) {
+      // A --continue resolution is final: it replaces the whole 3-way merge,
+      // not one side of it, so the bytes land exactly as written.
+      carried.push({ path: entry.path, content: override, mode });
       continue;
     }
     if (tooRecent(absolute, options.skipRecentSeconds, now)) {
@@ -119,47 +146,94 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
       continue;
     }
     const base = readBlob(options.root, options.checkoutHead, entry.path);
+    const oursEntry = options.baseTree.get(entry.path);
+    const ours =
+      oursEntry === undefined
+        ? undefined
+        : readBlobBySha(options.root, oursEntry.sha);
+    if (ours?.equals(working)) {
+      skipped.push({ path: entry.path, reason: "already in the base tree" });
+      continue;
+    }
     if (base === undefined) {
-      if (options.baseTree.has(entry.path)) {
-        skipped.push({ path: entry.path, reason: "already in the base tree" });
+      // The checkout's HEAD does not have the path: either it is new there
+      // or the checkout is behind a base that added it. An add/add is a
+      // real conflict, not something to guess.
+      if (ours !== undefined) {
+        conflicts.push({
+          path: entry.path,
+          base: "",
+          ours: blobText(ours),
+          theirs: working.toString("utf-8"),
+          hunks: addAddHunks(ours, working),
+          reason: isBinary(ours) || isBinary(working) ? "binary" : "merge",
+        });
         continue;
       }
-      carried.push({ path: entry.path, content: working });
+      carried.push({ path: entry.path, content: working, mode });
       continue;
     }
-    const ours = options.baseTree.get(entry.path);
     if (ours === undefined) {
-      carried.push({ path: entry.path, content: working });
+      // The base tree no longer has the path (origin deleted it) while the
+      // checkout holds a modified copy: re-adding is not destructive.
+      carried.push({ path: entry.path, content: working, mode });
       continue;
     }
-    const oursBlob = readBlob(options.root, ours.sha, "");
-    const oursContent = oursBlob ?? Buffer.alloc(0);
-    if (oursContent.equals(working)) {
-      skipped.push({ path: entry.path, reason: "identical to the base" });
+    if (base.equals(ours)) {
+      carried.push({ path: entry.path, content: working, mode });
       continue;
     }
-    if (base.equals(oursContent)) {
-      carried.push({ path: entry.path, content: working });
+    if (isBinary(base) || isBinary(ours) || isBinary(working)) {
+      conflicts.push({
+        path: entry.path,
+        base: blobText(base),
+        ours: blobText(ours),
+        theirs: working.toString("utf-8"),
+        hunks: "binary file: no hunks; resolve by writing <path>.resolved",
+        reason: "binary",
+      });
       continue;
     }
     const merged = mergeOnDisk(options.root, {
       base,
-      ours: oursContent,
+      ours,
       theirs: working,
     });
     if (merged.clean) {
-      carried.push({ path: entry.path, content: Buffer.from(merged.text) });
+      carried.push({
+        path: entry.path,
+        content: Buffer.from(merged.text),
+        mode,
+      });
       continue;
     }
     conflicts.push({
       path: entry.path,
       base: base.toString("utf-8"),
-      ours: oursContent.toString("utf-8"),
+      ours: ours.toString("utf-8"),
       theirs: working.toString("utf-8"),
       hunks: merged.text,
+      reason: "merge",
     });
   }
   return { carried, skipped, conflicts };
+}
+
+/** An add/add report: there is no base, so the two sides stand alone. */
+function addAddHunks(ours: Buffer, theirs: Buffer): string {
+  const left = ours.toString("utf-8");
+  const right = theirs.toString("utf-8");
+  if (isBinary(ours) || isBinary(theirs)) {
+    return "binary file: no hunks; resolve by writing <path>.resolved";
+  }
+  return [
+    "<<<<<<< ours (base tree)",
+    left.replace(/\n+$/, ""),
+    "=======",
+    right.replace(/\n+$/, ""),
+    ">>>>>>> theirs (main checkout)",
+    "",
+  ].join("\n");
 }
 
 /**
@@ -170,7 +244,7 @@ function mergeOnDisk(
   root: string,
   sides: { base: Buffer; ours: Buffer; theirs: Buffer },
 ): { clean: boolean; text: string } {
-  const dir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? "/tmp", "napkin-land-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "napkin-land-"));
   try {
     const write = (name: string, content: Buffer): string => {
       const file = path.join(dir, name);
@@ -185,21 +259,5 @@ function mergeOnDisk(
     return { clean: result.clean, text: result.merged };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
-  }
-}
-
-/** Hash the carried files into the temporary index of commit (a). */
-export function stageCarried(
-  root: string,
-  indexPath: string,
-  treeish: string,
-  carried: readonly CarriedFile[],
-  stage: (mode: string, sha: string, p: string) => void,
-  hash: (content: Buffer) => string = (content) => hashObject(root, content),
-): void {
-  void indexPath;
-  void treeish;
-  for (const file of carried) {
-    stage("100644", hash(file.content), file.path);
   }
 }

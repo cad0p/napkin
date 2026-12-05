@@ -21,7 +21,10 @@ export interface GitRunOptions {
 }
 
 /** Run git with no shell, capturing stdout as bytes (blobs are bytes). */
-export function git(args: readonly string[], options: GitRunOptions): GitResult {
+export function git(
+  args: readonly string[],
+  options: GitRunOptions,
+): GitResult {
   const result = spawnSync("git", args, {
     cwd: options.cwd,
     env: { ...process.env, ...options.env },
@@ -30,7 +33,9 @@ export function git(args: readonly string[], options: GitRunOptions): GitResult 
     encoding: null,
   });
   if (result.error) {
-    throw new Error(`git ${args.join(" ")} could not start: ${result.error.message}`);
+    throw new Error(
+      `git ${args.join(" ")} could not start: ${result.error.message}`,
+    );
   }
   return {
     status: result.status ?? -1,
@@ -126,9 +131,12 @@ export function remoteDefaultBranch(
   cwd: string,
   remote: string,
 ): string | undefined {
-  const result = git(["symbolic-ref", "--quiet", "--short", `refs/remotes/${remote}/HEAD`], {
-    cwd,
-  });
+  const result = git(
+    ["symbolic-ref", "--quiet", "--short", `refs/remotes/${remote}/HEAD`],
+    {
+      cwd,
+    },
+  );
   if (result.status !== 0) return undefined;
   const ref = result.stdout.toString().trim();
   const prefix = `${remote}/`;
@@ -169,6 +177,30 @@ export function readBlob(
   return result.stdout;
 }
 
+/** Read a blob's bytes by its object id; undefined when it is missing. */
+export function readBlobBySha(cwd: string, sha: string): Buffer | undefined {
+  const result = git(["cat-file", "blob", sha], { cwd });
+  if (result.status !== 0) return undefined;
+  return result.stdout;
+}
+
+/** The commit HEAD points at, or undefined on an unborn branch. */
+export function headCommit(cwd: string): string | undefined {
+  return revParse(cwd, "HEAD");
+}
+
+/** How many commits `range` (e.g. "HEAD..origin/main") holds. */
+export function revListCount(cwd: string, range: string): number {
+  const result = git(["rev-list", "--count", range], { cwd });
+  if (result.status !== 0) return 0;
+  return Number.parseInt(result.stdout.toString().trim(), 10) || 0;
+}
+
+/** True when a ref exists. */
+export function refExists(cwd: string, ref: string): boolean {
+  return revParse(cwd, ref) !== undefined;
+}
+
 /** Write bytes to the object database and return the blob sha. */
 export function hashObject(cwd: string, content: Buffer): string {
   const result = gitOrThrow(["hash-object", "-w", "--stdin"], {
@@ -192,7 +224,10 @@ export function readTreeIntoIndex(
   indexPath: string,
   treeish: string,
 ): void {
-  gitOrThrow(["read-tree", treeish], { cwd, env: { GIT_INDEX_FILE: indexPath } });
+  gitOrThrow(["read-tree", treeish], {
+    cwd,
+    env: { GIT_INDEX_FILE: indexPath },
+  });
 }
 
 /** Stage one blob under a path in a temporary index. */
@@ -203,10 +238,13 @@ export function updateIndex(
   sha: string,
   path: string,
 ): void {
-  gitOrThrow(["update-index", "--add", "--cacheinfo", `${mode},${sha},${path}`], {
-    cwd,
-    env: { GIT_INDEX_FILE: indexPath },
-  });
+  gitOrThrow(
+    ["update-index", "--add", "--cacheinfo", `${mode},${sha},${path}`],
+    {
+      cwd,
+      env: { GIT_INDEX_FILE: indexPath },
+    },
+  );
 }
 
 /** Remove one path from a temporary index (an op that deletes). */
@@ -239,7 +277,10 @@ export function commitIdentity(cwd: string): CommitIdentity {
   const name = git(["config", "--get", "user.name"], { cwd });
   const email = git(["config", "--get", "user.email"], { cwd });
   return {
-    name: name.status === 0 && name.stdout.toString().trim() ? name.stdout.toString().trim() : "napkin",
+    name:
+      name.status === 0 && name.stdout.toString().trim()
+        ? name.stdout.toString().trim()
+        : "napkin",
     email:
       email.status === 0 && email.stdout.toString().trim()
         ? email.stdout.toString().trim()
@@ -320,8 +361,8 @@ export function isAncestor(
   descendant: string,
 ): boolean {
   return (
-    git(["merge-base", "--is-ancestor", ancestor, descendant], { cwd }).status ===
-    0
+    git(["merge-base", "--is-ancestor", ancestor, descendant], { cwd })
+      .status === 0
   );
 }
 

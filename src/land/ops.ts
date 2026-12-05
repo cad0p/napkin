@@ -110,11 +110,7 @@ export interface OpsParseResult {
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    !Array.isArray(value)
-  );
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function stringField(
@@ -179,7 +175,9 @@ export function parseOpsFile(raw: string): OpsParseResult {
   try {
     parsed = JSON.parse(raw);
   } catch (error) {
-    return { errors: [`the ops file is not JSON: ${(error as Error).message}`] };
+    return {
+      errors: [`the ops file is not JSON: ${(error as Error).message}`],
+    };
   }
   if (!isPlainObject(parsed)) {
     return { errors: ["the ops file must be a JSON object"] };
@@ -217,17 +215,26 @@ export function parseOpsFile(raw: string): OpsParseResult {
       if (template !== undefined && !isLabel(template)) {
         errors.push(`${at}: template ${template} is not a template name`);
       }
-      if (entry.frontmatter !== undefined && !isPlainObject(entry.frontmatter)) {
+      if (
+        entry.frontmatter !== undefined &&
+        !isPlainObject(entry.frontmatter)
+      ) {
         errors.push(`${at}: frontmatter must be an object`);
       }
-      if (body === undefined && entry.frontmatter === undefined && template === undefined) {
+      if (
+        body === undefined &&
+        entry.frontmatter === undefined &&
+        template === undefined
+      ) {
         errors.push(`${at}: create needs a body, a frontmatter or a template`);
       }
       ops.push({
         op: "create",
         path: path ?? "",
         template,
-        frontmatter: isPlainObject(entry.frontmatter) ? entry.frontmatter : undefined,
+        frontmatter: isPlainObject(entry.frontmatter)
+          ? entry.frontmatter
+          : undefined,
         body,
       });
       return;
@@ -288,9 +295,7 @@ export function parseOpsFile(raw: string): OpsParseResult {
       });
       return;
     }
-    errors.push(
-      `${at}: op must be one of create, append, replace or daily`,
-    );
+    errors.push(`${at}: op must be one of create, append, replace or daily`);
   });
   if (errors.length > 0) return { errors };
   return { file: { version: 1, summary, ops }, errors: [] };
@@ -362,9 +367,15 @@ export function appendText(
   const block = text.replace(/\n+$/, "").split("\n");
   const before = lines.slice(0, insertAt);
   const after = lines.slice(insertAt);
-  const separator = before.length > 0 && before[before.length - 1].trim().length > 0 ? [""] : [];
+  const separator =
+    before.length > 0 && before[before.length - 1].trim().length > 0
+      ? [""]
+      : [];
   const rebuilt = [...before, ...separator, ...block, ...after];
-  return { content: normalizeDocument(rebuilt.join("\n")), headings: headingList };
+  return {
+    content: normalizeDocument(rebuilt.join("\n")),
+    headings: headingList,
+  };
 }
 
 /** Count non-overlapping occurrences of `needle` in `haystack`. */
@@ -473,7 +484,7 @@ export function applyOps(
     // append and daily share the append contract.
     const seed =
       current ??
-      (op.op === "daily" ? options.dailyTemplate ?? "" : undefined);
+      (op.op === "daily" ? (options.dailyTemplate ?? "") : undefined);
     if (seed === undefined) {
       conflicts.push({
         kind: "ops",
@@ -500,7 +511,8 @@ export function applyOps(
       index,
       op: op.op,
       path,
-      outcome: appended.alreadyPresent === true ? "already-present" : "appended",
+      outcome:
+        appended.alreadyPresent === true ? "already-present" : "appended",
     });
   });
   return { files, applied, conflicts };
