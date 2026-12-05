@@ -61,9 +61,9 @@ import {
   templates,
 } from "./commands/templates.js";
 import { update } from "./commands/update.js";
-import { rewriteLandHelpArgv } from "./utils/argv.js";
 import { vault } from "./commands/vault.js";
 import { wordcount } from "./commands/wordcount.js";
+import { rewriteLandHelpArgv } from "./utils/argv.js";
 import { VaultNotFoundError } from "./utils/vault.js";
 
 const { version } = packageJson;

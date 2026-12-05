@@ -4,10 +4,11 @@ import * as path from "node:path";
 import { getDailyPath } from "../core/daily.js";
 import { loadConfig } from "../utils/config.js";
 import {
-  GitError,
+  type CommitIdentity,
   commitIdentity,
   commitTree,
   currentBranch,
+  GitError,
   git,
   gitOrThrow,
   hashObject,
@@ -21,23 +22,22 @@ import {
   revListCount,
   revParse,
   statusEntries,
+  type TreeEntry,
   updateIndex,
   writeTree,
-  type CommitIdentity,
-  type TreeEntry,
 } from "../utils/git.js";
 import {
-  applyOps,
-  parseOpsFile,
   type AppliedOp,
+  applyOps,
   type Conflict,
   type LandOp,
   type OpsFile,
+  parseOpsFile,
 } from "./ops.js";
 import {
-  planAutocommit,
   type AutocommitConflict,
   type CarriedFile,
+  planAutocommit,
   type SkippedFile,
 } from "./plan.js";
 

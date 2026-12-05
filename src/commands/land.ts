@@ -4,11 +4,11 @@ import {
   continueOptions,
   LandConflictError,
   LandError,
+  type LandOptions,
   landPaths,
   landStatus,
   readState,
   runLand,
-  type LandOptions,
 } from "../land/land.js";
 import {
   EXIT_CONFLICT,
@@ -19,9 +19,9 @@ import {
   error,
   hint,
   nextStep,
+  type OutputOptions,
   output,
   warn,
-  type OutputOptions,
 } from "../utils/output.js";
 import { findVault } from "../utils/vault.js";
 
