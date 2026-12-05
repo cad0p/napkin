@@ -26,6 +26,7 @@ import {
   updateIndex,
   writeTree,
 } from "../utils/git.js";
+import { hasControlCharacter } from "../utils/text.js";
 import {
   type AppliedOp,
   applyOps,
@@ -118,6 +119,8 @@ export interface LandStateConflict {
   baseSha?: string;
   /** The worktree bytes the conflict wrote as .theirs. */
   theirsSha?: string;
+  /** A resolution digest that was refused: the same bytes are not fresh. */
+  refusedSha?: string;
 }
 
 export interface LandState {
@@ -276,7 +279,9 @@ function fromAutocommitConflict(
         ? `${conflict.path} moved on the base after its resolution was written; re-resolve against the fresh sides`
         : conflict.reason === "checkout-moved"
           ? `${conflict.path} changed in the checkout after its conflict was recorded; re-resolve against the fresh sides`
-          : `both sides changed ${conflict.path}; write ${conflict.path}.resolved`;
+          : conflict.reason === "stale-resolution"
+            ? `${conflict.path}.resolved was already refused once; rewrite it against the fresh sides`
+            : `both sides changed ${conflict.path}; write ${conflict.path}.resolved`;
   return {
     kind: "merge",
     path: conflict.path,
@@ -285,6 +290,7 @@ function fromAutocommitConflict(
     hunks: conflict.hunks,
     baseSha: conflict.oursSha,
     theirsSha: conflict.theirsSha,
+    refusedSha: conflict.refusedSha,
   };
 }
 
@@ -332,7 +338,8 @@ function isLandState(value: unknown): value is LandState {
       typeof entry.reason === "string" &&
       typeof entry.detail === "string" &&
       (entry.baseSha === undefined || typeof entry.baseSha === "string") &&
-      (entry.theirsSha === undefined || typeof entry.theirsSha === "string")
+      (entry.theirsSha === undefined || typeof entry.theirsSha === "string") &&
+      (entry.refusedSha === undefined || typeof entry.refusedSha === "string")
     );
   });
 }
@@ -350,15 +357,6 @@ export function readState(scratchDir: string): LandState | undefined {
 /** True when `candidate` is `root` itself or sits under it. */
 function isInside(root: string, candidate: string): boolean {
   return candidate === root || candidate.startsWith(root + path.sep);
-}
-
-/** True when a value holds a C0 control (\x1e/\x1f split a log record). */
-function hasControlCharacter(value: string): boolean {
-  for (const character of value) {
-    const code = character.codePointAt(0) ?? 0;
-    if (code < 0x20 || code === 0x7f) return true;
-  }
-  return false;
 }
 
 /** A state-derived value that becomes a commit message must stay one line. */
@@ -522,11 +520,25 @@ export function autocommitMessage(
 
 export function distillMessage(ops: OpsFile, options: LandOptions): string {
   const summary = options.summary ?? ops.summary ?? "landed note ops";
-  const subject = `distill: ${summary.replace(/\s+/g, " ").trim()}`;
-  const trailers: string[] = [];
-  if (options.run !== undefined && options.run.length > 0) {
-    trailers.push(`Distill-Run: ${options.run}`);
+  // These values become trailers. One definition guards every writer: a
+  // newline forges a trailer line and \x1e/\x1f forge the log's framing.
+  if (hasControlCharacter(summary)) {
+    throw new LandError("the summary holds a control character");
   }
+  const run = options.run;
+  if (run === undefined || run.trim().length === 0) {
+    throw new LandError(
+      "a land commit needs a run id (the Distill-Run trailer)",
+    );
+  }
+  if (hasControlCharacter(run)) {
+    throw new LandError("the run id holds a control character");
+  }
+  if (options.through !== undefined && hasControlCharacter(options.through)) {
+    throw new LandError("the boundary holds a control character");
+  }
+  const subject = `distill: ${summary.replace(/\s+/g, " ").trim()}`;
+  const trailers: string[] = [`Distill-Run: ${run}`];
   if (options.through !== undefined && options.through.length > 0) {
     trailers.push(`Distill-Through: ${options.through}`);
   }
@@ -577,6 +589,17 @@ function buildCommitB(
   for (const target of opTargets(opsFile.ops, applyOptions)) {
     const entry = tree.get(options.prefix + target);
     if (entry === undefined) continue;
+    // A symlink or a gitlink entry cannot hold the op's text: writing one
+    // would turn origin's link into a plain file whose target is the body.
+    if (entry.mode !== "100644" && entry.mode !== "100755") {
+      notText.push({
+        kind: "ops",
+        path: target,
+        reason: "not-text",
+        detail: `${target} is not a regular text file (mode ${entry.mode}); land replays regular notes only`,
+      });
+      continue;
+    }
     const content = readBlobBySha(options.repoRoot, entry.sha);
     if (content === undefined) continue;
     if (!isTextNote(content)) {
@@ -719,12 +742,21 @@ function blockOnConflicts(
   throw new LandConflictError(state);
 }
 
-/** Stage the carried paths and fast-forward the main checkout. */
+/**
+ * Stage the carried paths and fast-forward the main checkout.
+ *
+ * The stage is commit (b)'s tree, never commit (a)'s: a note carried from
+ * another session may also be named by an op, and the checkout can only take
+ * the ff when index and worktree both hold the landed bytes. Reading (b) is
+ * also what keeps the landed note in the vault instead of behind a refused
+ * merge. Every path is validated before the first write: a refusal never
+ * leaves a half-synced checkout.
+ */
 export function syncCheckout(
   options: LandOptions,
   tip: string,
   carried: readonly CarriedFile[],
-  blobs: ReadonlyMap<string, string>,
+  tipTree: ReadonlyMap<string, TreeEntry>,
   sleep: (ms: number) => void,
 ): CheckoutOutcome {
   const branch = currentBranch(options.repoRoot);
@@ -742,20 +774,42 @@ export function syncCheckout(
       detail: `${head?.slice(0, 12) ?? "HEAD"} is not an ancestor of ${tip.slice(0, 12)}`,
     };
   }
-  // A 3-way merge can change a path beyond what the worktree holds; the
-  // checkout can only take the ff when the file already carries the landed
-  // bytes. This is the ff's own write, nothing else - and only when the file
-  // still holds what the plan read: an edit made inside the push window is
-  // never overwritten.
+  interface Sync {
+    file: CarriedFile;
+    absolute: string;
+    entry?: TreeEntry;
+    desired?: Buffer;
+    write: boolean;
+  }
+  const syncs: Sync[] = [];
   for (const file of carried) {
     const absolute = path.join(options.repoRoot, file.path);
+    const entry = tipTree.get(file.path);
+    const desired =
+      entry === undefined
+        ? undefined
+        : readBlobBySha(options.repoRoot, entry.sha);
+    if (entry !== undefined && desired === undefined) {
+      return {
+        state: "behind",
+        detail: `cannot read the landed blob for ${file.path}`,
+      };
+    }
     let disk: Buffer | undefined;
     try {
       disk = fs.readFileSync(absolute);
     } catch {
       disk = undefined;
     }
-    if (disk !== undefined && disk.equals(file.content)) continue;
+    if (desired !== undefined && disk?.equals(desired)) {
+      syncs.push({ file, absolute, entry, desired, write: false });
+      continue;
+    }
+    if (desired === undefined && disk === undefined) {
+      // Both the ops and the session removed it: nothing to write.
+      syncs.push({ file, absolute, entry, desired, write: false });
+      continue;
+    }
     // A deleted or rewritten file after the snapshot is the session's, not
     // ours: never resurrect it, never overwrite it.
     if (disk === undefined || !disk.equals(file.source)) {
@@ -780,26 +834,65 @@ export function syncCheckout(
         detail: file.path + " resolves outside the checkout; not written",
       };
     }
-    fs.mkdirSync(path.dirname(absolute), { recursive: true });
-    fs.writeFileSync(absolute, file.content);
+    syncs.push({ file, absolute, entry, desired, write: true });
   }
-  // index == worktree: the ff may then move those paths.
-  for (const file of carried) {
-    const sha =
-      blobs.get(file.path) ?? hashObject(options.repoRoot, file.content);
-    retryOnIndexLock(
-      () =>
-        gitOrThrow(
-          [
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            `${file.mode},${sha},${file.path}`,
-          ],
-          { cwd: options.repoRoot },
-        ),
-      sleep,
-    );
+  // A temp file plus rename: a hardlink to an inode outside the checkout is
+  // replaced, never written through, and the lstat check has no TOCTOU.
+  let counter = 0;
+  try {
+    for (const sync of syncs) {
+      if (!sync.write) continue;
+      if (sync.desired === undefined) {
+        fs.rmSync(sync.absolute, { force: true });
+        continue;
+      }
+      fs.mkdirSync(path.dirname(sync.absolute), { recursive: true });
+      const temp = path.join(
+        path.dirname(sync.absolute),
+        `.napkin-land-${process.pid}-${counter++}`,
+      );
+      fs.writeFileSync(temp, sync.desired);
+      try {
+        fs.renameSync(temp, sync.absolute);
+      } catch (error) {
+        fs.rmSync(temp, { force: true });
+        throw error;
+      }
+    }
+    // index == worktree == tip: the ff may then move those paths.
+    for (const sync of syncs) {
+      if (sync.entry === undefined) {
+        retryOnIndexLock(
+          () =>
+            gitOrThrow(
+              ["update-index", "--force-remove", "--", sync.file.path],
+              { cwd: options.repoRoot },
+            ),
+          sleep,
+        );
+      } else {
+        const entry = sync.entry;
+        retryOnIndexLock(
+          () =>
+            gitOrThrow(
+              [
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                `${entry.mode},${entry.sha},${sync.file.path}`,
+              ],
+              { cwd: options.repoRoot },
+            ),
+          sleep,
+        );
+      }
+    }
+  } catch (error) {
+    // The push already landed: never throw the run away after the fact.
+    return {
+      state: "behind",
+      detail: `the checkout could not be staged (${(error as Error).message}); run git merge --ff-only ${tip.slice(0, 12)} by hand`,
+    };
   }
   let stderr = "";
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -866,6 +959,7 @@ export function runLand(options: LandOptions): LandResult {
         skipRecentSeconds: options.skipRecentSeconds,
         checkoutHead,
         overrides: options.overrides,
+        insideVault: (repoPath) => insideVault(options.prefix, repoPath),
         now: now().getTime(),
       });
       if (plan.conflicts.length > 0) {
@@ -925,7 +1019,7 @@ export function runLand(options: LandOptions): LandResult {
           options,
           b.commit,
           plan.carried,
-          a.blobs,
+          readTree(options.repoRoot, b.commit),
           sleep,
         );
         if (
@@ -1040,12 +1134,17 @@ export function continueOptions(options: LandOptions): LandOptions {
       `the state file was written for ${state.origin}/${state.defaultBranch}, not ${options.origin}/${options.defaultBranch}; pass the same --origin and --default-branch`,
     );
   }
-  // The boundary advances the next run's window: a bare --continue with
-  // neither the wrapper's env nor the flag is refused rather than landing a
-  // commit (b) that re-reads the same delta.
-  if (state.through !== undefined && options.through === undefined) {
+  // The boundary advances the next run's window: a resume restores the one
+  // the blocked run pinned, and refuses a different one (a bare --continue
+  // used to land without any Distill-Through at all).
+  const through = options.through ?? state.through;
+  if (
+    state.through !== undefined &&
+    options.through !== undefined &&
+    options.through !== state.through
+  ) {
     throw new LandError(
-      `this run pinned the boundary "${state.through}"; pass --through ${state.through} (the printed command does)`,
+      `this run pinned the boundary "${state.through}", not "${options.through}"; pass --through ${state.through}`,
     );
   }
   const run = options.run ?? state.run;
@@ -1053,6 +1152,7 @@ export function continueOptions(options: LandOptions): LandOptions {
   const label = options.label ?? state.label;
   if (run !== undefined) requireSingleLine(run, "run");
   if (summary !== undefined) requireSingleLine(summary, "summary");
+  if (through !== undefined) requireSingleLine(through, "through");
   requireSingleLine(label, "label");
   const overrides = new Map<string, ResolutionOverride>();
   const missing: string[] = [];
@@ -1068,6 +1168,7 @@ export function continueOptions(options: LandOptions): LandOptions {
       content,
       baseSha: conflict.baseSha,
       theirsSha: conflict.theirsSha,
+      refusedSha: conflict.refusedSha,
     });
   }
   if (missing.length > 0) {
@@ -1081,6 +1182,7 @@ export function continueOptions(options: LandOptions): LandOptions {
     run,
     summary,
     label,
+    through,
     overrides,
   };
 }
@@ -1149,16 +1251,15 @@ export function previousDistill(
   repoRoot: string,
   tip: string,
 ): LandStatus["previous"] {
-  // Let git find the candidates (no 200-commit ceiling) and read trailers
-  // only from the LAST paragraph: that is git's own trailer block, so a
-  // forged line in the middle of commit (a)'s body cannot become a
-  // boundary.
-  const result = git(
+  // Let git find the candidates (no 200-commit ceiling), then read each
+  // body with its own call. The old in-band %x1f/%x1e framing was forgeable
+  // through ops.summary: free text is never a record separator.
+  const list = git(
     [
       "log",
       "-n",
       "20",
-      "--format=%H%x1f%B%x1e",
+      "--format=%H",
       "--grep=^Distill-",
       "--extended-regexp",
       tip,
@@ -1166,19 +1267,23 @@ export function previousDistill(
     ],
     { cwd: repoRoot },
   );
-  if (result.status !== 0) return null;
-  const records = result.stdout.toString("utf-8").split("\x1e");
-  for (const record of records) {
-    const [sha, body] = record.split("\x1f");
-    if (sha === undefined || body === undefined) continue;
+  if (list.status !== 0) return null;
+  for (const line of list.stdout.toString("utf-8").split("\n")) {
+    const commit = line.trim();
+    if (!/^[0-9a-f]{40,64}$/.test(commit)) continue;
+    const shown = git(["show", "-s", "--format=%B", commit], {
+      cwd: repoRoot,
+    });
+    if (shown.status !== 0) continue;
+    // Trailer lines are read only from the LAST paragraph: that is git's
+    // own trailer block, so a forged line in a commit (a) body cannot
+    // become a boundary.
+    const body = shown.stdout.toString("utf-8");
     const paragraphs = body.trim().split(/\n[ \t]*\n/);
     const trailers = paragraphs[paragraphs.length - 1] ?? "";
     const run = /^Distill-Run: (.+)$/m.exec(trailers)?.[1]?.trim();
     const through = /^Distill-Through: (.+)$/m.exec(trailers)?.[1]?.trim();
     if (run === undefined && through === undefined) continue;
-    const commit = sha.trim();
-    // A summary can carry \x1e/\x1f; only a real object id is a boundary.
-    if (!/^[0-9a-f]{40,64}$/.test(commit)) continue;
     if (revParse(repoRoot, commit) === undefined) continue;
     return { commit, run, through };
   }
@@ -1203,6 +1308,7 @@ export function landStatus(options: LandOptions, fetch = true): LandStatus {
       path.resolve(options.configPath),
     ],
     skipRecentSeconds: options.skipRecentSeconds,
+    insideVault: (repoPath) => insideVault(options.prefix, repoPath),
     checkoutHead: checkoutHead ?? base.sha,
   });
   return {

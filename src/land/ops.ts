@@ -1,5 +1,6 @@
 import { extractHeadings } from "../utils/markdown.js";
 import { resolveTemplateVariables } from "../utils/template-variables.js";
+import { hasControlCharacter } from "../utils/text.js";
 
 /**
  * The ops file a distill run returns (r3 §9 Q1 (a'), Q2, Q7 (c)).
@@ -238,6 +239,11 @@ export function parseOpsFile(raw: string): OpsParseResult {
   }
   const summary =
     typeof parsed.summary === "string" ? parsed.summary : undefined;
+  // The summary is commit (b)'s subject and the run's summary in the state:
+  // a newline or a record separator would forge a trailer.
+  if (summary !== undefined && hasControlCharacter(summary)) {
+    errors.push("summary must not hold a control character");
+  }
   const rawOps = parsed.ops;
   if (!Array.isArray(rawOps)) {
     errors.push("ops must be an array");
@@ -281,6 +287,17 @@ export function parseOpsFile(raw: string): OpsParseResult {
         !isPlainObject(entry.frontmatter)
       ) {
         errors.push(`${at}: frontmatter must be an object`);
+      }
+      if (isPlainObject(entry.frontmatter)) {
+        // A key is emitted verbatim; a newline or a colon would corrupt the
+        // block (and a newline would forge a line in the note).
+        for (const key of Object.keys(entry.frontmatter)) {
+          if (!/^[A-Za-z0-9_-]+$/.test(key)) {
+            errors.push(
+              `${at}: frontmatter key ${JSON.stringify(key)} is not a plain key`,
+            );
+          }
+        }
       }
       if (
         body === undefined &&
@@ -506,8 +523,15 @@ function mergeFrontmatter(
     const kept: string[] = [];
     let skip = false;
     for (const line of lines) {
-      // Block values continue with indentation or an indentless "- " list.
-      if (skip && (/^[ \t]/.test(line) || /^- /.test(line))) continue;
+      // Block values continue with indentation, an indentless "- " list, or
+      // a blank line: a blank line inside a block scalar is part of the
+      // value, not a separator (dropping only part leaves an orphan).
+      if (
+        skip &&
+        (/^[ \t]/.test(line) || /^- /.test(line) || line.trim().length === 0)
+      ) {
+        continue;
+      }
       skip = false;
       const key = /^([A-Za-z0-9_-]+):/.exec(line)?.[1];
       if (key !== undefined && keys.has(key)) {

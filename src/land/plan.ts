@@ -51,7 +51,8 @@ export type AutocommitConflictReason =
   | "binary"
   | "delete-modify"
   | "base-moved"
-  | "checkout-moved";
+  | "checkout-moved"
+  | "stale-resolution";
 
 export interface AutocommitConflict {
   path: string;
@@ -66,6 +67,8 @@ export interface AutocommitConflict {
   oursSha?: string;
   /** The worktree bytes the conflict wrote as .theirs. */
   theirsSha?: string;
+  /** A resolution digest that was refused: the same bytes are not fresh. */
+  refusedSha?: string;
 }
 
 /** A --continue resolution for one conflicted path. */
@@ -75,6 +78,8 @@ export interface ResolutionOverride {
   baseSha?: string;
   /** The worktree bytes the conflict was written against. */
   theirsSha?: string;
+  /** Set when these exact bytes were already refused once. */
+  refusedSha?: string;
 }
 
 export interface AutocommitPlan {
@@ -96,6 +101,8 @@ export interface PlanOptions {
   checkoutHead: string;
   /** Resolutions from a --continue: checkout path -> content it must use. */
   overrides?: ReadonlyMap<string, ResolutionOverride>;
+  /** False when a path is outside the vault and cannot be resolved. */
+  insideVault?: (repoPath: string) => boolean;
   now?: number;
 }
 
@@ -129,6 +136,20 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
   const carried: CarriedFile[] = [];
   const skipped: SkippedFile[] = [];
   const conflicts: AutocommitConflict[] = [];
+  const inside = options.insideVault ?? (() => true);
+  // A conflict outside the vault has no resolution path (readResolution
+  // refuses it), so carrying it would dead-end every --continue. It stays a
+  // dirty checkout file and lands in a later run.
+  const conflicted = (conflict: AutocommitConflict): void => {
+    if (!inside(conflict.path)) {
+      skipped.push({
+        path: conflict.path,
+        reason: "outside the vault; left for its own session",
+      });
+      return;
+    }
+    conflicts.push(conflict);
+  };
   const entries = statusEntries(options.root);
   // A worktree rename shows as a deletion plus an untracked copy. The
   // deletion never leaves, so carrying the copy would duplicate the note:
@@ -178,58 +199,55 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
     const base = readBlob(options.root, options.checkoutHead, entry.path);
     if (override !== undefined) {
       // A --continue resolution is final, but only for the base it was
-      // written against: a path origin moved again needs a fresh conflict,
-      // never the older resolution over the newer bytes.
-      // A resolution without a base stamp is not provably fresh; a path
-      // the base no longer has can only be an add/add resolution.
-      const stamped =
-        override.baseSha !== undefined ||
-        (oursEntry === undefined && override.baseSha === undefined);
-      if (
-        !stamped ||
-        (oursEntry !== undefined && oursEntry.sha !== override.baseSha)
-      ) {
-        conflicts.push({
-          path: entry.path,
-          base:
-            readBlob(options.root, options.checkoutHead, entry.path) ??
-            Buffer.alloc(0),
-          ours: ours ?? Buffer.alloc(0),
-          theirs: override.content,
-          hunks: [
-            `the base moved since ${entry.path}.resolved was written`,
-            `(was ${override.baseSha?.slice(0, 12) ?? "unstamped"}, now ${oursEntry?.sha.slice(0, 12) ?? "deleted"})`,
-            "re-resolve against the sides in this directory and continue again",
-          ].join("\n"),
-          reason: "base-moved",
-          oursSha: oursEntry?.sha,
-        });
-        continue;
-      }
+      // written against and the worktree side it saw. A path origin or the
+      // checkout moved again needs a fresh conflict, never the older
+      // resolution over the newer bytes. The refused resolution's own digest
+      // is carried so the same .resolved cannot land on the next --continue;
+      // only a rewritten file may pass.
       let disk: Buffer | undefined;
       try {
         disk = fs.readFileSync(absolute);
       } catch {
         disk = undefined;
       }
-      // The resolution was written against a specific worktree side; an edit
-      // made after the conflict wins, so it re-conflicts instead.
-      if (
-        override.theirsSha !== undefined &&
-        (disk === undefined || contentSha(disk) !== override.theirsSha)
-      ) {
-        conflicts.push({
+      const baseMatches =
+        oursEntry === undefined
+          ? override.baseSha === undefined
+          : override.baseSha === oursEntry.sha;
+      const theirsMatches =
+        override.theirsSha === undefined ||
+        (disk !== undefined && contentSha(disk) === override.theirsSha);
+      const refusedAgain =
+        override.refusedSha !== undefined &&
+        contentSha(override.content) === override.refusedSha;
+      if (!baseMatches || !theirsMatches || refusedAgain) {
+        conflicted({
           path: entry.path,
           base: base ?? Buffer.alloc(0),
           ours: ours ?? Buffer.alloc(0),
-          theirs: disk ?? Buffer.alloc(0),
+          theirs: disk ?? override.content,
           hunks: [
-            `${entry.path} changed in the checkout after its conflict was recorded`,
-            "the newer edit was kept; re-resolve against the sides in this directory",
-          ].join("\n"),
-          reason: "checkout-moved",
+            !baseMatches
+              ? `the base moved since ${entry.path}.resolved was written (was ${override.baseSha?.slice(0, 12) ?? "unstamped"}, now ${oursEntry?.sha.slice(0, 12) ?? "deleted"})`
+              : undefined,
+            !theirsMatches
+              ? `${entry.path} changed in the checkout after its conflict was recorded`
+              : undefined,
+            refusedAgain
+              ? `the resolution for ${entry.path} was already refused; rewrite it against the fresh sides`
+              : undefined,
+            "re-resolve against the sides in this directory and continue again",
+          ]
+            .filter((line) => line !== undefined)
+            .join("\n"),
+          reason: !baseMatches
+            ? "base-moved"
+            : !theirsMatches
+              ? "checkout-moved"
+              : "stale-resolution",
           oursSha: oursEntry?.sha,
           theirsSha: disk === undefined ? undefined : contentSha(disk),
+          refusedSha: contentSha(override.content),
         });
         continue;
       }
@@ -261,7 +279,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
       });
       continue;
     }
-    if (ours !== undefined && ours.equals(working)) {
+    if (ours?.equals(working)) {
       skipped.push({ path: entry.path, reason: "already in the base tree" });
       continue;
     }
@@ -278,7 +296,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
         });
         continue;
       }
-      conflicts.push({
+      conflicted({
         path: entry.path,
         base: Buffer.alloc(0),
         ours,
@@ -297,7 +315,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
       // The base tree no longer has the path (origin deleted it) while the
       // checkout holds a modified copy: a modify/delete is a conflict, not
       // a silent resurrection of the note.
-      conflicts.push({
+      conflicted({
         path: entry.path,
         base,
         ours: Buffer.alloc(0),
@@ -321,7 +339,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
       continue;
     }
     if (!isTextNote(base) || !isTextNote(ours) || !isTextNote(working)) {
-      conflicts.push({
+      conflicted({
         path: entry.path,
         base,
         ours,
@@ -347,7 +365,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
       });
       continue;
     }
-    conflicts.push({
+    conflicted({
       path: entry.path,
       base,
       ours,

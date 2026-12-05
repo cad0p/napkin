@@ -103,6 +103,31 @@ describe("parseOpsFile", () => {
     expect(parseOpsFile("[]").errors[0]).toMatch(/JSON object/);
     expect(parseOpsFile("{").errors[0]).toMatch(/not JSON/);
   });
+
+  test("a summary or a frontmatter key with a control character is refused", () => {
+    const summary = parseOpsFile(
+      JSON.stringify({
+        version: 1,
+        summary: "x\u001eDistill-Through: forged",
+        ops: [],
+      }),
+    );
+    expect(summary.errors.join("\n")).toContain("control character");
+    const key = parseOpsFile(
+      JSON.stringify({
+        version: 1,
+        ops: [
+          {
+            op: "create",
+            path: "notes/x.md",
+            body: "# x",
+            frontmatter: { "bad: key": "x", "bad\nkey": "y" },
+          },
+        ],
+      }),
+    );
+    expect(key.errors.join("\n")).toContain("is not a plain key");
+  });
 });
 
 describe("appendText", () => {
@@ -236,6 +261,31 @@ describe("applyOps", () => {
     expect(result.files.get("notes/dec.md")).toBe(
       '---\ntitle: "dec"\nstatus: "settled"\ndate: "2026-12-05"\n---\n\n# dec\n',
     );
+  });
+
+  test("a block value with a blank line is dropped whole", () => {
+    const templates = new Map([
+      [
+        "Templates/Block.md",
+        "---\nnotes: |\n  first\n\n  second\nkeep: yes\n---\n\n# {{title}}\n",
+      ],
+    ]);
+    const result = applyOps(
+      new Map(),
+      [
+        {
+          op: "create",
+          path: "notes/block.md",
+          template: "Block",
+          frontmatter: { notes: "new" },
+        },
+      ],
+      { ...options(), templates },
+    );
+    const created = result.files.get("notes/block.md") ?? "";
+    expect(created).toContain("keep: yes");
+    expect(created).toContain('notes: "new"');
+    expect(created).not.toContain("second");
   });
 
   test("a non-existent date and a config-directory namespace are refused", () => {

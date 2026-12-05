@@ -321,6 +321,23 @@ describe("what commit (a) refuses", () => {
     expect(landStatus(options(w)).previous?.through).toBe("entry-9");
   });
 
+  test("a worktree rename leaves the deletion and the copy local", () => {
+    const w = world();
+    const original = read(w.checkout, "notes/b.md");
+    fs.rmSync(path.join(w.checkout, "notes/b.md"));
+    write(w.checkout, "notes/moved.md", original);
+    writeOps(w, appendOps("notes/a.md", "- rename"));
+    const result = landIt(w);
+    expect(result.status).toBe("landed");
+    expect(
+      result.skipped.find((file) => file.path === "notes/moved.md")?.reason,
+    ).toContain("rename");
+    expect(show(w.origin as string, "main", "notes/b.md")).toContain(
+      "second note",
+    );
+    expect(() => show(w.origin as string, "main", "notes/moved.md")).toThrow();
+  });
+
   test("nothing to land still catches the checkout up", () => {
     const w = world();
     const other = session(w, "session-other");
@@ -572,6 +589,159 @@ describe("a moved origin", () => {
       "second note",
     );
     expect(branchHead(w.checkout)).toBe(branchHead(w.origin as string, "main"));
+    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+  });
+
+  test("a note with two conflicting hunks still takes the conflict protocol", () => {
+    const w = world();
+    const lines = (marker: string) =>
+      Array.from({ length: 31 }, (_, index) =>
+        index === 0
+          ? `line one, ${marker}`
+          : index === 28
+            ? `line 29, ${marker}`
+            : `line ${index + 1}`,
+      ).join("\n") + "\n";
+    write(w.checkout, "notes/a.md", lines("seed"));
+    git(w.checkout, "add", "-A");
+    git(w.checkout, "commit", "-q", "-m", "long note");
+    git(w.checkout, "push", "-q", "origin", "main");
+    const other = session(w, "session-other");
+    write(other, "notes/a.md", lines("upstream"));
+    pushFrom(w, other, "upstream moves two hunks");
+    write(w.checkout, "notes/a.md", lines("local"));
+    writeOps(w, appendOps("notes/b.md", "- two hunks"));
+    let blocked: LandConflictError | undefined;
+    try {
+      landIt(w);
+    } catch (e) {
+      expect(e).toBeInstanceOf(LandConflictError);
+      blocked = e as LandConflictError;
+    }
+    expect(blocked).toBeDefined();
+    expect(blocked?.conflicts[0]?.path).toBe("notes/a.md");
+    const hunks = fs.readFileSync(
+      path.join(w.scratch, "land/conflicts/notes/a.md.hunks"),
+      "utf-8",
+    );
+    // one marker per hunk: exactly two means merge-file exited 2
+    expect(hunks.match(/^<<<<<<< /gm)?.length).toBe(2);
+    write(w.scratch, "land/conflicts/notes/a.md.resolved", lines("merged"));
+    const resumed = landIt(w, continueOptions(options(w)));
+    expect(resumed.status).toBe("landed");
+    expect(show(w.origin as string, "main", "notes/a.md")).toBe(
+      lines("merged").trimEnd(),
+    );
+    expect(branchHead(w.checkout)).toBe(branchHead(w.origin as string, "main"));
+    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+  });
+
+  test("carries a dirty note the ops also change and the checkout takes the landed bytes", () => {
+    const w = world();
+    // the everyday shape: another session left the note dirty in the main
+    // checkout, and the ops append to that very note
+    write(w.checkout, "notes/a.md", "# A\nalpha line\nbeta line, local\n");
+    writeOps(w, appendOps("notes/a.md", "- op line"));
+    const result = landIt(w);
+    expect(result.status).toBe("landed");
+    expect(result.checkout.state).toBe("fast-forwarded");
+    expect(show(w.origin as string, "main", "notes/a.md")).toContain(
+      "beta line, local",
+    );
+    expect(show(w.origin as string, "main", "notes/a.md")).toContain(
+      "- op line",
+    );
+    expect(read(w.checkout, "notes/a.md")).toContain("- op line");
+    expect(branchHead(w.checkout)).toBe(result.sha);
+    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+    // and the next land does not re-conflict on the same note
+    writeOps(w, appendOps("notes/b.md", "- second land"));
+    expect(landIt(w).status).toBe("landed");
+  });
+
+  test("a resolution refused for a moved base cannot land on the next --continue", () => {
+    const w = world();
+    const other = session(w, "session-other");
+    write(other, "notes/a.md", "# A\nalpha line\nbeta line, upstream one\n");
+    pushFrom(w, other, "upstream one");
+    write(w.checkout, "notes/a.md", "# A\nalpha line\nbeta line, local\n");
+    writeOps(w, appendOps("notes/b.md", "- after the conflict"));
+    expect(() => landIt(w)).toThrow(LandConflictError);
+    expect(
+      fs.readFileSync(
+        path.join(w.scratch, "land/conflicts/notes/a.md.ours"),
+        "utf-8",
+      ),
+    ).toContain("upstream one");
+    write(
+      w.scratch,
+      "land/conflicts/notes/a.md.resolved",
+      "# A\nalpha line\nbeta line, resolved one\n",
+    );
+    // origin moves the same note again while the resolution sits in scratch
+    write(other, "notes/a.md", "# A\nalpha line\nbeta line, upstream two\n");
+    pushFrom(w, other, "upstream two");
+    expect(() => landIt(w, continueOptions(options(w)))).toThrow(
+      LandConflictError,
+    );
+    // the same bytes are still refused; only a rewritten file may pass
+    expect(() => landIt(w, continueOptions(options(w)))).toThrow(
+      LandConflictError,
+    );
+    const state = readState(w.scratch);
+    expect(state?.conflicts[0]?.reason).toBe("stale-resolution");
+    expect(state?.conflicts[0]?.refusedSha).toBeDefined();
+    write(
+      w.scratch,
+      "land/conflicts/notes/a.md.resolved",
+      "# A\nalpha line\nbeta line, upstream two\nbeta line, resolved two\n",
+    );
+    const resumed = landIt(w, continueOptions(options(w)));
+    expect(resumed.status).toBe("landed");
+    const landed = show(w.origin as string, "main", "notes/a.md");
+    expect(landed).toContain("upstream two");
+    expect(landed).toContain("resolved two");
+    expect(landed).not.toContain("resolved one");
+  });
+
+  test("an op cannot rewrite a symlink entry", () => {
+    const w = world();
+    const other = session(w, "session-other");
+    write(other, "notes/target.md", "# Target\n");
+    fs.symlinkSync("target.md", path.join(other, "notes/link.md"));
+    pushFrom(w, other, "a symlink note");
+    writeOps(w, appendOps("notes/link.md", "- never"));
+    let blocked: LandConflictError | undefined;
+    try {
+      landIt(w);
+    } catch (e) {
+      blocked = e as LandConflictError;
+    }
+    expect(blocked?.conflicts[0]?.reason).toBe("not-text");
+    expect(blocked?.conflicts[0]?.detail).toContain("mode 120000");
+    expect(
+      git(w.origin as string, "ls-tree", "main", "notes/link.md"),
+    ).toContain("120000");
+  });
+
+  test("a hardlink in the push window is replaced, never written through", () => {
+    const w = world();
+    const victim = path.join(w.root, "victim.md");
+    fs.writeFileSync(victim, "# A\nalpha line\nbeta line, local\n");
+    write(w.checkout, "notes/a.md", "# A\nalpha line\nbeta line, local\n");
+    writeOps(w, appendOps("notes/a.md", "- op line"));
+    const result = landIt(w, {
+      beforePush: () => {
+        const note = path.join(w.checkout, "notes/a.md");
+        fs.rmSync(note);
+        fs.linkSync(victim, note);
+      },
+    });
+    expect(result.status).toBe("landed");
+    expect(fs.readFileSync(victim, "utf-8")).toBe(
+      "# A\nalpha line\nbeta line, local\n",
+    );
+    expect(read(w.checkout, "notes/a.md")).toContain("- op line");
     expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
   });
 });
@@ -885,12 +1055,16 @@ describe("the CLI", () => {
       await attempt({ run: "run-1\nDistill-Through: forged" });
       await attempt({ run: "run-1", origin: "--force" });
       await attempt({ run: "run-1", "default-branch": "-x" });
+      await attempt({ run: "" });
     } finally {
       console.error = originalError;
       process.exit = originalExit;
     }
-    expect(codes).toEqual([2, 2, 2]);
-    expect(messages.join("\n")).toContain("--run must be a single line");
+    expect(codes).toEqual([2, 2, 2, 2]);
+    expect(messages.join("\n")).toContain(
+      "--run must not hold a control character",
+    );
+    expect(messages.join("\n")).toContain("--run <id> is required");
     expect(messages.join("\n")).toContain("not a git ref or remote name");
     // nothing was pushed by a refused invocation
     expect(branchHead(w.origin!, "main")).toBe(
@@ -916,6 +1090,7 @@ describe("the CLI", () => {
         ops: w.ops,
         scratch: w.scratch,
         run: "run-env",
+        through: "entry-cli-continue",
         "skip-recent-seconds": "0",
       } as never);
     } catch {
@@ -950,6 +1125,10 @@ describe("the CLI", () => {
     expect(show(w.origin as string, "main", "notes/a.md")).toContain(
       "beta line, resolved",
     );
+    // a bare --continue restores the boundary the blocked run pinned
+    expect(
+      body(w.origin as string, git(w.origin as string, "rev-parse", "main")),
+    ).toMatch(/^Distill-Through: entry-cli-continue$/m);
   });
 
   test("exits 13 on a conflict and prints the hunk and the next command", async () => {

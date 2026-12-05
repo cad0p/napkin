@@ -26,6 +26,7 @@ import {
   output,
   warn,
 } from "../utils/output.js";
+import { hasControlCharacter } from "../utils/text.js";
 import { findVault } from "../utils/vault.js";
 
 /**
@@ -86,8 +87,8 @@ topics: ops, commits, conflicts, status, retry`,
       carried.
 
   (b) distill: <summary>
-      The ops applied to (a)'s tree, with trailers Distill-Run and
-      Distill-Through when --run / --through are given.
+      The ops applied to (a)'s tree, with a Distill-Run trailer (required)
+      and Distill-Through when --through is given.
 
 Both are built from blobs with a per-run GIT_INDEX_FILE, so landing never
 commits on the checkout's branch and never leaves a stale copy behind.
@@ -109,9 +110,12 @@ topics: ops, commits, conflicts, status, retry`,
          file (<scratch>/ops.json) and run napkin land --continue.
 
 --continue re-fetches, rebuilds (a) and replays the ops on the fresh base.
-A resolution must be inside the vault, valid UTF-8, and contain no
-<<<<<<< / ======= / >>>>>>> markers. The state file is
-<scratch>/land/state.json; the exit code is 13.
+For merge and delete-modify, a resolution must be inside the vault, valid
+UTF-8, and contain no <<<<<<< / ======= / >>>>>>> markers; for binary it is
+raw bytes, written raw. A resolution is stamped with the base and worktree
+bytes it saw: if either moved, land re-conflicts and refuses the same bytes
+until the file is rewritten. The state file is <scratch>/land/state.json;
+the exit code is 13.
 
 topics: ops, commits, conflicts, status, retry`,
   status: `napkin land --status reports what a land would use and do, without
@@ -166,10 +170,10 @@ function resolveScratch(
   return chosen === undefined ? undefined : path.resolve(chosen);
 }
 
-/** A value that becomes a commit trailer must stay on one line. */
+/** A value that becomes a commit trailer must stay on one clean line. */
 function singleLineOption(value: string | undefined, name: string): void {
-  if (value !== undefined && /[\n\r\0]/.test(value)) {
-    throw new LandError(`${name} must be a single line`);
+  if (value !== undefined && hasControlCharacter(value)) {
+    throw new LandError(`${name} must not hold a control character`);
   }
 }
 
@@ -212,16 +216,39 @@ function baseOptions(
   singleLineOption(options.through, "--through");
   singleLineOption(options.summary, "--summary");
   singleLineOption(options.label, "--label");
-  const origin = options.origin ?? "origin";
+  // The wrapper names the remote and the branch; a flag may not silently
+  // retarget what the environment already pinned (the fence shape-checks
+  // these two but does not pin them).
+  const envOrigin = process.env.NAPKIN_DISTILL_ORIGIN;
+  if (
+    envOrigin !== undefined &&
+    options.origin !== undefined &&
+    options.origin !== envOrigin
+  ) {
+    throw new LandError(
+      `--origin "${options.origin}" disagrees with $NAPKIN_DISTILL_ORIGIN "${envOrigin}"`,
+    );
+  }
+  const origin = options.origin ?? envOrigin ?? "origin";
   refOption(origin, "--origin");
-  // The wrapper names the branch; otherwise it is main. Never inferred from
-  // a local tracking ref: the push target must not move under the run.
-  const defaultBranch =
-    options.defaultBranch ??
-    options["default-branch"] ??
-    process.env.NAPKIN_DISTILL_DEFAULT_BRANCH ??
-    "main";
+  const flagBranch = options.defaultBranch ?? options["default-branch"];
+  const envBranch = process.env.NAPKIN_DISTILL_DEFAULT_BRANCH;
+  if (
+    envBranch !== undefined &&
+    flagBranch !== undefined &&
+    flagBranch !== envBranch
+  ) {
+    throw new LandError(
+      `--default-branch "${flagBranch}" disagrees with $NAPKIN_DISTILL_DEFAULT_BRANCH "${envBranch}"`,
+    );
+  }
+  // Never inferred from a local tracking ref: the push target must not move
+  // under the run.
+  const defaultBranch = flagBranch ?? envBranch ?? "main";
   refOption(defaultBranch, "--default-branch");
+  const through = options.through ?? process.env.NAPKIN_DISTILL_THROUGH;
+  // The env value is a trailer exactly like the flag.
+  singleLineOption(through, "--through");
   return {
     ...paths,
     opsPath,
@@ -229,7 +256,7 @@ function baseOptions(
     run: options.run,
     // The wrapper pins the boundary in the environment (the fence refuses a
     // --through it did not name); the flag wins when it is given.
-    through: options.through ?? process.env.NAPKIN_DISTILL_THROUGH,
+    through,
     summary: options.summary,
     label: options.label,
     origin,
@@ -364,7 +391,10 @@ export async function land(opts: LandCommandOptions): Promise<void> {
     error("--ops <file> is required (or use --status / --explain <topic>)");
     process.exit(EXIT_USER_ERROR);
   }
-  if (!opts.continue && opts.run === undefined) {
+  if (
+    !opts.continue &&
+    (opts.run === undefined || opts.run.trim().length === 0)
+  ) {
     // Every landed distill commit carries its run id: without it the next
     // run's boundary cannot be read back.
     error(

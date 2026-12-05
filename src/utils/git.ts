@@ -380,8 +380,11 @@ export function mergeFile(
     ],
     { cwd },
   );
-  // 0 = clean, 1 = conflicts (the output still carries markers), else error.
-  if (result.status !== 0 && result.status !== 1) {
+  // git merge-file's exit status is the number of conflicting hunks (0 =
+  // clean), capped at 127: a note with two separate conflicts is still a
+  // conflict to report, not a crash. 128+ (or a negative spawn status) is a
+  // real error.
+  if (result.status < 0 || result.status > 127) {
     throw new Error(
       `git merge-file failed (${result.status}): ${result.stderr.trim()}`,
     );
