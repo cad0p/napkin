@@ -359,18 +359,23 @@ export function mergeFile(
   paths: { base: string; ours: string; theirs: string },
 ): MergeFileResult {
   const result = git(
+    // git merge-file's positional order is <current> <base> <other>: it
+    // applies (other - base) onto current. Land's sides are base = the
+    // checkout's HEAD, ours = origin, theirs = the file on disk, so the
+    // merge must be origin + (disk - HEAD) — NOT the other way round, which
+    // would drop origin's edit (red-team #135 round 2).
     [
       "merge-file",
       "-p",
       "--zdiff3",
       "-L",
-      "base",
-      "-L",
       "origin",
       "-L",
+      "base",
+      "-L",
       "checkout",
-      paths.base,
       paths.ours,
+      paths.base,
       paths.theirs,
     ],
     { cwd },

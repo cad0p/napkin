@@ -17,10 +17,10 @@ import {
   EXIT_ERROR,
   EXIT_USER_ERROR,
 } from "../utils/exit-codes.js";
-import { remoteDefaultBranch } from "../utils/git.js";
 import {
   error,
   hint,
+  jsonOutput,
   nextStep,
   type OutputOptions,
   output,
@@ -64,7 +64,10 @@ directory:
     {"op": "daily", "namespace": "work", "text": "- landed"}
   ]}
 
-Ops apply in array order to the tree of commit (a). An append replays cleanly
+create's \`template\` seeds the note from <templates.folder>/<name>.md with
+{{title}} (the basename), {{date}} and {{time}} resolved, its frontmatter
+kept in one block with the op's keys winning; a daily note uses the Daily
+Note template the same way. Ops apply in array order to the tree of commit (a). An append replays cleanly
 on a moved file; a replace conflicts when its anchor is gone or ambiguous; a
 create on a path that now exists degrades to an append. An append whose text
 is already at the end of the file or section is reported already-present, so
@@ -211,11 +214,12 @@ function baseOptions(
   singleLineOption(options.label, "--label");
   const origin = options.origin ?? "origin";
   refOption(origin, "--origin");
+  // The wrapper names the branch; otherwise it is main. Never inferred from
+  // a local tracking ref: the push target must not move under the run.
   const defaultBranch =
     options.defaultBranch ??
     options["default-branch"] ??
     process.env.NAPKIN_DISTILL_DEFAULT_BRANCH ??
-    remoteDefaultBranch(paths.repoRoot, origin) ??
     "main";
   refOption(defaultBranch, "--default-branch");
   return {
@@ -360,6 +364,14 @@ export async function land(opts: LandCommandOptions): Promise<void> {
     error("--ops <file> is required (or use --status / --explain <topic>)");
     process.exit(EXIT_USER_ERROR);
   }
+  if (!opts.continue && opts.run === undefined) {
+    // Every landed distill commit carries its run id: without it the next
+    // run's boundary cannot be read back.
+    error(
+      "--run <id> is required for a land (it becomes the Distill-Run trailer)",
+    );
+    process.exit(EXIT_USER_ERROR);
+  }
   if (scratchDir === undefined) {
     error("no --scratch, $NAPKIN_DISTILL_SCRATCH or --ops directory");
     process.exit(EXIT_USER_ERROR);
@@ -398,6 +410,14 @@ export async function land(opts: LandCommandOptions): Promise<void> {
     });
   } catch (e) {
     if (e instanceof LandConflictError) {
+      if (opts.json) {
+        jsonOutput({
+          status: "conflict",
+          conflicts: e.conflicts,
+          state: e.state,
+          next: continueCommand(e.state),
+        });
+      }
       error(`land blocked: ${e.conflicts.length} conflict(s)`);
       for (const conflict of e.conflicts) {
         const at =

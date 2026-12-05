@@ -4,6 +4,7 @@ import { loadConfig } from "../utils/config.js";
 import { listFiles, resolveFile } from "../utils/files.js";
 import { loadIgnorer } from "../utils/ignore.js";
 import { markSearchPathsDirty } from "../utils/search-freshness.js";
+import { resolveTemplateVariables } from "../utils/template-variables.js";
 import type { VaultInfo } from "../utils/vault.js";
 
 function getTemplateFolder(configPath: string): string {
@@ -20,13 +21,7 @@ export function listTemplates(v: VaultInfo): string[] {
 }
 
 function resolveVariables(content: string, title?: string): string {
-  const now = new Date();
-  const dateStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-  const timeStr = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
-  return content
-    .replace(/\{\{date\}\}/g, dateStr)
-    .replace(/\{\{time\}\}/g, timeStr)
-    .replace(/\{\{title\}\}/g, title || "Untitled");
+  return resolveTemplateVariables(content, title || "Untitled", new Date());
 }
 
 export function readTemplate(

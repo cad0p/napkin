@@ -116,6 +116,8 @@ export interface LandStateConflict {
   hunks?: string;
   /** The base tree's blob the conflict was computed against. */
   baseSha?: string;
+  /** The worktree bytes the conflict wrote as .theirs. */
+  theirsSha?: string;
 }
 
 export interface LandState {
@@ -239,6 +241,16 @@ export function continueCommand(state: LandState): string {
     state.run === undefined ? "" : shellWord(state.run),
     "--scratch",
     shellWord(state.scratch),
+    ...(state.through === undefined
+      ? []
+      : ["--through", shellWord(state.through)]),
+    ...(state.origin === "origin" ? [] : ["--origin", shellWord(state.origin)]),
+    ...(state.defaultBranch === "main"
+      ? []
+      : ["--default-branch", shellWord(state.defaultBranch)]),
+    ...(state.skipRecentSeconds === 3
+      ? []
+      : ["--skip-recent-seconds", String(state.skipRecentSeconds)]),
     "--continue",
   ];
   return args.filter((arg) => arg.length > 0).join(" ");
@@ -262,7 +274,9 @@ function fromAutocommitConflict(
       ? `${conflict.path} was deleted on the base and modified in the checkout; write ${conflict.path}.resolved to keep the local note`
       : conflict.reason === "base-moved"
         ? `${conflict.path} moved on the base after its resolution was written; re-resolve against the fresh sides`
-        : `both sides changed ${conflict.path}; write ${conflict.path}.resolved`;
+        : conflict.reason === "checkout-moved"
+          ? `${conflict.path} changed in the checkout after its conflict was recorded; re-resolve against the fresh sides`
+          : `both sides changed ${conflict.path}; write ${conflict.path}.resolved`;
   return {
     kind: "merge",
     path: conflict.path,
@@ -270,6 +284,7 @@ function fromAutocommitConflict(
     detail,
     hunks: conflict.hunks,
     baseSha: conflict.oursSha,
+    theirsSha: conflict.theirsSha,
   };
 }
 
@@ -297,6 +312,14 @@ function isLandState(value: unknown): value is LandState {
   if (!strings.every((key) => typeof state[key] === "string")) return false;
   if (state.version !== 1) return false;
   if (state.phase !== "conflict" && state.phase !== "landed") return false;
+  const optionalStrings = ["run", "through", "summary", "landed"];
+  if (
+    !optionalStrings.every(
+      (key) => state[key] === undefined || typeof state[key] === "string",
+    )
+  ) {
+    return false;
+  }
   if (typeof state.skipRecentSeconds !== "number") return false;
   if (typeof state.attempt !== "number") return false;
   if (!Array.isArray(state.conflicts)) return false;
@@ -308,7 +331,8 @@ function isLandState(value: unknown): value is LandState {
       typeof entry.path === "string" &&
       typeof entry.reason === "string" &&
       typeof entry.detail === "string" &&
-      (entry.baseSha === undefined || typeof entry.baseSha === "string")
+      (entry.baseSha === undefined || typeof entry.baseSha === "string") &&
+      (entry.theirsSha === undefined || typeof entry.theirsSha === "string")
     );
   });
 }
@@ -330,8 +354,9 @@ function isInside(root: string, candidate: string): boolean {
 
 /** A state-derived value that becomes a commit message must stay one line. */
 function requireSingleLine(value: string, name: string): void {
-  if (/[\n\r\0]/.test(value)) {
-    throw new LandError(`${name} in the state file is not a single line`);
+  // C0 controls (\x1e/\x1f included) would split a log record or a trailer.
+  if (/[\x00-\x1f\x7f]/.test(value)) {
+    throw new LandError(`${name} in the state file holds a control character`);
   }
 }
 
@@ -723,11 +748,28 @@ export function syncCheckout(
       disk = undefined;
     }
     if (disk !== undefined && disk.equals(file.content)) continue;
-    if (disk !== undefined && !disk.equals(file.source)) {
+    // A deleted or rewritten file after the snapshot is the session's, not
+    // ours: never resurrect it, never overwrite it.
+    if (disk === undefined || !disk.equals(file.source)) {
       return {
         state: "behind",
         detail:
           file.path + " changed after the snapshot; the newer file was kept",
+      };
+    }
+    // The path may have become a symlink in the push window: a write would
+    // follow it out of the checkout. lstat, and require the real parent to
+    // stay inside the checkout.
+    if (fs.lstatSync(absolute).isSymbolicLink()) {
+      return {
+        state: "behind",
+        detail: file.path + " became a symlink after the snapshot; not written",
+      };
+    }
+    if (!isInside(options.repoRoot, path.dirname(fs.realpathSync(absolute)))) {
+      return {
+        state: "behind",
+        detail: file.path + " resolves outside the checkout; not written",
       };
     }
     fs.mkdirSync(path.dirname(absolute), { recursive: true });
@@ -982,6 +1024,14 @@ export function continueOptions(options: LandOptions): LandOptions {
       `the state file names an ops file outside the scratch (${state.ops}); refusing`,
     );
   }
+  if (
+    state.origin !== options.origin ||
+    state.defaultBranch !== options.defaultBranch
+  ) {
+    throw new LandError(
+      `the state file was written for ${state.origin}/${state.defaultBranch}, not ${options.origin}/${options.defaultBranch}; pass the same --origin and --default-branch`,
+    );
+  }
   const run = options.run ?? state.run;
   const summary = options.summary ?? state.summary;
   const label = options.label ?? state.label;
@@ -998,7 +1048,11 @@ export function continueOptions(options: LandOptions): LandOptions {
       missing.push(side);
       continue;
     }
-    overrides.set(conflict.path, { content, baseSha: conflict.baseSha });
+    overrides.set(conflict.path, {
+      content,
+      baseSha: conflict.baseSha,
+      theirsSha: conflict.theirsSha,
+    });
   }
   if (missing.length > 0) {
     throw new LandError(
@@ -1032,7 +1086,7 @@ function readResolution(
       `${repoPath} is outside the vault; refusing the resolution`,
     );
   }
-  if (conflict.reason === "binary" || conflict.reason === "delete-modify") {
+  if (conflict.reason === "binary") {
     // The sides are not text: the resolution is raw bytes, kept verbatim.
     return content;
   }
@@ -1107,7 +1161,9 @@ export function previousDistill(
     const through = /^Distill-Through: (.+)$/m.exec(trailers)?.[1]?.trim();
     if (run === undefined && through === undefined) continue;
     const commit = sha.trim();
-    if (commit.length === 0) continue;
+    // A summary can carry \x1e/\x1f; only a real object id is a boundary.
+    if (!/^[0-9a-f]{40,64}$/.test(commit)) continue;
+    if (revParse(repoRoot, commit) === undefined) continue;
     return { commit, run, through };
   }
   return null;

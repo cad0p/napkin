@@ -1,4 +1,5 @@
 import { extractHeadings } from "../utils/markdown.js";
+import { resolveTemplateVariables } from "../utils/template-variables.js";
 
 /**
  * The ops file a distill run returns (r3 §9 Q1 (a'), Q2, Q7 (c)).
@@ -452,20 +453,6 @@ export function opTargets(
   return new Set(ops.map((op) => opTargetPath(op, options)));
 }
 
-/** {{title}}, {{date}} and {{time}}, as `template insert` resolves them. */
-export function resolveTemplateVariables(
-  content: string,
-  title: string,
-  date: Date,
-): string {
-  const dateStr = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-  const timeStr = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-  return content
-    .replace(/\{\{date\}\}/g, dateStr)
-    .replace(/\{\{time\}\}/g, timeStr)
-    .replace(/\{\{title\}\}/g, title);
-}
-
 /** Split a note's leading frontmatter block off its body. */
 function splitFrontmatter(content: string): {
   lines?: string[];
@@ -492,10 +479,20 @@ function mergeFrontmatter(
   const lines = [...(templateLines ?? [])];
   if (values !== undefined) {
     const keys = new Set(Object.keys(values));
-    const kept = lines.filter((line) => {
+    // A key's value may be a block (nested map or list): drop the key line
+    // AND its indented continuation, never leave an orphan behind.
+    const kept: string[] = [];
+    let skip = false;
+    for (const line of lines) {
+      if (skip && /^[ \t]/.test(line)) continue;
+      skip = false;
       const key = /^([A-Za-z0-9_-]+):/.exec(line)?.[1];
-      return key === undefined || !keys.has(key);
-    });
+      if (key !== undefined && keys.has(key)) {
+        skip = true;
+        continue;
+      }
+      kept.push(line);
+    }
     lines.length = 0;
     lines.push(...kept);
     for (const [key, value] of Object.entries(values)) {

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -49,7 +50,8 @@ export type AutocommitConflictReason =
   | "merge"
   | "binary"
   | "delete-modify"
-  | "base-moved";
+  | "base-moved"
+  | "checkout-moved";
 
 export interface AutocommitConflict {
   path: string;
@@ -62,6 +64,8 @@ export interface AutocommitConflict {
   reason: AutocommitConflictReason;
   /** The base tree's blob for the path, when it has one. */
   oursSha?: string;
+  /** The worktree bytes the conflict wrote as .theirs. */
+  theirsSha?: string;
 }
 
 /** A --continue resolution for one conflicted path. */
@@ -69,6 +73,8 @@ export interface ResolutionOverride {
   content: Buffer;
   /** The base tree blob the resolution was written against. */
   baseSha?: string;
+  /** The worktree bytes the conflict was written against. */
+  theirsSha?: string;
 }
 
 export interface AutocommitPlan {
@@ -97,6 +103,11 @@ function isUnderAny(candidate: string, roots: readonly string[]): boolean {
   return roots.some(
     (root) => candidate === root || candidate.startsWith(root + path.sep),
   );
+}
+
+/** A content stamp for a worktree side (not a git object id). */
+function contentSha(content: Buffer): string {
+  return createHash("sha256").update(content).digest("hex");
 }
 
 /** True when the checkout's copy of `absolute` is too young to trust. */
@@ -164,13 +175,19 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
       oursEntry === undefined
         ? undefined
         : readBlobBySha(options.root, oursEntry.sha);
+    const base = readBlob(options.root, options.checkoutHead, entry.path);
     if (override !== undefined) {
       // A --continue resolution is final, but only for the base it was
       // written against: a path origin moved again needs a fresh conflict,
       // never the older resolution over the newer bytes.
+      // A resolution without a base stamp is not provably fresh; a path
+      // the base no longer has can only be an add/add resolution.
+      const stamped =
+        override.baseSha !== undefined ||
+        (oursEntry === undefined && override.baseSha === undefined);
       if (
-        override.baseSha !== undefined &&
-        oursEntry?.sha !== override.baseSha
+        !stamped ||
+        (oursEntry !== undefined && oursEntry.sha !== override.baseSha)
       ) {
         conflicts.push({
           path: entry.path,
@@ -181,7 +198,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
           theirs: override.content,
           hunks: [
             `the base moved since ${entry.path}.resolved was written`,
-            `(was ${override.baseSha.slice(0, 12)}, now ${oursEntry?.sha.slice(0, 12) ?? "deleted"})`,
+            `(was ${override.baseSha?.slice(0, 12) ?? "unstamped"}, now ${oursEntry?.sha.slice(0, 12) ?? "deleted"})`,
             "re-resolve against the sides in this directory and continue again",
           ].join("\n"),
           reason: "base-moved",
@@ -194,6 +211,27 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
         disk = fs.readFileSync(absolute);
       } catch {
         disk = undefined;
+      }
+      // The resolution was written against a specific worktree side; an edit
+      // made after the conflict wins, so it re-conflicts instead.
+      if (
+        override.theirsSha !== undefined &&
+        (disk === undefined || contentSha(disk) !== override.theirsSha)
+      ) {
+        conflicts.push({
+          path: entry.path,
+          base: base ?? Buffer.alloc(0),
+          ours: ours ?? Buffer.alloc(0),
+          theirs: disk ?? Buffer.alloc(0),
+          hunks: [
+            `${entry.path} changed in the checkout after its conflict was recorded`,
+            "the newer edit was kept; re-resolve against the sides in this directory",
+          ].join("\n"),
+          reason: "checkout-moved",
+          oursSha: oursEntry?.sha,
+          theirsSha: disk === undefined ? undefined : contentSha(disk),
+        });
+        continue;
       }
       carried.push({
         path: entry.path,
@@ -223,7 +261,6 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
       });
       continue;
     }
-    const base = readBlob(options.root, options.checkoutHead, entry.path);
     if (ours !== undefined && ours.equals(working)) {
       skipped.push({ path: entry.path, reason: "already in the base tree" });
       continue;
@@ -252,6 +289,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
             : "binary file: no hunks; resolve by writing <path>.resolved",
         reason: isTextNote(ours) && isTextNote(working) ? "merge" : "binary",
         oursSha: oursEntry?.sha,
+        theirsSha: contentSha(working),
       });
       continue;
     }
@@ -269,6 +307,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
           "write <path>.resolved to keep the local note, or edit the ops file",
         ].join("\n"),
         reason: "delete-modify",
+        theirsSha: contentSha(working),
       });
       continue;
     }
@@ -290,6 +329,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
         hunks: "binary file: no hunks; resolve by writing <path>.resolved",
         reason: "binary",
         oursSha: oursEntry?.sha,
+        theirsSha: contentSha(working),
       });
       continue;
     }
@@ -315,6 +355,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
       hunks: merged.text,
       reason: "merge",
       oursSha: oursEntry?.sha,
+      theirsSha: contentSha(working),
     });
   }
   return { carried, skipped, conflicts };

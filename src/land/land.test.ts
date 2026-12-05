@@ -465,6 +465,22 @@ describe("a moved origin", () => {
     expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
   });
 
+  test("a clean same-note merge keeps both edits", () => {
+    const w = world();
+    const other = session(w, "session-other");
+    // origin changes the first line, the checkout the last: no overlap
+    write(other, "notes/a.md", "# A, upstream\nalpha line\nbeta line\n");
+    pushFrom(w, other, "upstream first line");
+    write(w.checkout, "notes/a.md", "# A\nalpha line\nbeta line, local\n");
+    writeOps(w, appendOps("notes/b.md", "- clean merge"));
+    const result = landIt(w);
+    expect(result.status).toBe("landed");
+    const merged = show(w.origin as string, "main", "notes/a.md");
+    expect(merged).toContain("# A, upstream");
+    expect(merged).toContain("beta line, local");
+    expect(merged).not.toContain("beta line\n");
+  });
+
   test("a same-note conflict writes the hunk and --continue lands", () => {
     const w = world();
     const other = session(w, "session-other");
@@ -739,6 +755,7 @@ describe("the CLI", () => {
         vault: w.checkout,
         ops: w.ops,
         scratch: w.scratch,
+        run: "run-json",
         "skip-recent-seconds": "0",
       } as never);
     } finally {
@@ -866,8 +883,8 @@ describe("the CLI", () => {
     };
     try {
       await attempt({ run: "run-1\nDistill-Through: forged" });
-      await attempt({ origin: "--force" });
-      await attempt({ "default-branch": "-x" });
+      await attempt({ run: "run-1", origin: "--force" });
+      await attempt({ run: "run-1", "default-branch": "-x" });
     } finally {
       console.error = originalError;
       process.exit = originalExit;
@@ -898,6 +915,7 @@ describe("the CLI", () => {
         vault: w.checkout,
         ops: w.ops,
         scratch: w.scratch,
+        run: "run-env",
         "skip-recent-seconds": "0",
       } as never);
     } catch {
@@ -960,6 +978,7 @@ describe("the CLI", () => {
         vault: w.checkout,
         ops: w.ops,
         scratch: w.scratch,
+        run: "run-conflict",
         origin: "origin",
         "skip-recent-seconds": "0",
       } as never);
