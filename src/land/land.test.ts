@@ -234,7 +234,9 @@ describe("commit (a): the whole checkout", () => {
     expect(show(w.origin as string, "main", "notes/b.md")).toContain(
       "second note, edited",
     );
-    expect(show(w.origin as string, "main", "notes/a.md")).toContain("- landed");
+    expect(show(w.origin as string, "main", "notes/a.md")).toContain(
+      "- landed",
+    );
     // the checkout is clean at origin's tip
     expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
     expect(branchHead(w.checkout)).toBe(tip);
@@ -253,7 +255,9 @@ describe("commit (a): the whole checkout", () => {
     const second = landIt(w);
     expect(second.status).toBe("landed");
     expect(second.carried.map((file) => file.path)).toEqual(["notes/late.md"]);
-    expect(show(w.origin as string, "main", "notes/late.md")).toContain("not yet");
+    expect(show(w.origin as string, "main", "notes/late.md")).toContain(
+      "not yet",
+    );
     expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
   });
 });
@@ -267,7 +271,9 @@ describe("commit (a): deletions and scratch", () => {
     expect(result.status).toBe("landed");
     expect(result.carried).toEqual([]);
     // origin still has the note; the deletion is not a content change
-    expect(show(w.origin as string, "main", "notes/b.md")).toContain("second note");
+    expect(show(w.origin as string, "main", "notes/b.md")).toContain(
+      "second note",
+    );
     const status = run(w.checkout, ["status", "--porcelain"]).stdout;
     // run() trims the leading column, so the unstaged deletion reads "D path"
     expect(status).toBe("D notes/b.md");
@@ -297,8 +303,12 @@ describe("a moved origin", () => {
     expect(result.status).toBe("landed");
     expect(result.attempts).toBe(1);
     // the 3-way merge carried the local edit on top of the moved origin
-    expect(show(w.origin as string, "main", "notes/a.md")).toContain("locally edited");
-    expect(show(w.origin as string, "main", "notes/b.md")).toContain("changed upstream");
+    expect(show(w.origin as string, "main", "notes/a.md")).toContain(
+      "locally edited",
+    );
+    expect(show(w.origin as string, "main", "notes/b.md")).toContain(
+      "changed upstream",
+    );
     expect(branchHead(w.checkout)).toBe(branchHead(w.origin as string, "main"));
     expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
   });
@@ -380,8 +390,12 @@ describe("a moved origin", () => {
     expect(show(w.origin as string, "main", "notes/b.md")).toContain(
       "- from the second land",
     );
-    expect(show(w.origin as string, "main", "notes/a.md")).toContain("alpha line");
-    expect(show(w.origin as string, "main", "notes/b.md")).toContain("second note");
+    expect(show(w.origin as string, "main", "notes/a.md")).toContain(
+      "alpha line",
+    );
+    expect(show(w.origin as string, "main", "notes/b.md")).toContain(
+      "second note",
+    );
     expect(branchHead(w.checkout)).toBe(branchHead(w.origin as string, "main"));
     expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
   });
@@ -473,6 +487,7 @@ describe("the commits and the report", () => {
     expect(before.base.source).toBe("origin/main");
     expect(before.carry.map((file) => file.path)).toContain("notes/mine.md");
     expect(before.checkout.dirty).toBe(1);
+    expect(before.checkout.ahead).toBe(0);
     expect(before.previous).toBeNull();
     // --status writes nothing
     const dirtyBefore = run(w.checkout, ["status", "--porcelain"]).stdout;
@@ -512,7 +527,9 @@ describe("the commits and the report", () => {
     const created = show(w.origin as string, "main", "notes/new.md");
     expect(created.startsWith('---\ntags: ["land"]\n---\n')).toBe(true);
     expect(created).toContain("# {{title}}");
-    expect(show(w.origin as string, "main", "notes/a.md")).toContain("- headed");
+    expect(show(w.origin as string, "main", "notes/a.md")).toContain(
+      "- headed",
+    );
 
     writeOps(w, {
       version: 1,
@@ -542,7 +559,9 @@ describe("the commits and the report", () => {
     });
     const resumed = landIt(w, continueOptions(options(w)));
     expect(resumed.status).toBe("landed");
-    expect(show(w.origin as string, "main", "notes/a.md")).toContain("- headed, fixed");
+    expect(show(w.origin as string, "main", "notes/a.md")).toContain(
+      "- headed, fixed",
+    );
   });
 });
 
@@ -582,6 +601,49 @@ describe("the CLI", () => {
     } finally {
       console.log = original;
     }
+  });
+
+  test("refuses trailer newlines and option-shaped refs", async () => {
+    const w = world();
+    writeOps(w, appendOps("notes/a.md", "- never lands"));
+    const originalError = console.error;
+    const originalExit = process.exit;
+    const messages: string[] = [];
+    const codes: number[] = [];
+    console.error = (...args: unknown[]) =>
+      messages.push(args.map(String).join(" "));
+    (process as unknown as Record<string, unknown>).exit = (value: number) => {
+      codes.push(value);
+      throw new Error("exit");
+    };
+    const attempt = async (extra: Record<string, unknown>) => {
+      try {
+        await land({
+          json: false,
+          vault: w.checkout,
+          ops: w.ops,
+          scratch: w.scratch,
+          ...extra,
+        } as never);
+      } catch {
+        // the stubbed exit throws
+      }
+    };
+    try {
+      await attempt({ run: "run-1\nDistill-Through: forged" });
+      await attempt({ origin: "--force" });
+      await attempt({ "default-branch": "-x" });
+    } finally {
+      console.error = originalError;
+      process.exit = originalExit;
+    }
+    expect(codes).toEqual([2, 2, 2]);
+    expect(messages.join("\n")).toContain("--run must be a single line");
+    expect(messages.join("\n")).toContain("not a git ref or remote name");
+    // nothing was pushed by a refused invocation
+    expect(branchHead(w.origin!, "main")).toBe(
+      git(w.checkout, "rev-parse", "main"),
+    );
   });
 
   test("exits 13 on a conflict and prints the hunk and the next command", async () => {

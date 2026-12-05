@@ -156,6 +156,27 @@ function resolveScratch(
   return chosen === undefined ? undefined : path.resolve(chosen);
 }
 
+/** A value that becomes a commit trailer must stay on one line. */
+function singleLineOption(value: string | undefined, name: string): void {
+  if (value !== undefined && /[\n\r\0]/.test(value)) {
+    throw new LandError(`${name} must be a single line`);
+  }
+}
+
+/** A remote or branch name, shaped like the fence's land-value check. */
+function refOption(value: string, name: string): void {
+  if (
+    value.length === 0 ||
+    value.length > 200 ||
+    value.startsWith("-") ||
+    value.startsWith("/") ||
+    value.split(/[\\/]+/).includes("..") ||
+    !/^[A-Za-z0-9._/-]+$/.test(value)
+  ) {
+    throw new LandError(`${name} "${value}" is not a git ref or remote name`);
+  }
+}
+
 function integerOption(
   value: string | undefined,
   name: string,
@@ -177,6 +198,15 @@ function baseOptions(
   scratchDir: string,
 ): LandOptions {
   const paths = landPaths(vault.contentPath, vault.configPath);
+  singleLineOption(options.run, "--run");
+  singleLineOption(options.through, "--through");
+  singleLineOption(options.summary, "--summary");
+  singleLineOption(options.label, "--label");
+  const origin = options.origin ?? "origin";
+  const defaultBranch =
+    options.defaultBranch ?? options["default-branch"] ?? "main";
+  refOption(origin, "--origin");
+  refOption(defaultBranch, "--default-branch");
   return {
     ...paths,
     opsPath,
@@ -185,8 +215,8 @@ function baseOptions(
     through: options.through,
     summary: options.summary,
     label: options.label ?? "napkin land",
-    origin: options.origin ?? "origin",
-    defaultBranch: options.defaultBranch ?? options["default-branch"] ?? "main",
+    origin,
+    defaultBranch,
     skipRecentSeconds: integerOption(
       options.skipRecentSeconds ?? options["skip-recent-seconds"],
       "--skip-recent-seconds",
@@ -262,7 +292,7 @@ export async function land(opts: LandCommandOptions): Promise<void> {
           }
           const checkout = status.checkout;
           console.log(
-            `checkout: ${checkout.branch ?? "detached"} at ${checkout.head ?? "none"}, ${checkout.behind} behind, ${checkout.dirty} dirty`,
+            `checkout: ${checkout.branch ?? "detached"} at ${checkout.head ?? "none"}, ${checkout.behind} behind, ${checkout.ahead} ahead, ${checkout.dirty} dirty`,
           );
           console.log(`carry: ${status.carry.length} file(s)`);
           for (const file of status.carry) {

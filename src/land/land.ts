@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { getDailyPath } from "../core/daily.js";
 import { loadConfig } from "../utils/config.js";
 import {
+  GitError,
   commitIdentity,
   commitTree,
   currentBranch,
@@ -179,12 +180,26 @@ export function landPaths(vaultRoot: string, configPath: string): LandPaths {
   return { vaultRoot, configPath, repoRoot: repo.root, prefix };
 }
 
-/** Traverse-safe path of a checkout path inside the conflicts directory. */
+/**
+ * The path of one conflict side. A git status path is repo-relative by
+ * construction, but it still has to be refused rather than joined when it
+ * climbs or is absolute: this is the one place land writes outside its own
+ * state directory.
+ */
 function conflictSide(
   scratchDir: string,
   repoPath: string,
   suffix: string,
 ): string {
+  const segments = repoPath.split(/[\\/]+/);
+  if (
+    repoPath.length === 0 ||
+    repoPath.includes("\0") ||
+    path.isAbsolute(repoPath) ||
+    segments.includes("..")
+  ) {
+    throw new LandError(`${repoPath || "(empty)"} cannot name a conflict side`);
+  }
   return path.join(conflictsDir(scratchDir), `${repoPath}.${suffix}`);
 }
 
@@ -256,6 +271,19 @@ export function readState(scratchDir: string): LandState | undefined {
 
 function jitter(attempt: number): number {
   return 50 + Math.floor(Math.random() * 200) * attempt;
+}
+
+/** Retry one index write once when another git process holds index.lock. */
+function retryOnIndexLock<T>(call: () => T, sleep: (ms: number) => void): T {
+  try {
+    return call();
+  } catch (error) {
+    if (error instanceof GitError && /index\.lock/i.test(error.stderr)) {
+      sleep(100);
+      return call();
+    }
+    throw error;
+  }
 }
 
 function waitDefault(ms: number): void {
@@ -622,14 +650,18 @@ export function syncCheckout(
   for (const file of carried) {
     const sha =
       blobs.get(file.path) ?? hashObject(options.repoRoot, file.content);
-    gitOrThrow(
-      [
-        "update-index",
-        "--add",
-        "--cacheinfo",
-        `${file.mode},${sha},${file.path}`,
-      ],
-      { cwd: options.repoRoot },
+    retryOnIndexLock(
+      () =>
+        gitOrThrow(
+          [
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            `${file.mode},${sha},${file.path}`,
+          ],
+          { cwd: options.repoRoot },
+        ),
+      sleep,
     );
   }
   let stderr = "";
@@ -747,6 +779,7 @@ export function runLand(options: LandOptions): LandResult {
       options.beforePush?.(attempt);
       const push = attemptLand(options, b.commit);
       if (push.ok) {
+        const headBefore = headCommit(options.repoRoot);
         const checkout = syncCheckout(
           options,
           b.commit,
@@ -759,6 +792,17 @@ export function runLand(options: LandOptions): LandResult {
           revParse(options.repoRoot, `refs/heads/${options.defaultBranch}`) !==
             b.commit
         ) {
+          // The local "push" is the checkout's own fast-forward. When the
+          // branch did not move and nothing raced it, the checkout is the
+          // blocker: report it, do not replay the same commits five times.
+          if (
+            checkout.state === "behind" &&
+            headCommit(options.repoRoot) === headBefore
+          ) {
+            throw new LandError(
+              `the checkout cannot fast-forward to ${b.commit.slice(0, 12)}: ${checkout.detail ?? "merge declined"}`,
+            );
+          }
           lastPush = {
             ok: false,
             rejected: true,
@@ -891,6 +935,8 @@ export interface LandStatus {
     branch?: string;
     head?: string;
     behind: number;
+    /** Local commits the base does not have: the ff cannot land on top. */
+    ahead: number;
     dirty: number;
     detached: boolean;
   };
@@ -954,6 +1000,10 @@ export function landStatus(options: LandOptions, fetch = true): LandStatus {
         checkoutHead === undefined
           ? 0
           : revListCount(options.repoRoot, `${checkoutHead}..${base.sha}`),
+      ahead:
+        checkoutHead === undefined
+          ? 0
+          : revListCount(options.repoRoot, `${base.sha}..${checkoutHead}`),
       dirty: statusEntries(options.repoRoot).filter((entry) => !entry.ignored)
         .length,
       detached: branch === undefined,
