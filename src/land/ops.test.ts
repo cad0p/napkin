@@ -93,9 +93,7 @@ describe("parseOpsFile", () => {
     const parsed = parseOpsFile(
       JSON.stringify({
         version: 1,
-        ops: [
-          { op: "append", path: "a.md", headingg: "Log", text: "- x" },
-        ],
+        ops: [{ op: "append", path: "a.md", headingg: "Log", text: "- x" }],
       }),
     );
     expect(parsed.errors.join("\n")).toContain('unknown field "headingg"');
