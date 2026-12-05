@@ -8,6 +8,7 @@ import {
   statusEntries,
   type TreeEntry,
 } from "../utils/git.js";
+import { isTextNote } from "./ops.js";
 
 /**
  * Commit (a): the autocommit of the main checkout (r3 §9 Q2, #175).
@@ -20,8 +21,14 @@ import {
  *
  * Deliberately NOT carried: deletions (re-landing a deleted note is the
  * data-loss class), renames, the run's scratch directory, the vault's
- * .napkin config and symlinks. A path modified inside the recent window is
- * skipped: it may still be mid-write and lands next time.
+ * .napkin config, symlinks and any path whose name holds a control
+ * character (a newline in a name would forge commit-message trailers).
+ * A path modified inside the recent window is skipped: it may still be
+ * mid-write and lands next time.
+ *
+ * The bytes a carried path replaces on disk are kept as `source`: the
+ * checkout sync writes the landed bytes only when the file still holds
+ * exactly those, never over an edit made inside the push window.
  */
 export interface CarriedFile {
   /** Path relative to the checkout root. */
@@ -29,6 +36,8 @@ export interface CarriedFile {
   content: Buffer;
   /** "100644" or "100755", from the on-disk executable bit. */
   mode: string;
+  /** The worktree bytes the plan merged against (never the vault's files). */
+  source: Buffer;
 }
 
 export interface SkippedFile {
@@ -36,16 +45,30 @@ export interface SkippedFile {
   reason: string;
 }
 
+export type AutocommitConflictReason =
+  | "merge"
+  | "binary"
+  | "delete-modify"
+  | "base-moved";
+
 export interface AutocommitConflict {
   path: string;
-  /** The three sides, for the scratch directory. */
-  base: string;
-  ours: string;
-  theirs: string;
+  /** The three sides, for the scratch directory (raw bytes). */
+  base: Buffer;
+  ours: Buffer;
+  theirs: Buffer;
   /** zdiff3 output with markers, for the human report. */
   hunks: string;
-  /** What the agent must write before --continue ("merge" or "binary"). */
-  reason: "merge" | "binary";
+  reason: AutocommitConflictReason;
+  /** The base tree's blob for the path, when it has one. */
+  oursSha?: string;
+}
+
+/** A --continue resolution for one conflicted path. */
+export interface ResolutionOverride {
+  content: Buffer;
+  /** The base tree blob the resolution was written against. */
+  baseSha?: string;
 }
 
 export interface AutocommitPlan {
@@ -65,8 +88,8 @@ export interface PlanOptions {
   skipRecentSeconds: number;
   /** The checkout's HEAD commit, for the 3-way base. */
   checkoutHead: string;
-  /** Resolution overrides from a --continue: path -> content it must use. */
-  overrides?: ReadonlyMap<string, Buffer>;
+  /** Resolutions from a --continue: checkout path -> content it must use. */
+  overrides?: ReadonlyMap<string, ResolutionOverride>;
   now?: number;
 }
 
@@ -86,14 +109,6 @@ function tooRecent(absolute: string, seconds: number, now: number): boolean {
   }
 }
 
-function blobText(content: Buffer | undefined): string {
-  return content === undefined ? "" : content.toString("utf-8");
-}
-
-function isBinary(content: Buffer): boolean {
-  return content.subarray(0, 8000).includes(0);
-}
-
 /**
  * Plan commit (a). Reads the checkout and the two blob sets, and writes
  * nothing: the caller hashes the carried bytes into a temporary index.
@@ -103,11 +118,24 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
   const carried: CarriedFile[] = [];
   const skipped: SkippedFile[] = [];
   const conflicts: AutocommitConflict[] = [];
-  for (const entry of statusEntries(options.root)) {
+  const entries = statusEntries(options.root);
+  // A worktree rename shows as a deletion plus an untracked copy. The
+  // deletion never leaves, so carrying the copy would duplicate the note:
+  // the same bytes as a path this status deletes stay local.
+  const deleted: Array<{ path: string; content: Buffer }> = [];
+  for (const entry of entries) {
+    if (!entry.code.includes("D") || entry.code.startsWith("R")) continue;
+    const content = readBlob(options.root, options.checkoutHead, entry.path);
+    if (content !== undefined) deleted.push({ path: entry.path, content });
+  }
+  for (const entry of entries) {
     const code = entry.code;
-    if (entry.ignored) continue;
     if (code.includes("D") || code.startsWith("R") || code.startsWith("C")) {
       skipped.push({ path: entry.path, reason: "not a content change" });
+      continue;
+    }
+    if (/[\n\r\0]/.test(entry.path)) {
+      skipped.push({ path: entry.path, reason: "the name holds a control character" });
       continue;
     }
     const absolute = path.join(options.root, entry.path);
@@ -128,10 +156,37 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
     }
     const mode = stat.mode & 0o111 ? "100755" : "100644";
     const override = options.overrides?.get(entry.path);
+    const oursEntry = options.baseTree.get(entry.path);
+    const ours =
+      oursEntry === undefined
+        ? undefined
+        : readBlobBySha(options.root, oursEntry.sha);
     if (override !== undefined) {
-      // A --continue resolution is final: it replaces the whole 3-way merge,
-      // not one side of it, so the bytes land exactly as written.
-      carried.push({ path: entry.path, content: override, mode });
+      // A --continue resolution is final, but only for the base it was
+      // written against: a path origin moved again needs a fresh conflict,
+      // never the older resolution over the newer bytes.
+      if (override.baseSha !== undefined && oursEntry?.sha !== override.baseSha) {
+        conflicts.push({
+          path: entry.path,
+          base: readBlob(options.root, options.checkoutHead, entry.path) ?? Buffer.alloc(0),
+          ours: ours ?? Buffer.alloc(0),
+          theirs: override.content,
+          hunks: [
+            `the base moved since ${entry.path}.resolved was written`,
+            `(was ${override.baseSha.slice(0, 12)}, now ${oursEntry?.sha.slice(0, 12) ?? "deleted"})`,
+            "re-resolve against the sides in this directory and continue again",
+          ].join("\n"),
+          reason: "base-moved",
+          oursSha: oursEntry?.sha,
+        });
+        continue;
+      }
+      carried.push({
+        path: entry.path,
+        content: override.content,
+        mode,
+        source: override.content,
+      });
       continue;
     }
     if (tooRecent(absolute, options.skipRecentSeconds, now)) {
@@ -145,52 +200,71 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
       skipped.push({ path: entry.path, reason: "unreadable" });
       continue;
     }
+    if (deleted.some((gone) => gone.content.equals(working))) {
+      skipped.push({
+        path: entry.path,
+        reason: "likely a worktree rename; the deletion stays local",
+      });
+      continue;
+    }
     const base = readBlob(options.root, options.checkoutHead, entry.path);
-    const oursEntry = options.baseTree.get(entry.path);
-    const ours =
-      oursEntry === undefined
-        ? undefined
-        : readBlobBySha(options.root, oursEntry.sha);
-    if (ours?.equals(working)) {
+    if (ours !== undefined && ours.equals(working)) {
       skipped.push({ path: entry.path, reason: "already in the base tree" });
       continue;
     }
     if (base === undefined) {
       // The checkout's HEAD does not have the path: either it is new there
-      // or the checkout is behind a base that added it. An add/add is a
-      // real conflict, not something to guess.
-      if (ours !== undefined) {
-        conflicts.push({
-          path: entry.path,
-          base: "",
-          ours: blobText(ours),
-          theirs: working.toString("utf-8"),
-          hunks: addAddHunks(ours, working),
-          reason: isBinary(ours) || isBinary(working) ? "binary" : "merge",
-        });
+      // or a base that added it is ahead. An add/add is a conflict, never
+      // a guess.
+      if (ours === undefined) {
+        carried.push({ path: entry.path, content: working, mode, source: working });
         continue;
       }
-      carried.push({ path: entry.path, content: working, mode });
+      conflicts.push({
+        path: entry.path,
+        base: Buffer.alloc(0),
+        ours,
+        theirs: working,
+        hunks:
+          isTextNote(ours) && isTextNote(working)
+            ? addAddHunks(ours, working)
+            : "binary file: no hunks; resolve by writing <path>.resolved",
+        reason:
+          isTextNote(ours) && isTextNote(working) ? "merge" : "binary",
+        oursSha: oursEntry?.sha,
+      });
       continue;
     }
     if (ours === undefined) {
       // The base tree no longer has the path (origin deleted it) while the
-      // checkout holds a modified copy: re-adding is not destructive.
-      carried.push({ path: entry.path, content: working, mode });
+      // checkout holds a modified copy: a modify/delete is a conflict, not
+      // a silent resurrection of the note.
+      conflicts.push({
+        path: entry.path,
+        base,
+        ours: Buffer.alloc(0),
+        theirs: working,
+        hunks: [
+          `${entry.path} was deleted on the base and modified in the checkout`,
+          "write <path>.resolved to keep the local note, or edit the ops file",
+        ].join("\n"),
+        reason: "delete-modify",
+      });
       continue;
     }
     if (base.equals(ours)) {
-      carried.push({ path: entry.path, content: working, mode });
+      carried.push({ path: entry.path, content: working, mode, source: working });
       continue;
     }
-    if (isBinary(base) || isBinary(ours) || isBinary(working)) {
+    if (!isTextNote(base) || !isTextNote(ours) || !isTextNote(working)) {
       conflicts.push({
         path: entry.path,
-        base: blobText(base),
-        ours: blobText(ours),
-        theirs: working.toString("utf-8"),
+        base,
+        ours,
+        theirs: working,
         hunks: "binary file: no hunks; resolve by writing <path>.resolved",
         reason: "binary",
+        oursSha: oursEntry?.sha,
       });
       continue;
     }
@@ -204,16 +278,18 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
         path: entry.path,
         content: Buffer.from(merged.text),
         mode,
+        source: working,
       });
       continue;
     }
     conflicts.push({
       path: entry.path,
-      base: base.toString("utf-8"),
-      ours: ours.toString("utf-8"),
-      theirs: working.toString("utf-8"),
+      base,
+      ours,
+      theirs: working,
       hunks: merged.text,
       reason: "merge",
+      oursSha: oursEntry?.sha,
     });
   }
   return { carried, skipped, conflicts };
@@ -223,15 +299,12 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
 function addAddHunks(ours: Buffer, theirs: Buffer): string {
   const left = ours.toString("utf-8");
   const right = theirs.toString("utf-8");
-  if (isBinary(ours) || isBinary(theirs)) {
-    return "binary file: no hunks; resolve by writing <path>.resolved";
-  }
   return [
-    "<<<<<<< ours (base tree)",
+    "<<<<<<< ours (the base tree)",
     left.replace(/\n+$/, ""),
     "=======",
     right.replace(/\n+$/, ""),
-    ">>>>>>> theirs (main checkout)",
+    ">>>>>>> theirs (the main checkout)",
     "",
   ].join("\n");
 }

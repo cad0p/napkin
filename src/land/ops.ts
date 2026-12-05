@@ -76,6 +76,8 @@ export interface Conflict {
     | "anchor-missing"
     | "anchor-ambiguous"
     | "template-missing"
+    | "invalid-path"
+    | "not-text"
     | "merge";
   /** What the agent needs to see: both sides, the headings, the anchor. */
   detail: string;
@@ -153,6 +155,39 @@ export function checkNotePath(value: string): string | undefined {
     return `${value} is not a markdown note`;
   }
   return undefined;
+}
+
+/** A text note: valid UTF-8 and no NUL byte. */
+export function isTextNote(content: Buffer): boolean {
+  if (content.subarray(0, 8000).includes(0)) return false;
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(content);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** A date that round-trips through the calendar (2026-02-30 is refused). */
+function isCalendarDate(value: string): boolean {
+  if (!DATE_ONLY.test(value)) return false;
+  const [year, month, day] = value.split("-").map((part) => Number(part));
+  const date = new Date(year, month - 1, day);
+  return (
+    date.getFullYear() === year &&
+    date.getMonth() === month - 1 &&
+    date.getDate() === day
+  );
+}
+
+/**
+ * A vault-relative path's note title: its basename without ".md". The
+ * template variables resolve to it, exactly as `napkin template insert`
+ * resolves {{title}}.
+ */
+export function noteTitle(notePath: string): string {
+  const base = notePath.split(/[\\/]+/).pop() ?? notePath;
+  return base.replace(/\.md$/i, "");
 }
 
 /** True when a value is a label: no path separator, no newline, no dot dot. */
@@ -277,11 +312,16 @@ export function parseOpsFile(raw: string): OpsParseResult {
       const text = stringField(entry, "text", errors, true);
       const heading = stringField(entry, "heading", errors, false);
       const date = stringField(entry, "date", errors, false);
-      if (namespace !== undefined && !isLabel(namespace)) {
-        errors.push(`${at}: namespace ${namespace} is not a label`);
+      if (namespace !== undefined) {
+        if (!isLabel(namespace)) {
+          errors.push(`${at}: namespace ${namespace} is not a label`);
+        } else {
+          const bad = checkNotePath(`${namespace}/daily.md`);
+          if (bad) errors.push(`${at}: namespace ${namespace}: ${bad}`);
+        }
       }
-      if (date !== undefined && !DATE_ONLY.test(date)) {
-        errors.push(`${at}: date ${date} is not YYYY-MM-DD`);
+      if (date !== undefined && !isCalendarDate(date)) {
+        errors.push(`${at}: date ${date} is not a real YYYY-MM-DD date`);
       }
       if (text !== undefined && text.trim().length === 0) {
         errors.push(`${at}: text is empty`);
@@ -391,6 +431,75 @@ export function countOccurrences(haystack: string, needle: string): number {
 }
 
 /**
+ * The one derivation of an op's target path: commit (b)'s base lookup,
+ * applyOps and the conflict report all use it, so `daily` cannot resolve
+ * to two different files.
+ */
+export function opTargetPath(op: LandOp, options: ApplyOptions): string {
+  if (op.op !== "daily") return op.path;
+  const date = dateOf(op, options);
+  return `${op.namespace}/${options.formatDaily(date)}`;
+}
+
+/** Every path an op list touches, derived once. */
+export function opTargets(
+  ops: readonly LandOp[],
+  options: ApplyOptions,
+): Set<string> {
+  return new Set(ops.map((op) => opTargetPath(op, options)));
+}
+
+/** {{title}}, {{date}} and {{time}}, as `template insert` resolves them. */
+export function resolveTemplateVariables(
+  content: string,
+  title: string,
+  date: Date,
+): string {
+  const dateStr = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  const timeStr = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  return content
+    .replace(/\{\{date\}\}/g, dateStr)
+    .replace(/\{\{time\}\}/g, timeStr)
+    .replace(/\{\{title\}\}/g, title);
+}
+
+/** Split a note's leading frontmatter block off its body. */
+function splitFrontmatter(content: string): {
+  lines?: string[];
+  body: string;
+} {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(content);
+  if (match === null) return { body: content };
+  return { lines: match[1].split(/\r?\n/), body: content.slice(match[0].length) };
+}
+
+/**
+ * One frontmatter block from the template's and the op's. The op wins on a
+ * key it names; the template's other top-level keys are kept. A note never
+ * carries two frontmatter blocks (the template is a document, not a body).
+ */
+function mergeFrontmatter(
+  templateLines: string[] | undefined,
+  values: Record<string, unknown> | undefined,
+): string | undefined {
+  const lines = [...(templateLines ?? [])];
+  if (values !== undefined) {
+    const keys = new Set(Object.keys(values));
+    const kept = lines.filter((line) => {
+      const key = /^([A-Za-z0-9_-]+):/.exec(line)?.[1];
+      return key === undefined || !keys.has(key);
+    });
+    lines.length = 0;
+    lines.push(...kept);
+    for (const [key, value] of Object.entries(values)) {
+      lines.push(`${key}: ${JSON.stringify(value)}`);
+    }
+  }
+  if (lines.length === 0) return undefined;
+  return ["---", ...lines, "---"].join("\n");
+}
+
+/**
  * Apply an ops file to a base tree (path -> content). Pure: the caller owns
  * I/O, so the whole replay contract is testable without a repository.
  */
@@ -404,10 +513,18 @@ export function applyOps(
   const conflicts: Conflict[] = [];
   ops.forEach((op, index) => {
     if (conflicts.length > 0) return;
-    const path =
-      op.op === "daily"
-        ? `${op.namespace}/${options.formatDaily(dateOf(op, options))}`
-        : op.path;
+    const path = opTargetPath(op, options);
+    const bad = checkNotePath(path);
+    if (bad !== undefined) {
+      conflicts.push({
+        kind: "ops",
+        path,
+        opIndex: index,
+        reason: "invalid-path",
+        detail: bad,
+      });
+      return;
+    }
     const current = files.get(path);
     if (op.op === "create") {
       if (current !== undefined) {
@@ -417,6 +534,7 @@ export function applyOps(
         return;
       }
       let templateBody = "";
+      let templateLines: string[] | undefined;
       if (op.template !== undefined) {
         const templatePath = `${options.templateFolder}/${op.template}.md`;
         const template = options.templates.get(templatePath);
@@ -430,12 +548,17 @@ export function applyOps(
           });
           return;
         }
-        templateBody = template;
+        const split = splitFrontmatter(template);
+        templateLines = split.lines;
+        templateBody = resolveTemplateVariables(
+          split.body,
+          noteTitle(path),
+          options.today,
+        );
       }
+      const frontmatter = mergeFrontmatter(templateLines, op.frontmatter);
       const parts: string[] = [];
-      if (op.frontmatter !== undefined) {
-        parts.push(renderFrontmatter(op.frontmatter));
-      }
+      if (frontmatter !== undefined) parts.push(frontmatter);
       const body = [templateBody, op.body ?? ""]
         .map((part) => part.replace(/\n+$/, ""))
         .filter((part) => part.length > 0)
@@ -458,6 +581,17 @@ export function applyOps(
       }
       const count = countOccurrences(current, op.old);
       if (count === 0) {
+        // The push may have landed and the reply was lost: a replacement
+        // whose `new` already sits in the note is done, not missing.
+        if (op.new.length > 0 && countOccurrences(current, op.new) > 0) {
+          applied.push({
+            index,
+            op: "replace",
+            path,
+            outcome: "already-present",
+          });
+          return;
+        }
         conflicts.push({
           kind: "ops",
           path,
@@ -482,9 +616,23 @@ export function applyOps(
       return;
     }
     // append and daily share the append contract.
-    const seed =
-      current ??
-      (op.op === "daily" ? (options.dailyTemplate ?? "") : undefined);
+    let seed = current;
+    if (op.op === "daily" && current === undefined) {
+      seed =
+        options.dailyTemplate === undefined
+          ? undefined
+          : resolveTemplateVariables(
+              splitFrontmatter(options.dailyTemplate).body,
+              noteTitle(path),
+              dateOf(op, options),
+            );
+      const templateLines = splitFrontmatter(options.dailyTemplate ?? "").lines;
+      if (seed !== undefined) {
+        const frontmatter = mergeFrontmatter(templateLines, undefined);
+        seed =
+          frontmatter === undefined ? seed : `${frontmatter}\n\n${seed}`;
+      }
+    }
     if (seed === undefined) {
       conflicts.push({
         kind: "ops",
