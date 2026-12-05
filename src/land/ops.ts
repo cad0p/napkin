@@ -151,6 +151,9 @@ export function checkNotePath(value: string): string | undefined {
   if (segments.includes(".git")) {
     return `${value} is inside .git`;
   }
+  if (segments.includes(".napkin")) {
+    return `${value} is inside the vault's .napkin config`;
+  }
   if (!NOTE_EXTENSION.test(value)) {
     return `${value} is not a markdown note`;
   }
@@ -470,7 +473,11 @@ function splitFrontmatter(content: string): {
 } {
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(content);
   if (match === null) return { body: content };
-  return { lines: match[1].split(/\r?\n/), body: content.slice(match[0].length) };
+  return {
+    lines: match[1].split(/\r?\n/),
+    // The block's own trailing newline is not part of the body.
+    body: content.slice(match[0].length).replace(/^\r?\n/, ""),
+  };
 }
 
 /**
@@ -549,10 +556,13 @@ export function applyOps(
           return;
         }
         const split = splitFrontmatter(template);
-        templateLines = split.lines;
+        const title = noteTitle(path);
+        templateLines = split.lines?.map((line) =>
+          resolveTemplateVariables(line, title, options.today),
+        );
         templateBody = resolveTemplateVariables(
           split.body,
-          noteTitle(path),
+          title,
           options.today,
         );
       }
@@ -626,11 +636,14 @@ export function applyOps(
               noteTitle(path),
               dateOf(op, options),
             );
-      const templateLines = splitFrontmatter(options.dailyTemplate ?? "").lines;
+      const templateLines = splitFrontmatter(
+        options.dailyTemplate ?? "",
+      ).lines?.map((line) =>
+        resolveTemplateVariables(line, noteTitle(path), dateOf(op, options)),
+      );
       if (seed !== undefined) {
         const frontmatter = mergeFrontmatter(templateLines, undefined);
-        seed =
-          frontmatter === undefined ? seed : `${frontmatter}\n\n${seed}`;
+        seed = frontmatter === undefined ? seed : `${frontmatter}\n\n${seed}`;
       }
     }
     if (seed === undefined) {

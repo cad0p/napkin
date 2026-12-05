@@ -85,7 +85,7 @@ describe("parseOpsFile", () => {
     expect(all).toContain("is absolute");
     expect(all).toContain("text is empty");
     expect(all).toContain("is not a label");
-    expect(all).toContain("is not YYYY-MM-DD");
+    expect(all).toContain("is not a real YYYY-MM-DD date");
     expect(all).toContain("op must be one of");
   });
 
@@ -144,8 +144,10 @@ describe("applyOps", () => {
       options(),
     );
     expect(result.conflicts).toEqual([]);
+    // {{title}} is the note's basename, {{date}} the run's local date: the
+    // template seeds a real note, it is not pasted raw.
     expect(result.files.get("notes/new.md")).toBe(
-      '---\ntags: ["x"]\ndate: "2026-12-05"\n---\n\n# {{title}}\n\n## Log\n\n# New\n\nBody.\n',
+      '---\ntags: ["x"]\ndate: "2026-12-05"\n---\n\n# new\n\n## Log\n\n# New\n\nBody.\n',
     );
     expect(result.applied[0]?.outcome).toBe("created");
   });
@@ -202,6 +204,51 @@ describe("applyOps", () => {
     expect(result.conflicts[0]?.detail).toContain("use create");
   });
 
+  test("a template's frontmatter is kept once, and the op wins on a key", () => {
+    const templates = new Map([
+      [
+        "Templates/Decision.md",
+        '---\ntitle: "{{title}}"\nstatus: open\n---\n\n# {{title}}\n',
+      ],
+    ]);
+    const result = applyOps(
+      new Map(),
+      [
+        {
+          op: "create",
+          path: "notes/dec.md",
+          template: "Decision",
+          frontmatter: { status: "settled", date: "2026-12-05" },
+        },
+      ],
+      { ...options(), templates },
+    );
+    expect(result.files.get("notes/dec.md")).toBe(
+      '---\ntitle: "dec"\nstatus: "settled"\ndate: "2026-12-05"\n---\n\n# dec\n',
+    );
+  });
+
+  test("a non-existent date and a config-directory namespace are refused", () => {
+    const dated = parseOpsFile(
+      JSON.stringify({
+        version: 1,
+        ops: [
+          { op: "daily", namespace: "work", text: "- x", date: "2026-02-30" },
+        ],
+      }),
+    );
+    expect(dated.errors.join("\n")).toContain("is not a real YYYY-MM-DD date");
+    const namespace = parseOpsFile(
+      JSON.stringify({
+        version: 1,
+        ops: [{ op: "daily", namespace: ".napkin", text: "- x" }],
+      }),
+    );
+    expect(namespace.errors.join("\n")).toContain(
+      "inside the vault's .napkin config",
+    );
+  });
+
   test("replace is exact-once", () => {
     const base = new Map([["notes/a.md", "status: open\nstatus: open\n"]]);
     const one = applyOps(
@@ -222,6 +269,21 @@ describe("applyOps", () => {
       [{ op: "replace", path: "notes/a.md", old: "gone", new: "x" }],
       options(),
     );
+    // a retry after a lost push reply: the replacement already happened
+    const replayed = applyOps(
+      new Map([["notes/a.md", "status: closed\n"]]),
+      [
+        {
+          op: "replace",
+          path: "notes/a.md",
+          old: "status: open",
+          new: "status: closed",
+        },
+      ],
+      options(),
+    );
+    expect(replayed.applied[0]?.outcome).toBe("already-present");
+    expect(replayed.conflicts).toEqual([]);
     expect(missing.conflicts[0]?.reason).toBe("anchor-missing");
   });
 
@@ -254,7 +316,7 @@ describe("applyOps", () => {
       options(),
     );
     expect(result.files.get("work/daily/2026-12-05.md")).toBe(
-      "# {{date}}\n\n- morning\n\n- shipped\n",
+      "# 2026-12-05\n\n- morning\n\n- shipped\n",
     );
     const dated = applyOps(
       new Map(),

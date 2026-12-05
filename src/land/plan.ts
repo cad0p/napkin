@@ -135,7 +135,10 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
       continue;
     }
     if (/[\n\r\0]/.test(entry.path)) {
-      skipped.push({ path: entry.path, reason: "the name holds a control character" });
+      skipped.push({
+        path: entry.path,
+        reason: "the name holds a control character",
+      });
       continue;
     }
     const absolute = path.join(options.root, entry.path);
@@ -165,10 +168,15 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
       // A --continue resolution is final, but only for the base it was
       // written against: a path origin moved again needs a fresh conflict,
       // never the older resolution over the newer bytes.
-      if (override.baseSha !== undefined && oursEntry?.sha !== override.baseSha) {
+      if (
+        override.baseSha !== undefined &&
+        oursEntry?.sha !== override.baseSha
+      ) {
         conflicts.push({
           path: entry.path,
-          base: readBlob(options.root, options.checkoutHead, entry.path) ?? Buffer.alloc(0),
+          base:
+            readBlob(options.root, options.checkoutHead, entry.path) ??
+            Buffer.alloc(0),
           ours: ours ?? Buffer.alloc(0),
           theirs: override.content,
           hunks: [
@@ -181,11 +189,19 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
         });
         continue;
       }
+      let disk: Buffer | undefined;
+      try {
+        disk = fs.readFileSync(absolute);
+      } catch {
+        disk = undefined;
+      }
       carried.push({
         path: entry.path,
         content: override.content,
         mode,
-        source: override.content,
+        // The worktree bytes the resolution replaces: the sync writes only
+        // if the file still holds these.
+        source: disk ?? override.content,
       });
       continue;
     }
@@ -217,7 +233,12 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
       // or a base that added it is ahead. An add/add is a conflict, never
       // a guess.
       if (ours === undefined) {
-        carried.push({ path: entry.path, content: working, mode, source: working });
+        carried.push({
+          path: entry.path,
+          content: working,
+          mode,
+          source: working,
+        });
         continue;
       }
       conflicts.push({
@@ -229,8 +250,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
           isTextNote(ours) && isTextNote(working)
             ? addAddHunks(ours, working)
             : "binary file: no hunks; resolve by writing <path>.resolved",
-        reason:
-          isTextNote(ours) && isTextNote(working) ? "merge" : "binary",
+        reason: isTextNote(ours) && isTextNote(working) ? "merge" : "binary",
         oursSha: oursEntry?.sha,
       });
       continue;
@@ -253,7 +273,12 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
       continue;
     }
     if (base.equals(ours)) {
-      carried.push({ path: entry.path, content: working, mode, source: working });
+      carried.push({
+        path: entry.path,
+        content: working,
+        mode,
+        source: working,
+      });
       continue;
     }
     if (!isTextNote(base) || !isTextNote(ours) || !isTextNote(working)) {

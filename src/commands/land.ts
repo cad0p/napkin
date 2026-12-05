@@ -1,3 +1,4 @@
+import * as os from "node:os";
 import * as path from "node:path";
 import {
   continueCommand,
@@ -5,6 +6,7 @@ import {
   LandConflictError,
   LandError,
   type LandOptions,
+  type LandResult,
   landPaths,
   landStatus,
   readState,
@@ -15,6 +17,7 @@ import {
   EXIT_ERROR,
   EXIT_USER_ERROR,
 } from "../utils/exit-codes.js";
+import { remoteDefaultBranch } from "../utils/git.js";
 import {
   error,
   hint,
@@ -91,8 +94,12 @@ topics: ops, commits, conflicts, status, retry`,
 
   merge  both sides changed a path commit (a) would carry. The three sides
          and the zdiff3 hunks are in <scratch>/land/conflicts/:
-           <path>.base  <path>.ours  <path>.theirs  <path>.hunks
-         Write <path>.resolved, then run napkin land --continue.
+           <path>.base     the checkout's HEAD blob (where the session started)
+           <path>.ours     origin's blob (where the base tree is now)
+           <path>.theirs   the file on disk in the main checkout
+           <path>.hunks    zdiff3, labelled base / origin / checkout
+         Write <path>.resolved, then run napkin land --continue. A binary
+         path carries raw bytes, and its resolution is written raw too.
 
   ops    an op cannot be applied: path missing, heading missing or not
          unique, anchor missing or ambiguous, template missing. Fix the ops
@@ -203,18 +210,24 @@ function baseOptions(
   singleLineOption(options.summary, "--summary");
   singleLineOption(options.label, "--label");
   const origin = options.origin ?? "origin";
-  const defaultBranch =
-    options.defaultBranch ?? options["default-branch"] ?? "main";
   refOption(origin, "--origin");
+  const defaultBranch =
+    options.defaultBranch ??
+    options["default-branch"] ??
+    process.env.NAPKIN_DISTILL_DEFAULT_BRANCH ??
+    remoteDefaultBranch(paths.repoRoot, origin) ??
+    "main";
   refOption(defaultBranch, "--default-branch");
   return {
     ...paths,
     opsPath,
     scratchDir,
     run: options.run,
-    through: options.through,
+    // The wrapper pins the boundary in the environment (the fence refuses a
+    // --through it did not name); the flag wins when it is given.
+    through: options.through ?? process.env.NAPKIN_DISTILL_THROUGH,
     summary: options.summary,
-    label: options.label ?? "napkin land",
+    label: options.label,
     origin,
     defaultBranch,
     skipRecentSeconds: integerOption(
@@ -222,6 +235,22 @@ function baseOptions(
       "--skip-recent-seconds",
       3,
     ),
+  };
+}
+
+/**
+ * The --json payload: the bytes stay internal. A carried note is a path and
+ * a size, never a Buffer's {type,data} array.
+ */
+function landJson(result: LandResult): Record<string, unknown> {
+  const { carried, ...rest } = result;
+  return {
+    ...rest,
+    carried: carried.map((file) => ({
+      path: file.path,
+      mode: file.mode,
+      bytes: file.content.length,
+    })),
   };
 }
 
@@ -271,18 +300,17 @@ export async function land(opts: LandCommandOptions): Promise<void> {
   const scratchDir = resolveScratch(opts, opsPath);
 
   if (opts.status) {
-    if (scratchDir === undefined) {
-      error(
-        "no --scratch, $NAPKIN_DISTILL_SCRATCH or --ops to resolve the scratch dir",
-      );
-      process.exit(EXIT_USER_ERROR);
-    }
+    // --status needs no scratch: only the `pending` field does, and a path
+    // that cannot hold a state file reports none.
+    const statusScratch =
+      scratchDir ?? path.join(os.tmpdir(), "napkin-land-status-no-scratch");
     try {
       const status = landStatus(
-        baseOptions(opts, vault, opsPath ?? "", scratchDir),
+        baseOptions(opts, vault, opsPath ?? "", statusScratch),
       );
       output(opts, {
         json: () => status,
+        quiet: () => {},
         human: () => {
           console.log(`base: ${status.base.sha} (${status.base.source})`);
           if (status.base.error !== undefined) {
@@ -328,7 +356,7 @@ export async function land(opts: LandCommandOptions): Promise<void> {
     }
   }
 
-  if (opsPath === undefined) {
+  if (opsPath === undefined && !opts.continue) {
     error("--ops <file> is required (or use --status / --explain <topic>)");
     process.exit(EXIT_USER_ERROR);
   }
@@ -338,7 +366,7 @@ export async function land(opts: LandCommandOptions): Promise<void> {
   }
 
   try {
-    let options = baseOptions(opts, vault, opsPath, scratchDir);
+    let options = baseOptions(opts, vault, opsPath ?? "", scratchDir);
     if (opts.continue) {
       const pending = readState(scratchDir);
       if (pending === undefined || pending.phase !== "conflict") {
@@ -351,7 +379,8 @@ export async function land(opts: LandCommandOptions): Promise<void> {
     const result = runLand(options);
     if (result.status === "nothing-to-land") {
       output(opts, {
-        json: () => result,
+        json: () => landJson(result),
+        quiet: () => console.log("nothing to land"),
         human: () => {
           printCarried(result);
           console.log("nothing to land");
@@ -360,7 +389,8 @@ export async function land(opts: LandCommandOptions): Promise<void> {
       return;
     }
     output(opts, {
-      json: () => result,
+      json: () => landJson(result),
+      quiet: () => console.log(`landed ${result.sha}`),
       human: () => {
         printCarried(result);
         console.log(`landed ${result.sha}`);

@@ -204,6 +204,12 @@ afterEach(() => {
   for (const made of worlds.splice(0)) made.cleanup();
 });
 
+/** The local date getDailyPath formats (never toISOString, which is UTC). */
+function todayLocal(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
 const appendOps = (rel: string, text: string) => ({
   version: 1,
   summary: `append to ${rel}`,
@@ -291,6 +297,152 @@ describe("commit (a): deletions and scratch", () => {
   });
 });
 
+describe("what commit (a) refuses", () => {
+  test("symlinks, .napkin/ and control-character names are never carried", () => {
+    const w = world();
+    fs.symlinkSync("a.md", path.join(w.checkout, "notes/link.md"));
+    write(w.checkout, ".napkin/local-note.md", "# local config\n");
+    write(w.checkout, "notes/z\nDistill-Through: forged.md", "# forged\n");
+    writeOps(w, appendOps("notes/a.md", "- guarded"));
+    const result = landIt(w);
+    expect(result.status).toBe("landed");
+    expect(result.carried).toEqual([]);
+    const files = git(
+      w.origin as string,
+      "ls-tree",
+      "-r",
+      "--name-only",
+      "main",
+    );
+    expect(files).not.toContain("notes/link.md");
+    expect(files).not.toContain(".napkin/local-note.md");
+    expect(files).not.toContain("notes/z\nDistill-Through: forged.md");
+    // the forged line never became a boundary trailer
+    expect(landStatus(options(w)).previous?.through).toBe("entry-9");
+  });
+
+  test("nothing to land still catches the checkout up", () => {
+    const w = world();
+    const other = session(w, "session-other");
+    write(other, "notes/b.md", "# B\nupstream only\n");
+    pushFrom(w, other, "upstream only");
+    writeOps(w, { version: 1, ops: [] });
+    const result = landIt(w);
+    expect(result.status).toBe("nothing-to-land");
+    expect(result.checkout.state).toBe("fast-forwarded");
+    expect(branchHead(w.checkout)).toBe(branchHead(w.origin as string, "main"));
+    expect(read(w.checkout, "notes/b.md")).toContain("upstream only");
+    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+  });
+
+  test("a newer edit inside the push window is not clobbered", () => {
+    const w = world();
+    write(w.checkout, "notes/mine.md", "# Mine\nplanned bytes\n");
+    writeOps(w, appendOps("notes/b.md", "- window"));
+    const result = landIt(w, {
+      beforePush: () => {
+        write(w.checkout, "notes/mine.md", "# Mine\nnewer bytes\n");
+      },
+    });
+    expect(result.status).toBe("landed");
+    expect(result.checkout.state).toBe("behind");
+    // the landed commit holds the planned bytes; the worktree keeps the
+    // newer edit (the ff could not run over it) and nobody was reverted
+    expect(show(w.origin as string, "main", "notes/mine.md")).toContain(
+      "planned bytes",
+    );
+    expect(read(w.checkout, "notes/mine.md")).toContain("newer bytes");
+  });
+});
+
+describe("conflicts that are not text", () => {
+  test("a non-UTF-8 note both sides changed is a binary conflict, and a raw resolution lands", () => {
+    const w = world();
+    // the bytes for "café" follow, in latin-1, then a newline
+    const latin = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]);
+    fs.writeFileSync(path.join(w.checkout, "notes/latin.md"), latin);
+    git(w.checkout, "add", "notes/latin.md");
+    git(w.checkout, "commit", "-q", "-m", "latin seed");
+    git(w.checkout, "push", "-q", "origin", "main");
+    const other = session(w, "session-latin");
+    fs.writeFileSync(
+      path.join(other, "notes/latin.md"),
+      Buffer.concat([latin, Buffer.from("origin line\n")]),
+    );
+    pushFrom(w, other, "latin origin");
+    fs.writeFileSync(
+      path.join(w.checkout, "notes/latin.md"),
+      Buffer.concat([latin, Buffer.from("local line\n")]),
+    );
+    writeOps(w, appendOps("notes/b.md", "- latin"));
+    let blocked: LandConflictError | undefined;
+    try {
+      landIt(w);
+    } catch (e) {
+      blocked = e as LandConflictError;
+    }
+    expect(blocked?.conflicts[0]?.reason).toBe("binary");
+    // raw bytes are accepted for a binary resolution
+    const resolved = Buffer.concat([
+      latin,
+      Buffer.from("origin line\nlocal line\n"),
+    ]);
+    fs.writeFileSync(
+      path.join(w.scratch, "land/conflicts/notes/latin.md.resolved"),
+      resolved,
+    );
+    const resumed = landIt(w, continueOptions(options(w)));
+    expect(resumed.status).toBe("landed");
+    const landed = run(w.origin as string, [
+      "show",
+      "main:notes/latin.md",
+    ]).stdout;
+    expect(landed.length).toBeGreaterThan(0);
+    expect(read(w.checkout, "notes/latin.md")).toContain("origin line");
+  });
+
+  test("a resolution written against an older base is refused, not applied", () => {
+    const w = world();
+    const other = session(w, "session-other");
+    write(other, "notes/a.md", "# A\nalpha line\nbeta line, upstream\n");
+    pushFrom(w, other, "upstream one");
+    write(w.checkout, "notes/a.md", "# A\nalpha line\nbeta line, local\n");
+    writeOps(w, appendOps("notes/b.md", "- moved base"));
+    expect(() => landIt(w)).toThrow(LandConflictError);
+    write(
+      w.scratch,
+      "land/conflicts/notes/a.md.resolved",
+      "# A\nalpha line\nbeta line, resolved\n",
+    );
+    // the base moves again before --continue
+    write(other, "notes/a.md", "# A\nalpha line\nbeta line, upstream two\n");
+    pushFrom(w, other, "upstream two");
+    let blocked: LandConflictError | undefined;
+    try {
+      landIt(w, continueOptions(options(w)));
+    } catch (e) {
+      blocked = e as LandConflictError;
+    }
+    expect(blocked?.conflicts[0]?.reason).toBe("base-moved");
+  });
+
+  test("a modify/delete is a conflict, not a silent resurrection", () => {
+    const w = world();
+    const other = session(w, "session-other");
+    fs.rmSync(path.join(other, "notes/b.md"));
+    pushFrom(w, other, "delete b upstream");
+    write(w.checkout, "notes/b.md", "# B\nkept locally\n");
+    writeOps(w, appendOps("notes/a.md", "- delete modify"));
+    let blocked: LandConflictError | undefined;
+    try {
+      landIt(w);
+    } catch (e) {
+      blocked = e as LandConflictError;
+    }
+    expect(blocked?.conflicts[0]?.reason).toBe("delete-modify");
+  });
+});
+
 describe("a moved origin", () => {
   test("lands when origin moved on another file", () => {
     const w = world();
@@ -356,8 +508,15 @@ describe("a moved origin", () => {
       "land/conflicts/notes/a.md.resolved",
       "# A\nalpha line\nbeta line, merged\n",
     );
-    const resumed = landIt(w, continueOptions(options(w)));
+    const resumed = landIt(
+      w,
+      continueOptions({ ...options(w), label: undefined }),
+    );
     expect(resumed.status).toBe("landed");
+    // the recorded label survives the resume (never "napkin land")
+    expect(subject(w.origin as string, resumed.commitA)).toContain(
+      "written by session distill",
+    );
     expect(show(w.origin as string, "main", "notes/a.md")).toContain(
       "beta line, merged",
     );
@@ -473,7 +632,7 @@ describe("the commits and the report", () => {
     const daily = show(
       w.origin as string,
       "main",
-      `notes/daily/${new Date().toISOString().slice(0, 10)}.md`,
+      `notes/daily/${todayLocal()}.md`,
     );
     expect(daily).toContain("- daily line");
   });
@@ -502,7 +661,8 @@ describe("the commits and the report", () => {
       run: "run-1",
       through: "entry-9",
     });
-    expect(after.pending?.phase).toBe("landed");
+    // a landed run is not a pending one
+    expect(after.pending).toBeUndefined();
     expect(dirtyBefore).toContain("notes/mine.md");
   });
 
@@ -526,7 +686,7 @@ describe("the commits and the report", () => {
     expect(result.status).toBe("landed");
     const created = show(w.origin as string, "main", "notes/new.md");
     expect(created.startsWith('---\ntags: ["land"]\n---\n')).toBe(true);
-    expect(created).toContain("# {{title}}");
+    expect(created).toContain("# new");
     expect(show(w.origin as string, "main", "notes/a.md")).toContain(
       "- headed",
     );
@@ -566,6 +726,52 @@ describe("the commits and the report", () => {
 });
 
 describe("the CLI", () => {
+  test("--json maps carried files to path/size, never a Buffer", async () => {
+    const w = world();
+    write(w.checkout, "notes/mine.md", "# Mine\njson\n");
+    writeOps(w, appendOps("notes/a.md", "- json"));
+    const logs: string[] = [];
+    const original = console.log;
+    console.log = (...args: unknown[]) => logs.push(args.map(String).join(" "));
+    try {
+      await land({
+        json: true,
+        vault: w.checkout,
+        ops: w.ops,
+        scratch: w.scratch,
+        "skip-recent-seconds": "0",
+      } as never);
+    } finally {
+      console.log = original;
+    }
+    const raw = logs.join("\n");
+    expect(raw).not.toContain('"Buffer"');
+    const payload = JSON.parse(raw);
+    expect(payload.carried).toEqual([
+      { path: "notes/mine.md", mode: "100644", bytes: 12 },
+    ]);
+    expect(payload.checkout.state).toBe("fast-forwarded");
+  });
+
+  test("--status works with no scratch and reports no pending run", async () => {
+    const w = world();
+    const logs: string[] = [];
+    const original = console.log;
+    console.log = (...args: unknown[]) => logs.push(args.map(String).join(" "));
+    try {
+      await land({
+        json: true,
+        vault: w.checkout,
+        status: true,
+      } as never);
+    } finally {
+      console.log = original;
+    }
+    const payload = JSON.parse(logs.join("\n"));
+    expect(payload.base.sha).toBe(branchHead(w.origin as string, "main"));
+    expect(payload.pending).toBeUndefined();
+  });
+
   test("prints landed <sha> and a --status payload", async () => {
     const w = world();
     write(w.checkout, "notes/mine.md", "# Mine\n");
@@ -601,6 +807,35 @@ describe("the CLI", () => {
     } finally {
       console.log = original;
     }
+  });
+
+  test("a forged state cannot retarget the ops file or the scratch", () => {
+    const w = world();
+    const other = session(w, "session-other");
+    write(other, "notes/a.md", "# A\nalpha line\nbeta line, upstream\n");
+    pushFrom(w, other, "upstream");
+    write(w.checkout, "notes/a.md", "# A\nalpha line\nbeta line, local\n");
+    writeOps(w, appendOps("notes/b.md", "- state"));
+    expect(() => landIt(w)).toThrow(LandConflictError);
+    const stateFile = path.join(w.scratch, "land/state.json");
+    const state = JSON.parse(fs.readFileSync(stateFile, "utf-8"));
+    const foreignOps = path.join(w.root, "faraway", "ops.json");
+    fs.mkdirSync(path.dirname(foreignOps), { recursive: true });
+    writeOps(w, appendOps("notes/a.md", "- foreign"), foreignOps);
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify({
+        ...state,
+        ops: foreignOps,
+        scratch: path.join(w.root, "faraway"),
+      }),
+    );
+    expect(() => continueOptions(options(w))).toThrow(/different scratch dir/);
+    fs.writeFileSync(stateFile, JSON.stringify({ ...state, ops: foreignOps }));
+    expect(() => continueOptions(options(w))).toThrow(/different ops file/);
+    fs.writeFileSync(stateFile, JSON.stringify({ ...state, conflicts: "x" }));
+    expect(() => readState(w.scratch)).not.toThrow();
+    expect(readState(w.scratch)).toBeUndefined();
   });
 
   test("refuses trailer newlines and option-shaped refs", async () => {
@@ -643,6 +878,59 @@ describe("the CLI", () => {
     // nothing was pushed by a refused invocation
     expect(branchHead(w.origin!, "main")).toBe(
       git(w.checkout, "rev-parse", "main"),
+    );
+  });
+
+  test("--continue needs no --ops when the scratch names the state", async () => {
+    const w = world();
+    const other = session(w, "session-other");
+    write(other, "notes/a.md", "# A\nalpha line\nbeta line, upstream\n");
+    pushFrom(w, other, "upstream");
+    write(w.checkout, "notes/a.md", "# A\nalpha line\nbeta line, local\n");
+    writeOps(w, appendOps("notes/b.md", "- env continue"));
+    const originalExit = process.exit;
+    (process as unknown as Record<string, unknown>).exit = () => {
+      throw new Error("exit");
+    };
+    try {
+      await land({
+        json: false,
+        vault: w.checkout,
+        ops: w.ops,
+        scratch: w.scratch,
+        "skip-recent-seconds": "0",
+      } as never);
+    } catch {
+      // the stubbed exit throws on the conflict
+    } finally {
+      process.exit = originalExit;
+    }
+    write(
+      w.scratch,
+      "land/conflicts/notes/a.md.resolved",
+      "# A\nalpha line\nbeta line, resolved\n",
+    );
+    const logs: string[] = [];
+    const original = console.log;
+    console.log = (...args: unknown[]) => logs.push(args.map(String).join(" "));
+    const previous = process.env.NAPKIN_DISTILL_SCRATCH;
+    process.env.NAPKIN_DISTILL_SCRATCH = w.scratch;
+    try {
+      await land({
+        json: false,
+        vault: w.checkout,
+        continue: true,
+        label: "distill",
+        "skip-recent-seconds": "0",
+      } as never);
+    } finally {
+      console.log = original;
+      if (previous === undefined) delete process.env.NAPKIN_DISTILL_SCRATCH;
+      else process.env.NAPKIN_DISTILL_SCRATCH = previous;
+    }
+    expect(logs.join("\n")).toMatch(/landed [0-9a-f]{40}/);
+    expect(show(w.origin as string, "main", "notes/a.md")).toContain(
+      "beta line, resolved",
     );
   });
 

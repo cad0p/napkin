@@ -259,6 +259,19 @@ napkin search "TODO" --no-snippets    # Files only
 echo "piped content" | napkin append "Note"  # Stdin support
 ```
 
+### Landing - `napkin land`
+
+The deterministic integration step of a distill run: it autocommits the main checkout into commit (a), replays a run's note ops onto a fresh `origin` tip into commit (b), pushes with a plain push as the compare-and-swap, and fast-forwards the checkout. Never force-pushes, never rewrites a path it did not change, never commits a stale copy.
+
+```bash
+napkin land --ops <file> --run <id> --scratch <dir>  # Land a run's ops (prints "landed <sha>")
+napkin land --status                                # Base, files commit (a) would carry, previous run
+napkin land --continue                              # Resume after a conflict, exit 13
+napkin land --explain conflicts                     # Also: --help <topic>
+```
+
+A conflict writes `<scratch>/land/conflicts/` and `<scratch>/land/state.json`, prints the sides and the next command, and exits 13.
+
 ### Files & Folders - `napkin file`
 
 ```bash

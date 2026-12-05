@@ -8,6 +8,9 @@ import { spawnSync } from "node:child_process";
  * command ever inherits a repository from the process cwd by accident: the
  * caller passes an explicit cwd and the repo is the one that contains it.
  */
+/** The stdout cap, named so a blob's overrun is diagnosable. */
+const MAX_BUFFER = 64 * 1024 * 1024;
+
 export interface GitResult {
   status: number;
   stdout: Buffer;
@@ -29,13 +32,16 @@ export function git(
     cwd: options.cwd,
     env: { ...process.env, ...options.env },
     input: options.input,
-    maxBuffer: 64 * 1024 * 1024,
+    maxBuffer: MAX_BUFFER,
     encoding: null,
   });
   if (result.error) {
-    throw new Error(
-      `git ${args.join(" ")} could not start: ${result.error.message}`,
-    );
+    const code = (result.error as NodeJS.ErrnoException).code;
+    const reason =
+      code === "ENOBUFS"
+        ? `output larger than the ${MAX_BUFFER / (1024 * 1024)} MiB cap`
+        : `could not start: ${result.error.message}`;
+    throw new Error(`git ${args.join(" ")}: ${reason}`);
   }
   return {
     status: result.status ?? -1,
@@ -196,11 +202,6 @@ export function revListCount(cwd: string, range: string): number {
   return Number.parseInt(result.stdout.toString().trim(), 10) || 0;
 }
 
-/** True when a ref exists. */
-export function refExists(cwd: string, ref: string): boolean {
-  return revParse(cwd, ref) !== undefined;
-}
-
 /** Write bytes to the object database and return the blob sha. */
 export function hashObject(cwd: string, content: Buffer): string {
   const result = gitOrThrow(["hash-object", "-w", "--stdin"], {
@@ -208,14 +209,6 @@ export function hashObject(cwd: string, content: Buffer): string {
     input: content,
   });
   return result.stdout.toString().trim();
-}
-
-/** Create an empty temporary index file path (caller owns the directory). */
-export function emptyIndex(cwd: string, indexPath: string): void {
-  gitOrThrow(["read-tree", "--empty"], {
-    cwd,
-    env: { GIT_INDEX_FILE: indexPath },
-  });
 }
 
 /** Point a temporary index at a tree. */
@@ -245,18 +238,6 @@ export function updateIndex(
       env: { GIT_INDEX_FILE: indexPath },
     },
   );
-}
-
-/** Remove one path from a temporary index (an op that deletes). */
-export function removeFromIndex(
-  cwd: string,
-  indexPath: string,
-  path: string,
-): void {
-  git(["update-index", "--force-remove", "--", path], {
-    cwd,
-    env: { GIT_INDEX_FILE: indexPath },
-  });
 }
 
 export function writeTree(cwd: string, indexPath: string): string {
@@ -317,8 +298,6 @@ export interface StatusEntry {
   path: string;
   /** "M" modified, "A" added (untracked), "D" deleted, "R" renamed, ... */
   code: string;
-  /** True when the path is ignored (never carried). */
-  ignored: boolean;
 }
 
 /**
@@ -342,7 +321,7 @@ export function statusEntries(cwd: string): StatusEntry[] {
     if (code.startsWith("R") || code.startsWith("C")) {
       index += 1;
     }
-    entries.push({ path, code, ignored: code.startsWith("!") });
+    entries.push({ path, code });
   }
   return entries;
 }
@@ -387,9 +366,9 @@ export function mergeFile(
       "-L",
       "base",
       "-L",
-      "ours",
+      "origin",
       "-L",
-      "theirs",
+      "checkout",
       paths.base,
       paths.ours,
       paths.theirs,

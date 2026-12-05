@@ -30,14 +30,16 @@ import {
   type AppliedOp,
   applyOps,
   type Conflict,
-  type LandOp,
+  isTextNote,
   type OpsFile,
+  opTargets,
   parseOpsFile,
 } from "./ops.js";
 import {
   type AutocommitConflict,
   type CarriedFile,
   planAutocommit,
+  type ResolutionOverride,
   type SkippedFile,
 } from "./plan.js";
 
@@ -71,12 +73,13 @@ export interface LandOptions extends LandPaths {
   run?: string;
   through?: string;
   summary?: string;
-  label: string;
+  /** Commit (a)'s "written by session"; defaults to "napkin land". */
+  label?: string;
   origin: string;
   defaultBranch: string;
   skipRecentSeconds: number;
   /** Resolutions from a --continue: checkout path -> content. */
-  overrides?: ReadonlyMap<string, Buffer>;
+  overrides?: ReadonlyMap<string, ResolutionOverride>;
   maxAttempts?: number;
   now?: () => Date;
   /** Test seam: the wait between push attempts. */
@@ -111,6 +114,8 @@ export interface LandStateConflict {
   detail: string;
   opIndex?: number;
   hunks?: string;
+  /** The base tree's blob the conflict was computed against. */
+  baseSha?: string;
 }
 
 export interface LandState {
@@ -207,11 +212,21 @@ function writeConflictSides(
   scratchDir: string,
   conflict: AutocommitConflict,
 ): void {
-  for (const side of ["base", "ours", "theirs", "hunks"] as const) {
+  for (const side of ["base", "ours", "theirs"] as const) {
     const file = conflictSide(scratchDir, conflict.path, side);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, conflict[side]);
   }
+  const hunks = conflictSide(scratchDir, conflict.path, "hunks");
+  fs.mkdirSync(path.dirname(hunks), { recursive: true });
+  fs.writeFileSync(hunks, conflict.hunks);
+}
+
+/** One shell word: quoted only when it would not survive as-is. */
+function shellWord(value: string): string {
+  return /^[A-Za-z0-9._/@%+=:,-]+$/.test(value)
+    ? value
+    : `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 /** The next command a blocked run must run, copy-pasteable. */
@@ -219,11 +234,11 @@ export function continueCommand(state: LandState): string {
   const args = [
     "napkin land",
     "--ops",
-    state.ops,
+    shellWord(state.ops),
     "--run",
-    state.run ?? "",
+    state.run === undefined ? "" : shellWord(state.run),
     "--scratch",
-    state.scratch,
+    shellWord(state.scratch),
     "--continue",
   ];
   return args.filter((arg) => arg.length > 0).join(" ");
@@ -242,12 +257,19 @@ function toStateConflict(conflict: Conflict): LandStateConflict {
 function fromAutocommitConflict(
   conflict: AutocommitConflict,
 ): LandStateConflict {
+  const detail =
+    conflict.reason === "delete-modify"
+      ? `${conflict.path} was deleted on the base and modified in the checkout; write ${conflict.path}.resolved to keep the local note`
+      : conflict.reason === "base-moved"
+        ? `${conflict.path} moved on the base after its resolution was written; re-resolve against the fresh sides`
+        : `both sides changed ${conflict.path}; write ${conflict.path}.resolved`;
   return {
     kind: "merge",
     path: conflict.path,
     reason: conflict.reason,
-    detail: `both sides changed ${conflict.path}; write ${conflict.path}.resolved`,
+    detail,
     hunks: conflict.hunks,
+    baseSha: conflict.oursSha,
   };
 }
 
@@ -259,18 +281,62 @@ function writeState(state: LandState): void {
   fs.renameSync(temp, file);
 }
 
+/** A shape check: `--continue` acts on this file, so it is untrusted JSON. */
+function isLandState(value: unknown): value is LandState {
+  if (typeof value !== "object" || value === null) return false;
+  const state = value as Record<string, unknown>;
+  const strings = [
+    "ops",
+    "scratch",
+    "label",
+    "origin",
+    "defaultBranch",
+    "base",
+    "at",
+  ];
+  if (!strings.every((key) => typeof state[key] === "string")) return false;
+  if (state.version !== 1) return false;
+  if (state.phase !== "conflict" && state.phase !== "landed") return false;
+  if (typeof state.skipRecentSeconds !== "number") return false;
+  if (typeof state.attempt !== "number") return false;
+  if (!Array.isArray(state.conflicts)) return false;
+  return state.conflicts.every((conflict) => {
+    if (typeof conflict !== "object" || conflict === null) return false;
+    const entry = conflict as Record<string, unknown>;
+    return (
+      (entry.kind === "ops" || entry.kind === "merge") &&
+      typeof entry.path === "string" &&
+      typeof entry.reason === "string" &&
+      typeof entry.detail === "string" &&
+      (entry.baseSha === undefined || typeof entry.baseSha === "string")
+    );
+  });
+}
+
 export function readState(scratchDir: string): LandState | undefined {
   try {
     const raw = fs.readFileSync(statePath(scratchDir), "utf-8");
-    const parsed = JSON.parse(raw) as LandState;
-    return parsed.version === 1 ? parsed : undefined;
+    const parsed: unknown = JSON.parse(raw);
+    return isLandState(parsed) ? parsed : undefined;
   } catch {
     return undefined;
   }
 }
 
-function jitter(attempt: number): number {
-  return 50 + Math.floor(Math.random() * 200) * attempt;
+/** True when `candidate` is `root` itself or sits under it. */
+function isInside(root: string, candidate: string): boolean {
+  return candidate === root || candidate.startsWith(root + path.sep);
+}
+
+/** A state-derived value that becomes a commit message must stay one line. */
+function requireSingleLine(value: string, name: string): void {
+  if (/[\n\r\0]/.test(value)) {
+    throw new LandError(`${name} in the state file is not a single line`);
+  }
+}
+
+function jitter(): number {
+  return 50 + Math.floor(Math.random() * 200);
 }
 
 /** Retry one index write once when another git process holds index.lock. */
@@ -317,15 +383,28 @@ export function fetchBase(options: {
   }
   let error: string | undefined;
   if (options.fetch !== false) {
+    // Fetch into the tracking ref this refspec names, never into
+    // FETCH_HEAD: another session's fetch may rewrite FETCH_HEAD between
+    // our fetch and our read. A "+" here forces the TRACKING ref, not a
+    // branch; nothing is pushed.
     const fetch = git(
-      ["fetch", "--quiet", origin, `refs/heads/${defaultBranch}`],
+      [
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        origin,
+        `+refs/heads/${defaultBranch}:refs/remotes/${origin}/${defaultBranch}`,
+      ],
       { cwd: repoRoot },
     );
     if (fetch.status === 0) {
-      const sha = revParse(repoRoot, "FETCH_HEAD");
-      if (sha !== undefined) {
+      const tracked = revParse(
+        repoRoot,
+        `refs/remotes/${origin}/${defaultBranch}`,
+      );
+      if (tracked !== undefined) {
         return {
-          sha,
+          sha: tracked,
           source: `${origin}/${defaultBranch}`,
           fetched: true,
         };
@@ -372,7 +451,10 @@ function buildCommitA(
       updateIndex(options.repoRoot, indexPath, file.mode, sha, file.path);
     }
     const tree = writeTree(options.repoRoot, indexPath);
-    const message = autocommitMessage(plan.carried, options.label);
+    const message = autocommitMessage(
+      plan.carried,
+      options.label ?? "napkin land",
+    );
     const commit = commitTree(
       options.repoRoot,
       tree,
@@ -398,7 +480,9 @@ export function autocommitMessage(
   lines.push("a 3-way merge against the checkout's HEAD, never a stale copy.");
   if (carried.length > 0) {
     lines.push("");
-    for (const file of carried) lines.push(`- ${file.path}`);
+    // JSON-quoted: a path is raw bytes from git status, and an unescaped
+    // newline in a name would forge a trailer in this very message.
+    for (const file of carried) lines.push(`- ${JSON.stringify(file.path)}`);
   }
   return `${lines.join("\n")}\n`;
 }
@@ -419,24 +503,6 @@ export function distillMessage(ops: OpsFile, options: LandOptions): string {
 }
 
 /** The vault-relative paths an op list touches, daily included. */
-function opTargets(
-  ops: readonly LandOp[],
-  formatDaily: (date: Date) => string,
-  today: Date,
-): Set<string> {
-  const targets = new Set<string>();
-  for (const op of ops) {
-    if (op.op === "daily") {
-      const date =
-        op.date === undefined ? today : new Date(`${op.date}T00:00:00`);
-      targets.add(`${op.namespace}/${formatDaily(date)}`);
-    } else {
-      targets.add(op.path);
-    }
-  }
-  return targets;
-}
-
 interface OpsBuild {
   commit: string;
   applied: AppliedOp[];
@@ -455,33 +521,46 @@ function buildCommitB(
   today: Date,
 ): OpsBuild {
   const tree = readTree(options.repoRoot, commitA);
-  const targets = opTargets(opsFile.ops, config.formatDaily, today);
-  const base = new Map<string, string>();
-  for (const target of targets) {
-    const entry = tree.get(options.prefix + target);
-    if (entry === undefined) continue;
-    const content = readBlobBySha(options.repoRoot, entry.sha);
-    if (content !== undefined) base.set(target, content.toString("utf-8"));
-  }
   const templates = new Map<string, string>();
   const folder = `${options.prefix}${config.templateFolder}/`;
   for (const [repoPath, entry] of tree) {
     if (!repoPath.startsWith(folder)) continue;
     const content = readBlobBySha(options.repoRoot, entry.sha);
-    if (content === undefined) continue;
+    if (content === undefined || !isTextNote(content)) continue;
     templates.set(
       repoPath.slice(options.prefix.length),
       content.toString("utf-8"),
     );
   }
-  const dailyTemplate = templates.get(`${config.templateFolder}/Daily Note.md`);
-  const applied = applyOps(base, opsFile.ops, {
+  const applyOptions = {
     formatDaily: config.formatDaily,
     today,
     templateFolder: config.templateFolder,
     templates,
-    dailyTemplate,
-  });
+    dailyTemplate: templates.get(`${config.templateFolder}/Daily Note.md`),
+  };
+  const base = new Map<string, string>();
+  const notText: Conflict[] = [];
+  for (const target of opTargets(opsFile.ops, applyOptions)) {
+    const entry = tree.get(options.prefix + target);
+    if (entry === undefined) continue;
+    const content = readBlobBySha(options.repoRoot, entry.sha);
+    if (content === undefined) continue;
+    if (!isTextNote(content)) {
+      notText.push({
+        kind: "ops",
+        path: target,
+        reason: "not-text",
+        detail: `${target} is not valid UTF-8; land replays text notes only`,
+      });
+      continue;
+    }
+    base.set(target, content.toString("utf-8"));
+  }
+  if (notText.length > 0) {
+    return { commit: commitA, applied: [], conflicts: notText, tree };
+  }
+  const applied = applyOps(base, opsFile.ops, applyOptions);
   if (applied.conflicts.length > 0) {
     return {
       commit: commitA,
@@ -594,7 +673,7 @@ function blockOnConflicts(
     run: options.run,
     through: options.through,
     summary: options.summary,
-    label: options.label,
+    label: options.label ?? "napkin land",
     origin: options.origin,
     defaultBranch: options.defaultBranch,
     skipRecentSeconds: options.skipRecentSeconds,
@@ -632,7 +711,9 @@ export function syncCheckout(
   }
   // A 3-way merge can change a path beyond what the worktree holds; the
   // checkout can only take the ff when the file already carries the landed
-  // bytes. This is the ff's own write, nothing else.
+  // bytes. This is the ff's own write, nothing else - and only when the file
+  // still holds what the plan read: an edit made inside the push window is
+  // never overwritten.
   for (const file of carried) {
     const absolute = path.join(options.repoRoot, file.path);
     let disk: Buffer | undefined;
@@ -641,10 +722,16 @@ export function syncCheckout(
     } catch {
       disk = undefined;
     }
-    if (disk === undefined || !disk.equals(file.content)) {
-      fs.mkdirSync(path.dirname(absolute), { recursive: true });
-      fs.writeFileSync(absolute, file.content);
+    if (disk !== undefined && disk.equals(file.content)) continue;
+    if (disk !== undefined && !disk.equals(file.source)) {
+      return {
+        state: "behind",
+        detail:
+          file.path + " changed after the snapshot; the newer file was kept",
+      };
     }
+    fs.mkdirSync(path.dirname(absolute), { recursive: true });
+    fs.writeFileSync(absolute, file.content);
   }
   // index == worktree: the ff may then move those paths.
   for (const file of carried) {
@@ -763,6 +850,10 @@ export function runLand(options: LandOptions): LandResult {
         );
       }
       if (b.commit === base.sha) {
+        // There is nothing to land, but the checkout may still be behind the
+        // base (a refused ff last run, or a clean checkout another session
+        // moved): catch it up now instead of reporting "already-at-tip".
+        const checkout = syncCheckout(options, base.sha, [], new Map(), sleep);
         return {
           status: "nothing-to-land",
           sha: base.sha,
@@ -772,7 +863,7 @@ export function runLand(options: LandOptions): LandResult {
           carried: plan.carried,
           skipped: plan.skipped,
           applied: b.applied,
-          checkout: { state: "already-at-tip", detail: "nothing to land" },
+          checkout,
           attempts: attempt,
         };
       }
@@ -809,7 +900,7 @@ export function runLand(options: LandOptions): LandResult {
             stderr: checkout.detail ?? "the local branch moved",
           };
           if (attempt < maxAttempts) {
-            sleep(jitter(attempt));
+            sleep(jitter());
             continue;
           }
           throw new LandError(
@@ -824,7 +915,7 @@ export function runLand(options: LandOptions): LandResult {
           run: options.run,
           through: options.through,
           summary: options.summary,
-          label: options.label,
+          label: options.label ?? "napkin land",
           origin: options.origin,
           defaultBranch: options.defaultBranch,
           skipRecentSeconds: options.skipRecentSeconds,
@@ -851,7 +942,7 @@ export function runLand(options: LandOptions): LandResult {
       if (!push.rejected) {
         throw new LandError(`git push failed: ${push.stderr}`);
       }
-      if (attempt < maxAttempts) sleep(jitter(attempt));
+      if (attempt < maxAttempts) sleep(jitter());
     }
     throw new LandError(
       `land gave up after ${maxAttempts} rejected pushes: ${lastPush?.stderr ?? "unknown error"}`,
@@ -869,17 +960,45 @@ export function continueOptions(options: LandOptions): LandOptions {
       `no blocked land in ${statePath(options.scratchDir)}; nothing to continue`,
     );
   }
-  const overrides = new Map<string, Buffer>();
+  // The state file lives in the run's scratch, which the fenced child can
+  // write: it may not retarget the scratch, the ops file, the remote or the
+  // branch. Only the run's identity (run id, summary, label) is advisory.
+  const stateScratch = path.resolve(state.scratch);
+  if (stateScratch !== path.resolve(options.scratchDir)) {
+    throw new LandError(
+      `the state file names a different scratch dir (${state.scratch}); refusing to resolve from it`,
+    );
+  }
+  const stateOps = path.resolve(state.ops);
+  const cliOps =
+    options.opsPath.length > 0 ? path.resolve(options.opsPath) : undefined;
+  if (cliOps !== undefined && cliOps !== stateOps) {
+    throw new LandError(
+      `the state file names a different ops file (${state.ops}) than --ops; refusing`,
+    );
+  }
+  if (cliOps === undefined && !isInside(stateScratch, stateOps)) {
+    throw new LandError(
+      `the state file names an ops file outside the scratch (${state.ops}); refusing`,
+    );
+  }
+  const run = options.run ?? state.run;
+  const summary = options.summary ?? state.summary;
+  const label = options.label ?? state.label;
+  if (run !== undefined) requireSingleLine(run, "run");
+  if (summary !== undefined) requireSingleLine(summary, "summary");
+  requireSingleLine(label, "label");
+  const overrides = new Map<string, ResolutionOverride>();
   const missing: string[] = [];
   for (const conflict of state.conflicts) {
     if (conflict.kind !== "merge") continue;
-    const side = conflictSide(state.scratch, conflict.path, "resolved");
-    const content = readResolution(side, conflict.path, options);
+    const side = conflictSide(options.scratchDir, conflict.path, "resolved");
+    const content = readResolution(side, conflict.path, options, conflict);
     if (content === undefined) {
       missing.push(side);
       continue;
     }
-    overrides.set(conflict.path, content);
+    overrides.set(conflict.path, { content, baseSha: conflict.baseSha });
   }
   if (missing.length > 0) {
     throw new LandError(
@@ -888,13 +1007,10 @@ export function continueOptions(options: LandOptions): LandOptions {
   }
   return {
     ...options,
-    opsPath: state.ops,
-    run: state.run,
-    through: state.through,
-    summary: state.summary,
-    origin: state.origin,
-    defaultBranch: state.defaultBranch,
-    skipRecentSeconds: state.skipRecentSeconds,
+    opsPath: stateOps,
+    run,
+    summary,
+    label,
     overrides,
   };
 }
@@ -903,6 +1019,7 @@ function readResolution(
   file: string,
   repoPath: string,
   options: LandOptions,
+  conflict: LandStateConflict,
 ): Buffer | undefined {
   let content: Buffer;
   try {
@@ -914,6 +1031,10 @@ function readResolution(
     throw new LandError(
       `${repoPath} is outside the vault; refusing the resolution`,
     );
+  }
+  if (conflict.reason === "binary" || conflict.reason === "delete-modify") {
+    // The sides are not text: the resolution is raw bytes, kept verbatim.
+    return content;
   }
   let decoded: string;
   try {
@@ -958,22 +1079,44 @@ export function previousDistill(
   repoRoot: string,
   tip: string,
 ): LandStatus["previous"] {
-  const result = git(["log", "-n", "200", "--format=%H%x1f%B%x1e", tip, "--"], {
-    cwd: repoRoot,
-  });
+  // Let git find the candidates (no 200-commit ceiling) and read trailers
+  // only from the LAST paragraph: that is git's own trailer block, so a
+  // forged line in the middle of commit (a)'s body cannot become a
+  // boundary.
+  const result = git(
+    [
+      "log",
+      "-n",
+      "20",
+      "--format=%H%x1f%B%x1e",
+      "--grep=^Distill-",
+      "--extended-regexp",
+      tip,
+      "--",
+    ],
+    { cwd: repoRoot },
+  );
   if (result.status !== 0) return null;
   const records = result.stdout.toString("utf-8").split("\x1e");
   for (const record of records) {
     const [sha, body] = record.split("\x1f");
     if (sha === undefined || body === undefined) continue;
-    const run = /^Distill-Run: (.+)$/m.exec(body)?.[1]?.trim();
-    const through = /^Distill-Through: (.+)$/m.exec(body)?.[1]?.trim();
+    const paragraphs = body.trim().split(/\n[ \t]*\n/);
+    const trailers = paragraphs[paragraphs.length - 1] ?? "";
+    const run = /^Distill-Run: (.+)$/m.exec(trailers)?.[1]?.trim();
+    const through = /^Distill-Through: (.+)$/m.exec(trailers)?.[1]?.trim();
     if (run === undefined && through === undefined) continue;
     const commit = sha.trim();
     if (commit.length === 0) continue;
     return { commit, run, through };
   }
   return null;
+}
+
+/** The blocked run in the state file, if the state is a conflict. */
+function pendingConflict(scratchDir: string): LandState | undefined {
+  const state = readState(scratchDir);
+  return state?.phase === "conflict" ? state : undefined;
 }
 
 export function landStatus(options: LandOptions, fetch = true): LandStatus {
@@ -1004,8 +1147,7 @@ export function landStatus(options: LandOptions, fetch = true): LandStatus {
         checkoutHead === undefined
           ? 0
           : revListCount(options.repoRoot, `${base.sha}..${checkoutHead}`),
-      dirty: statusEntries(options.repoRoot).filter((entry) => !entry.ignored)
-        .length,
+      dirty: statusEntries(options.repoRoot).length,
       detached: branch === undefined,
     },
     carry: plan.carried.map((file) => ({
@@ -1018,6 +1160,6 @@ export function landStatus(options: LandOptions, fetch = true): LandStatus {
       reason: conflict.reason,
     })),
     previous: previousDistill(options.repoRoot, base.sha),
-    pending: readState(options.scratchDir),
+    pending: pendingConflict(options.scratchDir),
   };
 }
