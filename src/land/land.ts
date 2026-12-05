@@ -365,9 +365,10 @@ function writeState(paths: LandPaths, state: LandState): void {
     throw new LandError("a land that writes state needs a run id");
   }
   const file = landStatePath(paths, run);
-  // The run id is the key. A different checkout, scratch or ops reusing it
-  // must not take the file over: the blocked land would lose the state its
-  // printed --continue needs.
+  // The run id is the key. A different checkout or scratch reusing it must
+  // not take the file over: the blocked land would lose the state its
+  // printed --continue needs. An ops file rewritten inside the same scratch
+  // is the same run workspace (the fence lets the child write it anyway).
   const existing = readState(paths, run);
   if (
     existing !== undefined &&
@@ -376,7 +377,7 @@ function writeState(paths: LandPaths, state: LandState): void {
       existing.prefix !== state.prefix)
   ) {
     throw new LandError(
-      `run "${run}" already has a land for ${existing.repoRoot} (scratch ${existing.scratch}); a different checkout, scratch or ops may not reuse the id`,
+      `run "${run}" already has a land for ${existing.repoRoot} (scratch ${existing.scratch}); a different checkout or scratch may not reuse the id`,
     );
   }
   fs.mkdirSync(path.dirname(file), { recursive: true });

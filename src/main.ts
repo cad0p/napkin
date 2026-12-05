@@ -247,8 +247,9 @@ program
     "after",
     `
 Landing prints "landed <sha>" (the head of commit (b)) and exits 0.
-A conflict writes the scratch's land/conflicts/ and land/state.json,
-prints the hunks and the exact next command, and exits 13.
+A conflict writes the sides to the scratch's land/conflicts/ and the
+authoritative state under <git-common-dir>/napkin-land/, prints the hunks
+and the exact next command (which carries --run), and exits 13.
 
 Help topics: napkin land --explain <topic>, or napkin land --help <topic>
              (ops, commits, conflicts, status, retry)`,
