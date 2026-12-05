@@ -794,6 +794,86 @@ describe("a moved origin", () => {
     expect(landed).not.toContain("resolved one");
   });
 
+  test("a leftover resolution from an earlier conflict is ignored, not fatal", () => {
+    const w = world();
+    const other = session(w, "session-other");
+    write(other, "notes/a.md", "# A\nalpha line\nbeta line, upstream\n");
+    pushFrom(w, other, "upstream");
+    write(w.checkout, "notes/a.md", "# A\nalpha line\nbeta line, local\n");
+    writeOps(w, appendOps("notes/b.md", "- first"));
+    expect(() => landIt(w)).toThrow(LandConflictError);
+    write(
+      w.scratch,
+      "land/conflicts/notes/a.md.resolved",
+      "# A\nalpha line\nbeta line, merged\n",
+    );
+    expect(landIt(w, continueOptions(options(w))).status).toBe("landed");
+    // a second conflict under the same run leaves notes/a.md.resolved behind
+    git(other, "fetch", "-q", "origin", "main");
+    git(other, "merge", "-q", "--ff-only", "FETCH_HEAD");
+    write(other, "notes/b.md", "# B\nfrom upstream\n");
+    pushFrom(w, other, "upstream moves b");
+    write(w.checkout, "notes/b.md", "# B\nlocally edited\n");
+    writeOps(w, appendOps("notes/b.md", "- second"));
+    expect(() => landIt(w)).toThrow(LandConflictError);
+    write(
+      w.scratch,
+      "land/conflicts/notes/b.md.resolved",
+      "# B\nfrom upstream\nlocally edited, resolved\n",
+    );
+    const resumed = landIt(w, continueOptions(options(w)));
+    expect(resumed.status).toBe("landed");
+    expect(resumed.ignoredResolutions).toEqual(["notes/a.md.resolved"]);
+  });
+
+  test("a shrunken re-conflict list keeps the accepted resolution blocked", () => {
+    const w = world();
+    const other = session(w, "session-other");
+    write(other, "notes/a.md", "# A\nalpha line\nbeta line, upstream a\n");
+    write(other, "notes/b.md", "# B\nsecond note, upstream b\n");
+    pushFrom(w, other, "upstream moves both");
+    write(w.checkout, "notes/a.md", "# A\nalpha line\nbeta line, local a\n");
+    write(w.checkout, "notes/b.md", "# B\nsecond note, local b\n");
+    writeOps(w, appendOps("notes/a.md", "- both"));
+    expect(() => landIt(w)).toThrow(LandConflictError);
+    write(
+      w.scratch,
+      "land/conflicts/notes/a.md.resolved",
+      "# A\nalpha line\nbeta line, resolved a one\n",
+    );
+    write(
+      w.scratch,
+      "land/conflicts/notes/b.md.resolved",
+      "# B\nsecond note, resolved b\n",
+    );
+    // origin moves only a.md: the re-conflict lists a.md, but b.md's
+    // accepted resolution must stay in the state for the next continue
+    write(other, "notes/a.md", "# A\nalpha line\nbeta line, upstream a two\n");
+    pushFrom(w, other, "upstream a again");
+    expect(() => landIt(w, continueOptions(options(w)))).toThrow(
+      LandConflictError,
+    );
+    const state = readState(options(w), "run-1");
+    expect(state?.conflicts.map((conflict) => conflict.path).sort()).toEqual([
+      "notes/a.md",
+      "notes/b.md",
+    ]);
+    write(
+      w.scratch,
+      "land/conflicts/notes/a.md.resolved",
+      "# A\nalpha line\nbeta line, upstream a two\nbeta line, resolved a two\n",
+    );
+    const resumed = landIt(w, continueOptions(options(w)));
+    expect(resumed.status).toBe("landed");
+    expect(resumed.ignoredResolutions).toEqual([]);
+    expect(show(w.origin as string, "main", "notes/a.md")).toContain(
+      "resolved a two",
+    );
+    expect(show(w.origin as string, "main", "notes/b.md")).toContain(
+      "resolved b",
+    );
+  });
+
   test("another scratch cannot take over a run id", () => {
     const w = world();
     const other = session(w, "session-other");
@@ -1241,12 +1321,12 @@ describe("the CLI", () => {
       /side for notes\/a.md changed/,
     );
     fs.writeFileSync(oursPath, ours);
-    // A .resolved the private conflict list never asked for is refused.
+    // A .resolved the private conflict list never asked for is ignored
+    // (never read) and reported; the fence has no rm, so it cannot be fatal.
     write(w.scratch, "land/conflicts/notes/forged.md.resolved", "# forged\n");
-    expect(() => continueOptions(options(w))).toThrow(
-      /not part of this land's conflicts/,
-    );
-    fs.rmSync(path.join(conflicts, "notes/forged.md.resolved"));
+    expect(continueOptions(options(w)).ignoredResolutions).toEqual([
+      "notes/forged.md.resolved",
+    ]);
     // A symlinked .resolved is not a regular file: refused, not followed.
     const resolvedFile = path.join(conflicts, "notes/a.md.resolved");
     const savedResolution = fs.readFileSync(resolvedFile);
@@ -1272,12 +1352,64 @@ describe("the CLI", () => {
     // and the halted run still lands with the private facts, not the forge
     const result = landIt(w, continueOptions(options(w)));
     expect(result.status).toBe("landed");
+    expect(result.ignoredResolutions).toEqual(["notes/forged.md.resolved"]);
     const landedBody = body(w.origin as string, result.sha);
     expect(landedBody).toMatch(/^Distill-Run: run-1$/m);
     expect(landedBody).toMatch(/^Distill-Through: entry-9$/m);
     expect(show(w.origin as string, "main", "notes/a.md")).toContain(
       "beta line, merged",
     );
+  });
+
+  test("--continue prints one ignored-resolution line", async () => {
+    const w = world();
+    const other = session(w, "session-other");
+    write(other, "notes/a.md", "# A\nalpha line\nbeta line, upstream\n");
+    pushFrom(w, other, "upstream");
+    write(w.checkout, "notes/a.md", "# A\nalpha line\nbeta line, local\n");
+    writeOps(w, appendOps("notes/b.md", "- ignored line"));
+    const originalExit = process.exit;
+    (process as unknown as Record<string, unknown>).exit = () => {
+      throw new Error("exit");
+    };
+    try {
+      await land({
+        json: false,
+        vault: w.checkout,
+        ops: w.ops,
+        scratch: w.scratch,
+        run: "run-ignored",
+        "skip-recent-seconds": "0",
+      } as never);
+    } catch {
+      // the stubbed exit throws on the conflict
+    } finally {
+      process.exit = originalExit;
+    }
+    write(
+      w.scratch,
+      "land/conflicts/notes/a.md.resolved",
+      "# A\nalpha line\nbeta line, merged\n",
+    );
+    write(w.scratch, "land/conflicts/notes/forged.md.resolved", "# forged\n");
+    const logs: string[] = [];
+    const original = console.log;
+    console.log = (...args: unknown[]) => logs.push(args.map(String).join(" "));
+    try {
+      await land({
+        json: false,
+        vault: w.checkout,
+        scratch: w.scratch,
+        run: "run-ignored",
+        continue: true,
+      } as never);
+    } finally {
+      console.log = original;
+    }
+    expect(logs.join("\n")).toContain(
+      "ignored 1 stale resolution file(s): notes/forged.md.resolved",
+    );
+    expect(logs.join("\n")).toMatch(/landed [0-9a-f]{40}/);
   });
 
   test("--json on a conflict prints only the payload", async () => {

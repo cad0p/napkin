@@ -84,6 +84,8 @@ export interface LandOptions extends LandPaths {
   skipRecentSeconds: number;
   /** Resolutions from a --continue: checkout path -> content. */
   overrides?: ReadonlyMap<string, ResolutionOverride>;
+  /** Unlisted .resolved files seen on --continue: ignored, only reported. */
+  ignoredResolutions?: string[];
   maxAttempts?: number;
   now?: () => Date;
   /** Test seam: the wait between push attempts. */
@@ -109,6 +111,8 @@ export interface LandResult {
   applied: AppliedOp[];
   checkout: CheckoutOutcome;
   attempts: number;
+  /** .resolved files not named by this land's conflict list: never read. */
+  ignoredResolutions: string[];
 }
 
 export interface LandStateConflict {
@@ -832,6 +836,7 @@ function blockOnConflicts(
   base: string,
   conflicts: LandStateConflict[],
   autocommit: readonly AutocommitConflict[],
+  resolved: readonly string[] = [],
 ): never {
   for (const conflict of autocommit) {
     writeConflictSides(options.scratchDir, conflict);
@@ -842,6 +847,16 @@ function blockOnConflicts(
   // until rewritten" gate and an unchanged resolution lands stale.
   const previous =
     options.run === undefined ? undefined : readState(options, options.run);
+  // A re-conflict must not shrink the list: the resolutions this attempt
+  // accepted stay blocked and are re-read on the next --continue, so a
+  // two-note conflict cannot ping-pong one note per attempt.
+  for (const path of resolved) {
+    if (conflicts.some((conflict) => conflict.path === path)) continue;
+    const prior = previous?.conflicts.find(
+      (conflict) => conflict.kind === "merge" && conflict.path === path,
+    );
+    if (prior !== undefined) conflicts.push(prior);
+  }
   for (const conflict of conflicts) {
     if (conflict.kind !== "merge" || previous === undefined) continue;
     const prior = previous.conflicts.find(
@@ -1132,6 +1147,7 @@ export function runLand(options: LandOptions): LandResult {
             fromAutocommitConflict(conflict, options.scratchDir),
           ),
           plan.conflicts,
+          plan.resolved,
         );
       }
       const a = buildCommitA(options, base.sha, plan, identity, indexDir);
@@ -1172,6 +1188,7 @@ export function runLand(options: LandOptions): LandResult {
           applied: b.applied,
           checkout,
           attempts: attempt,
+          ignoredResolutions: options.ignoredResolutions ?? [],
         };
       }
       options.beforePush?.(attempt);
@@ -1255,6 +1272,7 @@ export function runLand(options: LandOptions): LandResult {
           applied: b.applied,
           checkout,
           attempts: attempt,
+          ignoredResolutions: options.ignoredResolutions ?? [],
         };
       }
       lastPush = push;
@@ -1415,15 +1433,16 @@ export function continueOptions(options: LandOptions): LandOptions {
       `write the resolution(s) first:\n  ${missing.join("\n  ")}`,
     );
   }
-  // A .resolved the private list never asked for is forged or stale: name
-  // it rather than silently ignoring it.
+  // land reads only the .resolved files this conflict list names. An
+  // unlisted one is never read, so it cannot change what lands; refusing it
+  // would wedge a run the fence gives no rm. Report the stale files once.
   const known = new Set(
     state.conflicts
       .filter((conflict) => conflict.kind === "merge")
       .map((conflict) => conflict.path),
   );
   const root = conflictsDir(stateScratch);
-  const forged: string[] = [];
+  const ignored: string[] = [];
   const walk = (dir: string): void => {
     let entries: fs.Dirent[];
     try {
@@ -1443,15 +1462,13 @@ export function continueOptions(options: LandOptions): LandOptions {
         .split(path.sep)
         .join("/")
         .slice(0, -".resolved".length);
-      if (!known.has(repoPath)) forged.push(full);
+      if (!known.has(repoPath)) {
+        ignored.push(path.relative(root, full).split(path.sep).join("/"));
+      }
     }
   };
   walk(root);
-  if (forged.length > 0) {
-    throw new LandError(
-      `a resolution is not part of this land's conflicts; refusing it:\n  ${forged.join("\n  ")}`,
-    );
-  }
+  ignored.sort();
   return {
     ...options,
     opsPath: stateOps,
@@ -1462,6 +1479,7 @@ export function continueOptions(options: LandOptions): LandOptions {
     through,
     skipRecentSeconds: state.skipRecentSeconds,
     overrides,
+    ignoredResolutions: ignored,
   };
 }
 

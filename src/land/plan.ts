@@ -86,6 +86,8 @@ export interface AutocommitPlan {
   carried: CarriedFile[];
   skipped: SkippedFile[];
   conflicts: AutocommitConflict[];
+  /** Paths whose --continue resolution this plan accepted (carried). */
+  resolved: string[];
 }
 
 export interface PlanOptions {
@@ -136,6 +138,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
   const carried: CarriedFile[] = [];
   const skipped: SkippedFile[] = [];
   const conflicts: AutocommitConflict[] = [];
+  const resolved: string[] = [];
   const inside = options.insideVault ?? (() => true);
   // A conflict outside the vault has no resolution path (readResolution
   // refuses it), so carrying it would dead-end every --continue. It stays a
@@ -265,6 +268,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
         // if the file still holds these.
         source: disk ?? override.content,
       });
+      resolved.push(entry.path);
       continue;
     }
     if (tooRecent(absolute, options.skipRecentSeconds, now)) {
@@ -382,7 +386,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
       theirsSha: contentSha(working),
     });
   }
-  return { carried, skipped, conflicts };
+  return { carried, skipped, conflicts, resolved };
 }
 
 /** An add/add report: there is no base, so the two sides stand alone. */

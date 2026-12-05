@@ -293,6 +293,14 @@ function landJson(result: LandResult): Record<string, unknown> {
   };
 }
 
+function printIgnored(result: { ignoredResolutions?: string[] }): void {
+  const ignored = result.ignoredResolutions ?? [];
+  if (ignored.length === 0) return;
+  console.log(
+    `ignored ${ignored.length} stale resolution file(s): ${ignored.join(", ")}`,
+  );
+}
+
 function printCarried(result: {
   carried: Array<{ path: string; content: Buffer }>;
   applied: Array<{ path: string; outcome: string }>;
@@ -433,6 +441,7 @@ export async function land(opts: LandCommandOptions): Promise<void> {
         quiet: () => console.log("nothing to land"),
         human: () => {
           printCarried(result);
+          printIgnored(result);
           console.log("nothing to land");
         },
       });
@@ -443,6 +452,7 @@ export async function land(opts: LandCommandOptions): Promise<void> {
       quiet: () => console.log(`landed ${result.sha}`),
       human: () => {
         printCarried(result);
+        printIgnored(result);
         console.log(`landed ${result.sha}`);
       },
     });
