@@ -162,6 +162,12 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
   }
   for (const entry of entries) {
     const code = entry.code;
+    // An unmerged index holds the conflict markers themselves (UU/AA/DD/...):
+    // carrying it would push <<<<<<< to origin, the data-loss class.
+    if (code.includes("U") || code === "AA" || code === "DD") {
+      skipped.push({ path: entry.path, reason: "unmerged in the checkout" });
+      continue;
+    }
     if (code.includes("D") || code.startsWith("R") || code.startsWith("C")) {
       skipped.push({ path: entry.path, reason: "not a content change" });
       continue;

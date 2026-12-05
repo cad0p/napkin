@@ -321,6 +321,27 @@ describe("what commit (a) refuses", () => {
     expect(landStatus(options(w)).previous?.through).toBe("entry-9");
   });
 
+  test("an unmerged index is never carried", () => {
+    const w = world();
+    const other = session(w, "session-other");
+    write(other, "notes/a.md", "# A\nalpha line\nbeta line, upstream\n");
+    pushFrom(w, other, "upstream");
+    write(w.checkout, "notes/a.md", "# A\nalpha line\nbeta line, local\n");
+    git(w.checkout, "commit", "-qam", "local edit");
+    git(w.checkout, "fetch", "-q", "origin", "main");
+    const merge = run(w.checkout, ["merge", "FETCH_HEAD"]);
+    expect(merge.status).not.toBe(0);
+    writeOps(w, appendOps("notes/b.md", "- after the unmerged index"));
+    const result = landIt(w);
+    expect(result.status).toBe("landed");
+    expect(
+      result.skipped.find((file) => file.path === "notes/a.md")?.reason,
+    ).toContain("unmerged");
+    const landed = show(w.origin as string, "main", "notes/a.md");
+    expect(landed).toContain("upstream");
+    expect(landed).not.toContain("<<<<<<<");
+  });
+
   test("a worktree rename leaves the deletion and the copy local", () => {
     const w = world();
     const original = read(w.checkout, "notes/b.md");
@@ -823,6 +844,27 @@ describe("the commits and the report", () => {
     expect(daily).toContain("- daily line");
   });
 
+  test("--status scopes the previous boundary to --run", () => {
+    const w = world();
+    writeOps(w, appendOps("notes/a.md", "- first run"));
+    const first = landIt(w, { run: "run-a", through: "entry-a" });
+    writeOps(w, appendOps("notes/b.md", "- second run"));
+    const second = landIt(w, { run: "run-b", through: "entry-b" });
+    expect(second.status).toBe("landed");
+    expect(landStatus({ ...options(w), run: undefined }).previous).toEqual({
+      commit: second.sha,
+      run: "run-b",
+      through: "entry-b",
+    });
+    // Q5: four lands may be in flight; each run gets its own boundary back
+    expect(landStatus({ ...options(w), run: "run-a" }).previous).toEqual({
+      commit: first.sha,
+      run: "run-a",
+      through: "entry-a",
+    });
+    expect(landStatus({ ...options(w), run: "run-c" }).previous).toBeNull();
+  });
+
   test("--status reports the base, the carry, the trailers and the pending run", () => {
     const w = world();
     write(w.checkout, "notes/mine.md", "# Mine\n");
@@ -1023,6 +1065,11 @@ describe("the CLI", () => {
     fs.writeFileSync(stateFile, JSON.stringify({ ...state, conflicts: "x" }));
     expect(() => readState(w.scratch)).not.toThrow();
     expect(readState(w.scratch)).toBeUndefined();
+    // the boundary is never taken from the child-writable state
+    fs.writeFileSync(stateFile, JSON.stringify(state));
+    expect(() =>
+      continueOptions({ ...options(w), through: undefined }),
+    ).toThrow(/pinned the boundary/);
   });
 
   test("refuses trailer newlines and option-shaped refs", async () => {
@@ -1113,6 +1160,7 @@ describe("the CLI", () => {
         json: false,
         vault: w.checkout,
         continue: true,
+        through: "entry-cli-continue",
         label: "distill",
         "skip-recent-seconds": "0",
       } as never);
@@ -1125,7 +1173,7 @@ describe("the CLI", () => {
     expect(show(w.origin as string, "main", "notes/a.md")).toContain(
       "beta line, resolved",
     );
-    // a bare --continue restores the boundary the blocked run pinned
+    // the printed command supplies the boundary the blocked run pinned
     expect(
       body(w.origin as string, git(w.origin as string, "rev-parse", "main")),
     ).toMatch(/^Distill-Through: entry-cli-continue$/m);

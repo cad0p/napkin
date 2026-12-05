@@ -88,7 +88,9 @@ topics: ops, commits, conflicts, status, retry`,
 
   (b) distill: <summary>
       The ops applied to (a)'s tree, with a Distill-Run trailer (required)
-      and Distill-Through when --through is given.
+      and Distill-Through when --through is given. (b) is absent when the
+      ops change nothing; a carry-only land therefore ends at (a), and its
+      tip carries no Distill-* trailer.
 
 Both are built from blobs with a per-run GIT_INDEX_FILE, so landing never
 commits on the checkout's branch and never leaves a stale copy behind.
@@ -102,8 +104,10 @@ topics: ops, commits, conflicts, status, retry`,
            <path>.ours     origin's blob (where the base tree is now)
            <path>.theirs   the file on disk in the main checkout
            <path>.hunks    zdiff3, labelled base / origin / checkout
-         Write <path>.resolved, then run napkin land --continue. A binary
-         path carries raw bytes, and its resolution is written raw too.
+         Write <path>.resolved, then run the printed napkin land
+         --continue command (it carries --through when the run pinned one;
+         the state file is never the source of a boundary). A binary path
+         carries raw bytes, and its resolution is written raw too.
 
   ops    an op cannot be applied: path missing, heading missing or not
          unique, anchor missing or ambiguous, template missing. Fix the ops
@@ -126,9 +130,9 @@ writing:
   carry       the files commit (a) would carry
   skipped     the files it would not carry, and why
   conflicts   merge conflicts already visible
-  previous    the newest commit in history with Distill-Run /
-              Distill-Through trailers: the previous distill commit and the
-              boundary entry it recorded
+  previous    the newest commit with Distill-Run / Distill-Through
+              trailers (of the run in --run, when one is given): the
+              previous distill commit and the boundary entry it recorded
   pending     a blocked run in <scratch>/land/state.json, if any
 
 --json returns the same payload.

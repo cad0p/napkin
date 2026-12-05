@@ -240,8 +240,7 @@ export function continueCommand(state: LandState): string {
     "napkin land",
     "--ops",
     shellWord(state.ops),
-    "--run",
-    state.run === undefined ? "" : shellWord(state.run),
+    ...(state.run === undefined ? [] : ["--run", shellWord(state.run)]),
     "--scratch",
     shellWord(state.scratch),
     ...(state.through === undefined
@@ -256,7 +255,7 @@ export function continueCommand(state: LandState): string {
       : ["--skip-recent-seconds", String(state.skipRecentSeconds)]),
     "--continue",
   ];
-  return args.filter((arg) => arg.length > 0).join(" ");
+  return args.join(" ");
 }
 
 function toStateConflict(conflict: Conflict): LandStateConflict {
@@ -905,16 +904,21 @@ export function syncCheckout(
     sleep(100);
   }
   // Undo the staging: the checkout goes back to what it held, never worse.
+  let resetError = "";
   if (carried.length > 0) {
-    git(["reset", "--quiet", "--", ...carried.map((file) => file.path)], {
-      cwd: options.repoRoot,
-    });
+    const reset = git(
+      ["reset", "--quiet", "--", ...carried.map((file) => file.path)],
+      { cwd: options.repoRoot },
+    );
+    if (reset.status !== 0) {
+      resetError = `; the staged paths could not be unstaged (${reset.stderr.trim() || "git reset failed"})`;
+    }
   }
   return {
     state: "behind",
     detail:
-      stderr.split("\n").find((line) => line.trim().length > 0) ??
-      "merge declined",
+      (stderr.split("\n").find((line) => line.trim().length > 0) ??
+        "merge declined") + resetError,
   };
 }
 
@@ -1015,13 +1019,23 @@ export function runLand(options: LandOptions): LandResult {
       const push = attemptLand(options, b.commit);
       if (push.ok) {
         const headBefore = headCommit(options.repoRoot);
-        const checkout = syncCheckout(
-          options,
-          b.commit,
-          plan.carried,
-          readTree(options.repoRoot, b.commit),
-          sleep,
-        );
+        let checkout: CheckoutOutcome;
+        try {
+          checkout = syncCheckout(
+            options,
+            b.commit,
+            plan.carried,
+            readTree(options.repoRoot, b.commit),
+            sleep,
+          );
+        } catch (error) {
+          // The push already landed: a post-push read must not turn a landed
+          // run into an error (and hide the sha from the report).
+          checkout = {
+            state: "behind",
+            detail: `the landed tree could not be read (${(error as Error).message}); run git merge --ff-only ${b.commit.slice(0, 12)} by hand`,
+          };
+        }
         if (
           !hasRemote(options.repoRoot, options.origin) &&
           revParse(options.repoRoot, `refs/heads/${options.defaultBranch}`) !==
@@ -1134,19 +1148,26 @@ export function continueOptions(options: LandOptions): LandOptions {
       `the state file was written for ${state.origin}/${state.defaultBranch}, not ${options.origin}/${options.defaultBranch}; pass the same --origin and --default-branch`,
     );
   }
-  // The boundary advances the next run's window: a resume restores the one
-  // the blocked run pinned, and refuses a different one (a bare --continue
-  // used to land without any Distill-Through at all).
-  const through = options.through ?? state.through;
+  // The boundary advances the next run's window, so it is never taken from
+  // the state file: the scratch is the fenced child's writable surface, and
+  // a state-only boundary would let it forge the trailer a bare --continue
+  // carries. The printed command and the wrapper's environment both supply
+  // it; either must match what the blocked run pinned.
+  if (state.through !== undefined && options.through === undefined) {
+    throw new LandError(
+      `this run pinned the boundary "${state.through}"; pass --through ${shellWord(state.through)} (the printed command does)`,
+    );
+  }
   if (
     state.through !== undefined &&
     options.through !== undefined &&
     options.through !== state.through
   ) {
     throw new LandError(
-      `this run pinned the boundary "${state.through}", not "${options.through}"; pass --through ${state.through}`,
+      `this run pinned the boundary "${state.through}", not "${options.through}"; pass --through ${shellWord(state.through)}`,
     );
   }
+  const through = options.through;
   const run = options.run ?? state.run;
   const summary = options.summary ?? state.summary;
   const label = options.label ?? state.label;
@@ -1234,7 +1255,7 @@ export interface LandStatus {
     detached: boolean;
   };
   carry: Array<{ path: string; bytes: number }>;
-  skipped: ManuallySkipped[];
+  skipped: SkippedFile[];
   conflicts: Array<{ path: string; reason: string }>;
   previous: {
     commit: string;
@@ -1244,12 +1265,15 @@ export interface LandStatus {
   pending?: LandState;
 }
 
-type ManuallySkipped = SkippedFile;
-
-/** Trailers of the newest commit in history that carries them. */
+/**
+ * Trailers of the newest commit in history that carries them, or of the
+ * newest commit of one run when `onlyRun` is given (Q5: several lands may
+ * be in flight, so "the newest" is not necessarily this run's boundary).
+ */
 export function previousDistill(
   repoRoot: string,
   tip: string,
+  onlyRun?: string,
 ): LandStatus["previous"] {
   // Let git find the candidates (no 200-commit ceiling), then read each
   // body with its own call. The old in-band %x1f/%x1e framing was forgeable
@@ -1284,6 +1308,7 @@ export function previousDistill(
     const run = /^Distill-Run: (.+)$/m.exec(trailers)?.[1]?.trim();
     const through = /^Distill-Through: (.+)$/m.exec(trailers)?.[1]?.trim();
     if (run === undefined && through === undefined) continue;
+    if (onlyRun !== undefined && run !== onlyRun) continue;
     if (revParse(repoRoot, commit) === undefined) continue;
     return { commit, run, through };
   }
@@ -1337,7 +1362,7 @@ export function landStatus(options: LandOptions, fetch = true): LandStatus {
       path: conflict.path,
       reason: conflict.reason,
     })),
-    previous: previousDistill(options.repoRoot, base.sha),
+    previous: previousDistill(options.repoRoot, base.sha, options.run),
     pending: pendingConflict(options.scratchDir),
   };
 }
