@@ -238,4 +238,36 @@ describe("CLI", () => {
     },
     { timeout: 60_000 },
   );
+
+  test(
+    "a sync baseline passes the identity gate when compared --async (#102)",
+    () => {
+      const baselinePath = path.join(dir, "async-baseline.json");
+
+      const record = run([
+        "--vault",
+        vault,
+        "--queries",
+        fixtureQueries,
+        "--record",
+        baselinePath,
+      ]);
+      expect(record.status).toBe(0);
+
+      // The async path must answer every recorded query with the same files,
+      // order and scores — and the run reports the loop delay it measured, so
+      // the number is part of the gate's own output.
+      const identical = run([
+        "--vault",
+        vault,
+        "--compare",
+        baselinePath,
+        "--async",
+      ]);
+      expect(identical.status).toBe(0);
+      expect(identical.output).toContain("identical");
+      expect(identical.output).toContain("longest block");
+    },
+    { timeout: 60_000 },
+  );
 });

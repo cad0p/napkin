@@ -26,6 +26,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import type { Napkin } from "../../src/index.js";
 import { listFiles } from "../../src/utils/files.js";
 import { loadIgnorer } from "../../src/utils/ignore.js";
@@ -46,6 +47,13 @@ import {
 /** The injection point: one query in, the full ranked list out. */
 export type SearchFn = (query: string) => RankedResult[];
 
+/**
+ * The async injection point (#102): `Napkin.searchAsync`. The harness measures
+ * the loop it runs on, so a run through this function reports the same latency
+ * numbers plus the longest event-loop block the search let happen.
+ */
+export type AsyncSearchFn = (query: string) => Promise<RankedResult[]>;
+
 export interface QueryRecord {
   query: string;
   latencyMs: number;
@@ -58,6 +66,15 @@ export interface LatencySummary {
   p50Ms: number;
   p95Ms: number;
   totalMs: number;
+  /**
+   * Longest event-loop block observed during the run, in ms
+   * (`perf_hooks.monitorEventLoopDelay` max).
+   *
+   * The number a long-lived host cares about: a sync search on a 34k-note
+   * vault reports its whole wall time here because the loop never gets a turn
+   * (#102). Optional because baselines recorded before it exists lack it.
+   */
+  maxLoopDelayMs?: number;
 }
 
 export interface VaultFingerprint {
@@ -198,11 +215,29 @@ export function summariseLatency(records: QueryRecord[]): LatencySummary {
  * Queries run sequentially: latency must not be polluted by concurrency
  * (disk-scan search is IO bound and would otherwise look faster).
  */
+/**
+ * Start measuring event-loop delay. Returns the reader: calling it stops the
+ * histogram and yields the longest delay in ms.
+ *
+ * `resolution: 10` (the default) is coarse enough that the histogram itself
+ * costs nothing measurable next to a search, and fine enough to catch a
+ * blocking slice.
+ */
+function startLoopDelay(): () => number {
+  const histogram = monitorEventLoopDelay({ resolution: 10 });
+  histogram.enable();
+  return () => {
+    histogram.disable();
+    return Math.round(histogram.max / 1e6);
+  };
+}
+
 export function recordRun(
   search: SearchFn,
   queries: string[],
 ): { queries: QueryRecord[]; latency: LatencySummary } {
   const records: QueryRecord[] = [];
+  const stopLoopDelay = startLoopDelay();
   for (const query of queries) {
     const started = performance.now();
     const results = search(query);
@@ -213,7 +248,44 @@ export function recordRun(
       results,
     });
   }
-  return { queries: records, latency: summariseLatency(records) };
+  const latency = {
+    ...summariseLatency(records),
+    maxLoopDelayMs: stopLoopDelay(),
+  };
+  return { queries: records, latency };
+}
+
+/**
+ * {@link recordRun}, awaiting each query — the measurement for the async path
+ * (#102).
+ *
+ * Queries still run one after another: latency must not be polluted by
+ * concurrency. What differs is that the harness's own event loop keeps turning
+ * between and during them, which is exactly the property the `--async` run
+ * exists to demonstrate: same results (identity mode compares them), a wall
+ * time that does not shrink, and a loop-delay max that does.
+ */
+export async function recordRunAsync(
+  search: AsyncSearchFn,
+  queries: string[],
+): Promise<{ queries: QueryRecord[]; latency: LatencySummary }> {
+  const records: QueryRecord[] = [];
+  const stopLoopDelay = startLoopDelay();
+  for (const query of queries) {
+    const started = performance.now();
+    const results = await search(query);
+    const latencyMs = performance.now() - started;
+    records.push({
+      query,
+      latencyMs: Math.round(latencyMs * 100) / 100,
+      results,
+    });
+  }
+  const latency = {
+    ...summariseLatency(records),
+    maxLoopDelayMs: stopLoopDelay(),
+  };
+  return { queries: records, latency };
 }
 
 // ── Identity comparison ──────────────────────────────────────────

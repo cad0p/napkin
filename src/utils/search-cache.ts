@@ -1,7 +1,9 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import { promises as fsp } from "node:fs";
 import * as path from "node:path";
-import { listFiles } from "./files.js";
+import { DEFAULT_CONCURRENCY, mapBounded } from "./async-io.js";
+import { listFiles, listFilesAsync } from "./files.js";
 import type { Ignorer } from "./ignore.js";
 
 /**
@@ -76,6 +78,31 @@ export function statAllFiles(
     entries.push({ file, mtime: stat.mtimeMs, size: stat.size });
   }
   return entries;
+}
+
+/**
+ * {@link statAllFiles}, off the event loop (async search, #102).
+ *
+ * Same listing, same per-file stat, same entry order as the sync walk — the
+ * diff that consumes it (`store.diffAgainst` / `diffFileMtimes`) streams the
+ * stored rows and filters this array, so the order decides the order docs are
+ * re-read and upserted in. Stats run `DEFAULT_CONCURRENCY` at a time; the
+ * order of the result is the listing's, not the completion order.
+ */
+export async function statAllFilesAsync(
+  contentPath: string,
+  folder?: string,
+  ignore?: Ignorer,
+): Promise<FileMtimeEntry[]> {
+  const files = await listFilesAsync(contentPath, {
+    folder,
+    ext: "md",
+    ignore,
+  });
+  return mapBounded(files, DEFAULT_CONCURRENCY, async (file) => {
+    const stat = await fsp.stat(path.join(contentPath, file));
+    return { file, mtime: stat.mtimeMs, size: stat.size };
+  });
 }
 
 /**
