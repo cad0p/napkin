@@ -582,7 +582,7 @@ function recomputeAllLinks(
 
 // ── Snippet extraction ───────────────────────────────────────────
 
-export function extractSnippets(
+function extractSnippets(
   content: string,
   query: string,
   contextLines: number,
@@ -643,7 +643,7 @@ export function extractSnippets(
   return snippets;
 }
 
-export function relativeTime(mtimeMs: number): string {
+function relativeTime(mtimeMs: number): string {
   const diff = Date.now() - mtimeMs;
   const minutes = Math.floor(diff / 60000);
   if (minutes < 60) return `${minutes}m ago`;
@@ -671,7 +671,7 @@ export function relativeTime(mtimeMs: number): string {
  * file deleted or made unreadable between the index walk and this scan is
  * skipped silently.
  */
-export function contentScan(
+function contentScan(
   contentPath: string,
   files: Iterable<string>,
   terms: string[],
