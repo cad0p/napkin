@@ -67,12 +67,14 @@ export interface LatencySummary {
   p95Ms: number;
   totalMs: number;
   /**
-   * Longest event-loop block observed during the run, in ms
-   * (`perf_hooks.monitorEventLoopDelay` max).
+   * Longest event-loop block the run imposed, in ms.
    *
-   * The number a long-lived host cares about: a sync search on a 34k-note
-   * vault reports its whole wall time here because the loop never gets a turn
-   * (#102). Optional because baselines recorded before it exists lack it.
+   * The number a long-lived host cares about. A sync run is one synchronous
+   * section — the loop never turns, so `monitorEventLoopDelay` cannot sample
+   * a late timer inside it — and reports its longest single call, which is
+   * exactly the block. An `--async` run turns the loop during every query and
+   * reports the histogram's max (#102). Optional because baselines recorded
+   * before it exists lack it.
    */
   maxLoopDelayMs?: number;
 }
@@ -215,21 +217,36 @@ export function summariseLatency(records: QueryRecord[]): LatencySummary {
  * Queries run sequentially: latency must not be polluted by concurrency
  * (disk-scan search is IO bound and would otherwise look faster).
  */
+/** Sampler cadence for the loop-delay histogram, in ms. */
+const LOOP_DELAY_RESOLUTION_MS = 10;
+
 /**
- * Start measuring event-loop delay. Returns the reader: calling it stops the
- * histogram and yields the longest delay in ms.
+ * Start measuring event-loop delay. Returns `[settle, read]`: `settle` waits
+ * long enough for the histogram's own tick to establish a baseline, `read`
+ * stops the histogram and yields the longest delay in ms.
  *
- * `resolution: 10` (the default) is coarse enough that the histogram itself
- * costs nothing measurable next to a search, and fine enough to catch a
- * blocking slice.
+ * The warm-up is not optional. `monitorEventLoopDelay` timestamps each tick
+ * against the previous one, so a block that happens before the first tick is
+ * never sampled (measured: a 300 ms spin right after `enable()` reports the
+ * bare 5 ms cadence, the same block after one tick reports 125 ms). Without it
+ * an async run's cold build would go unrecorded.
  */
-function startLoopDelay(): () => number {
-  const histogram = monitorEventLoopDelay({ resolution: 10 });
+function startLoopDelay(): [() => Promise<void>, () => number] {
+  const histogram = monitorEventLoopDelay({
+    resolution: LOOP_DELAY_RESOLUTION_MS,
+  });
   histogram.enable();
-  return () => {
-    histogram.disable();
-    return Math.round(histogram.max / 1e6);
-  };
+  const settle = () =>
+    new Promise<void>((resolve) =>
+      setTimeout(resolve, LOOP_DELAY_RESOLUTION_MS * 3),
+    );
+  return [
+    settle,
+    () => {
+      histogram.disable();
+      return Math.round(histogram.max / 1e6);
+    },
+  ];
 }
 
 export function recordRun(
@@ -237,7 +254,6 @@ export function recordRun(
   queries: string[],
 ): { queries: QueryRecord[]; latency: LatencySummary } {
   const records: QueryRecord[] = [];
-  const stopLoopDelay = startLoopDelay();
   for (const query of queries) {
     const started = performance.now();
     const results = search(query);
@@ -248,9 +264,15 @@ export function recordRun(
       results,
     });
   }
+  // A synchronous run is one unbroken block: the histogram has no turn to
+  // sample a late timer against, so report the longest call itself (claiming
+  // 0 here would read as "never blocked", the opposite of the truth).
   const latency = {
     ...summariseLatency(records),
-    maxLoopDelayMs: stopLoopDelay(),
+    maxLoopDelayMs:
+      records.length === 0
+        ? 0
+        : Math.round(Math.max(...records.map((record) => record.latencyMs))),
   };
   return { queries: records, latency };
 }
@@ -270,7 +292,8 @@ export async function recordRunAsync(
   queries: string[],
 ): Promise<{ queries: QueryRecord[]; latency: LatencySummary }> {
   const records: QueryRecord[] = [];
-  const stopLoopDelay = startLoopDelay();
+  const [settle, readLoopDelay] = startLoopDelay();
+  await settle();
   for (const query of queries) {
     const started = performance.now();
     const results = await search(query);
@@ -281,9 +304,12 @@ export async function recordRunAsync(
       results,
     });
   }
+  // One settle before reading: the histogram samples a tick that fired late,
+  // so the final query's block would otherwise go unrecorded.
+  await settle();
   const latency = {
     ...summariseLatency(records),
-    maxLoopDelayMs: stopLoopDelay(),
+    maxLoopDelayMs: readLoopDelay(),
   };
   return { queries: records, latency };
 }

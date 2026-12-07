@@ -10,6 +10,11 @@
 //     max). That is the number a long-lived host cares about — it is how long
 //     timers and sockets were starved, not how long the answer took.
 //
+// Each query is bracketed by a short wait: the histogram timestamps a tick
+// against the previous one, so a block before the first tick is never sampled.
+// The consequence is a floor of ~5 ms (one sampler tick) on the block column;
+// read a 5 ms block as "the loop turned".
+//
 // Usage:
 //   node --import tsx scripts/search-async-bench.mjs \
 //     --vault /data/tmp/goldmine-copy --queries queries.txt --mode sync \
@@ -93,6 +98,10 @@ function round(n) {
   return Math.round(n * 10) / 10;
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function percentile(values, p) {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
@@ -123,12 +132,14 @@ const rows = [];
 for (const query of queries) {
   const histogram = monitorEventLoopDelay({ resolution: 5 });
   histogram.enable();
+  await sleep(20); // baseline tick for the delay histogram
   const started = performance.now();
   const results =
     opts.mode === "sync"
       ? napkin.search(query, searchOptions)
       : await napkin.searchAsync(query, searchOptions);
   const wallMs = performance.now() - started;
+  await sleep(20); // let a late tick be sampled
   histogram.disable();
   rows.push({
     query,

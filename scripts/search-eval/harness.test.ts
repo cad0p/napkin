@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { resetSearchIndexForTests } from "../../src/core/search.js";
@@ -12,6 +13,7 @@ import {
   dropSearchCache,
   readQueries,
   recordRun,
+  recordRunAsync,
   sampleQueries,
   summariseRanking,
   vaultFingerprint,
@@ -157,6 +159,35 @@ describe("perturbed results are reported", () => {
     const summary = summariseRanking(droppedMetrics);
     expect(summary.recallAt10.mean).toBeLessThan(1);
     expect(summary.recall.mean).toBeLessThan(1);
+  });
+});
+
+describe("loop-delay reporting (#102)", () => {
+  /** Burn `ms` of CPU the way a blocking search does: no loop turns. */
+  function spin(ms: number): void {
+    const end = performance.now() + ms;
+    while (performance.now() < end) {
+      // deliberately blocking
+    }
+  }
+
+  test("a sync run reports its longest call", () => {
+    const run = recordRun(() => {
+      spin(60);
+      return [];
+    }, ["first", "second"]);
+    // The loop never turns inside a sync run, so the histogram cannot sample:
+    // the longest call IS the block, and that is what must be reported.
+    expect(run.latency.maxLoopDelayMs).toBeGreaterThanOrEqual(50);
+  });
+
+  test("an async run measures the loop it turned", async () => {
+    const run = await recordRunAsync(async () => {
+      spin(60);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return [];
+    }, ["first"]);
+    expect(run.latency.maxLoopDelayMs).toBeGreaterThanOrEqual(50);
   });
 });
 
