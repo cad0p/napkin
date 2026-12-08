@@ -56,6 +56,10 @@ All notable changes to this project will be documented in this file.
 - *(overview)* Folder-term rows in SQLite, per-note deltas and SQL top-k scoring (closes #125, closes #126, closes #127) ([#130](https://github.com/cad0p/napkin/pull/130))
 - *(overview)* Cold build in batches without an in-memory term dictionary (closes #131) ([#133](https://github.com/cad0p/napkin/pull/133))
 
+### 🧪 Testing
+
+- Keep the suite and the eval harness off the developer's global vault (closes #152) ([#153](https://github.com/cad0p/napkin/pull/153))
+
 ### ⚙️ Miscellaneous Tasks
 
 - Drop pkg.pr.new preview publishing (closes #78) ([#80](https://github.com/cad0p/napkin/pull/80))
