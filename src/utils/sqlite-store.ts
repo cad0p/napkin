@@ -826,7 +826,18 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     } finally {
       // A read-only transaction: COMMIT and ROLLBACK are equivalent; the
       // connection may already be gone if the callback closed it.
-      if (!this.closed && this.db.isTransaction) this.db.exec("COMMIT");
+      //
+      // Do not gate this on `db.isTransaction`: node 22.13 (the engines
+      // floor) has no such property, so the deferred transaction stayed open
+      // and the search's SECOND readSnapshot threw "cannot start a
+      // transaction within a transaction" — every async store search fell
+      // back to the whole-vault index on the floor, silently, with a strike.
+      // COMMIT on an already-committed or closed connection throws; ignore it.
+      try {
+        this.db.exec("COMMIT");
+      } catch {
+        // Already committed/rolled back, or the connection is gone.
+      }
     }
   }
 
