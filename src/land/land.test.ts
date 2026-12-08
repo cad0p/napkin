@@ -473,6 +473,22 @@ describe("canonicalPath", () => {
     return fs.mkdtempSync(path.join(os.tmpdir(), "napkin-land-canonical-"));
   }
 
+  test("a missing leaf under a symlinked parent keeps the physical ancestor", () => {
+    const root = dir();
+    try {
+      const real = path.join(root, "real");
+      fs.mkdirSync(real);
+      const link = path.join(root, "link");
+      fs.symlinkSync(real, link);
+      // the scratch land will create: only the existing tail is resolved
+      expect(canonicalPath(path.join(link, "not", "yet"))).toBe(
+        path.join(fs.realpathSync(real), "not", "yet"),
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("a symlink loop is refused, not returned unresolved", () => {
     const root = dir();
     try {
