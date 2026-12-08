@@ -1283,124 +1283,132 @@ describe("a path under a clean filter (#139)", () => {
     expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
   });
 
-  lfsTest("carries an untracked asset as an LFS pointer, not its raw bytes", () => {
-    const w = world();
-    lfs(w.checkout);
-    pushFrom(w, w.checkout, "lfs attributes");
-    const body = `# Big\n\n${"lorem ipsum ".repeat(600)}\n`;
-    write(w.checkout, "assets/a.md", body);
-    writeOps(w, { version: 1, ops: [] });
-    const result = landIt(w);
-    expect(result.status).toBe("landed");
-    const landed = show(w.origin as string, "main", "assets/a.md");
-    expect(
-      landed.startsWith("version https://git-lfs.github.com/spec/v1\n"),
-    ).toBe(true);
-    expect(landed).toContain("oid sha256:");
-    // The checkout keeps the note's content, never the pointer text.
-    expect(read(w.checkout, "assets/a.md")).toBe(body);
-    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
-  });
+  lfsTest(
+    "carries an untracked asset as an LFS pointer, not its raw bytes",
+    () => {
+      const w = world();
+      lfs(w.checkout);
+      pushFrom(w, w.checkout, "lfs attributes");
+      const body = `# Big\n\n${"lorem ipsum ".repeat(600)}\n`;
+      write(w.checkout, "assets/a.md", body);
+      writeOps(w, { version: 1, ops: [] });
+      const result = landIt(w);
+      expect(result.status).toBe("landed");
+      const landed = show(w.origin as string, "main", "assets/a.md");
+      expect(
+        landed.startsWith("version https://git-lfs.github.com/spec/v1\n"),
+      ).toBe(true);
+      expect(landed).toContain("oid sha256:");
+      // The checkout keeps the note's content, never the pointer text.
+      expect(read(w.checkout, "assets/a.md")).toBe(body);
+      expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+    },
+  );
 
-  lfsTest("an append op on an LFS note lands a pointer to the appended note", () => {
-    const w = world();
-    lfs(w.checkout);
-    pushFrom(w, w.checkout, "lfs attributes");
-    write(w.checkout, "assets/n.md", "# N\n\n## Log\n\n- one\n");
-    pushFrom(w, w.checkout, "an LFS note");
-    writeOps(w, appendOps("assets/n.md", "- two"));
-    const result = landIt(w);
-    expect(result.status).toBe("landed");
-    const pointer = show(w.origin as string, "main", "assets/n.md");
-    expect(pointer.startsWith("version https://git-lfs.github.com/spec/v1")).toBe(
-      true,
-    );
-    const smudged = git(
-      w.checkout,
-      "cat-file",
-      "--filters",
-      `${result.sha}:assets/n.md`,
-    );
-    expect(smudged).toContain("## Log");
-    expect(smudged).toContain("- one\n\n- two");
-    expect(read(w.checkout, "assets/n.md")).toContain("- two");
-    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
-  });
+  lfsTest(
+    "an append op on an LFS note lands a pointer to the appended note",
+    () => {
+      const w = world();
+      lfs(w.checkout);
+      pushFrom(w, w.checkout, "lfs attributes");
+      write(w.checkout, "assets/n.md", "# N\n\n## Log\n\n- one\n");
+      pushFrom(w, w.checkout, "an LFS note");
+      writeOps(w, appendOps("assets/n.md", "- two"));
+      const result = landIt(w);
+      expect(result.status).toBe("landed");
+      const pointer = show(w.origin as string, "main", "assets/n.md");
+      expect(
+        pointer.startsWith("version https://git-lfs.github.com/spec/v1"),
+      ).toBe(true);
+      const smudged = git(
+        w.checkout,
+        "cat-file",
+        "--filters",
+        `${result.sha}:assets/n.md`,
+      );
+      expect(smudged).toContain("## Log");
+      expect(smudged).toContain("- one\n\n- two");
+      expect(read(w.checkout, "assets/n.md")).toContain("- two");
+      expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+    },
+  );
 
-  lfsTest("a tracked LFS note modified on disk merges with a moved origin", () => {
-    const w = world();
-    lfs(w.checkout);
-    pushFrom(w, w.checkout, "lfs attributes");
-    write(
-      w.checkout,
-      "assets/c.md",
-      "# C\nline one\nline two\nline three\n",
-    );
-    pushFrom(w, w.checkout, "an LFS note");
-    const other = session(w, "session-other");
-    lfs(other);
-    write(
-      other,
-      "assets/c.md",
-      "# C, upstream\nline one\nline two\nline three\n",
-    );
-    pushFrom(w, other, "upstream moves the first line");
-    write(
-      w.checkout,
-      "assets/c.md",
-      "# C\nline one\nline two\nline three, local\n",
-    );
-    writeOps(w, { version: 1, ops: [] });
-    const result = landIt(w);
-    expect(result.status).toBe("landed");
-    const smudged = git(
-      w.checkout,
-      "cat-file",
-      "--filters",
-      `${result.sha}:assets/c.md`,
-    );
-    expect(smudged).toContain("# C, upstream");
-    expect(smudged).toContain("line three, local");
-    expect(read(w.checkout, "assets/c.md")).toContain("line three, local");
-    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
-  });
+  lfsTest(
+    "a tracked LFS note modified on disk merges with a moved origin",
+    () => {
+      const w = world();
+      lfs(w.checkout);
+      pushFrom(w, w.checkout, "lfs attributes");
+      write(w.checkout, "assets/c.md", "# C\nline one\nline two\nline three\n");
+      pushFrom(w, w.checkout, "an LFS note");
+      const other = session(w, "session-other");
+      lfs(other);
+      write(
+        other,
+        "assets/c.md",
+        "# C, upstream\nline one\nline two\nline three\n",
+      );
+      pushFrom(w, other, "upstream moves the first line");
+      write(
+        w.checkout,
+        "assets/c.md",
+        "# C\nline one\nline two\nline three, local\n",
+      );
+      writeOps(w, { version: 1, ops: [] });
+      const result = landIt(w);
+      expect(result.status).toBe("landed");
+      const smudged = git(
+        w.checkout,
+        "cat-file",
+        "--filters",
+        `${result.sha}:assets/c.md`,
+      );
+      expect(smudged).toContain("# C, upstream");
+      expect(smudged).toContain("line three, local");
+      expect(read(w.checkout, "assets/c.md")).toContain("line three, local");
+      expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+    },
+  );
 
-  lfsTest("a missing LFS object is refused as a conflict, never merged as a pointer", () => {
-    const w = world();
-    lfs(w.checkout);
-    pushFrom(w, w.checkout, "lfs attributes");
-    write(w.checkout, "assets/d.md", "# D\nbody\n");
-    pushFrom(w, w.checkout, "an LFS note");
-    const before = branchHead(w.origin as string, "main");
-    // The object is gone everywhere: the local store is emptied and the
-    // endpoint cannot serve it (a checkout with a reachable remote would
-    // download it again on smudge).
-    fs.rmSync(path.join(w.checkout, ".git", "lfs", "objects"), {
-      recursive: true,
-      force: true,
-    });
-    git(
-      w.checkout,
-      "config",
-      "lfs.url",
-      `file://${path.join(w.root, "no-such-lfs-endpoint")}`,
-    );
-    write(w.checkout, "assets/d.md", "# D\nbody, local\n");
-    writeOps(w, { version: 1, ops: [] });
-    let blocked: LandConflictError | undefined;
-    try {
-      landIt(w);
-    } catch (e) {
-      blocked = e as LandConflictError;
-    }
-    expect(blocked?.conflicts.map((conflict) => conflict.path)).toEqual([
-      "assets/d.md",
-    ]);
-    expect(blocked?.conflicts[0]?.reason).toBe("filter-failed");
-    // Nothing was pushed, and the checkout keeps the session's bytes.
-    expect(branchHead(w.origin as string, "main")).toBe(before);
-    expect(read(w.checkout, "assets/d.md")).toBe("# D\nbody, local\n");
-  });
+  lfsTest(
+    "a missing LFS object is refused as a conflict, never merged as a pointer",
+    () => {
+      const w = world();
+      lfs(w.checkout);
+      pushFrom(w, w.checkout, "lfs attributes");
+      write(w.checkout, "assets/d.md", "# D\nbody\n");
+      pushFrom(w, w.checkout, "an LFS note");
+      const before = branchHead(w.origin as string, "main");
+      // The object is gone everywhere: the local store is emptied and the
+      // endpoint cannot serve it (a checkout with a reachable remote would
+      // download it again on smudge).
+      fs.rmSync(path.join(w.checkout, ".git", "lfs", "objects"), {
+        recursive: true,
+        force: true,
+      });
+      git(
+        w.checkout,
+        "config",
+        "lfs.url",
+        `file://${path.join(w.root, "no-such-lfs-endpoint")}`,
+      );
+      write(w.checkout, "assets/d.md", "# D\nbody, local\n");
+      writeOps(w, { version: 1, ops: [] });
+      let blocked: LandConflictError | undefined;
+      try {
+        landIt(w);
+      } catch (e) {
+        blocked = e as LandConflictError;
+      }
+      expect(blocked?.conflicts.map((conflict) => conflict.path)).toEqual([
+        "assets/d.md",
+      ]);
+      expect(blocked?.conflicts[0]?.reason).toBe("filter-failed");
+      // Nothing was pushed, and the checkout keeps the session's bytes.
+      expect(branchHead(w.origin as string, "main")).toBe(before);
+      expect(read(w.checkout, "assets/d.md")).toBe("# D\nbody, local\n");
+    },
+  );
 });
 
 describe("the CLI", () => {
