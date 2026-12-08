@@ -51,6 +51,15 @@ query that has none. The prefix retry, the fuzzy basename fallback and the
 bm25 weights are #96 step 3's; this step is the store, the build and the
 switch.
 
+A sync SDK call (`Napkin.search`, `searchPaginated`) that finds no usable
+index spawns the builder and **blocks the caller's event loop** for the length
+of that build — ~14 s on a 36k-note vault, capped at 5 minutes. That is
+inherent to a synchronous method, and it is why a long-lived host must search
+with `searchAsync` / `searchPaginatedAsync`, which spawn the same child and
+await it (pi-napkin moves `kb_search` there in pi-napkin #187). A host that
+only ever calls the sync API should build the index ahead of time
+(`napkin index build`), so the first search does not pay for it.
+
 Requirements: FTS5 in the host's SQLite, i.e. Node 22.16 or later. On an older
 Node, or a build without FTS5, napkin keeps the scan engine and prints one
 warning. Build the index ahead of time with:
