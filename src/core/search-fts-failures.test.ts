@@ -14,10 +14,12 @@ import {
   acquireBuildLock,
   currentGeneration,
   FTS_TOKENIZER,
+  readBuildLock,
   resetFts5DetectionForTests,
   resetWarningsForTests,
   resolveGenerationDb,
   searchDir,
+  setBuildLockPublishedHookForTests,
   setFts5AvailableForTests,
 } from "../utils/fts-index.js";
 import { loadIgnorer } from "../utils/ignore.js";
@@ -52,6 +54,7 @@ const vaults: TempVault[] = [];
 afterEach(() => {
   resetSearchIndexForTests();
   resetIndexStoresForTests();
+  setBuildLockPublishedHookForTests(null);
   setFts5AvailableForTests(null);
   resetFts5DetectionForTests();
   resetWarningsForTests();
@@ -340,6 +343,60 @@ describe("killed and concurrent builds in two processes (#149 F7)", () => {
     expect(currentGeneration(scan.vaultPath)).toBe(result?.gen);
     expect(inspect(scan).ftsRows).toBe(3000);
   }, 60_000);
+
+  test("the lock is visible with its owner, never as an empty file", () => {
+    // The window this guards (#159): acquireBuildLock used to create the file
+    // first and name its owner second, so a second cold start could read pid
+    // 0 in between, call the LIVE lock stale, unlink it and dispossess the
+    // builder — which then exited 1 with "lost the build lock" instead of 3.
+    // The hook fires the instant the lock path is visible, which is exactly
+    // what the other process can see at that moment.
+    const v = ftsVault();
+    const dir = searchDir(v.vaultPath);
+    fs.mkdirSync(dir, { recursive: true });
+    // Does this filesystem hardlink? Where it does not, the lock falls back
+    // to create-then-write and the window this test guards cannot be closed.
+    const probe = path.join(dir, "link-probe");
+    fs.writeFileSync(probe, "{}");
+    let links = true;
+    try {
+      fs.linkSync(probe, path.join(dir, "link-probe-2"));
+    } catch {
+      links = false;
+    }
+    fs.rmSync(probe, { force: true });
+    fs.rmSync(path.join(dir, "link-probe-2"), { force: true });
+
+    let seen: { pid: number; stale: boolean } | null | undefined;
+    let how: "link" | "write" | null = null;
+    let second: ReturnType<typeof acquireBuildLock> = null;
+    setBuildLockPublishedHookForTests((_file, mechanism) => {
+      // The acquisition below must not fire the hook again.
+      setBuildLockPublishedHookForTests(null);
+      how = mechanism;
+      const info = readBuildLock(v.vaultPath);
+      seen = info === null ? null : { pid: info.pid, stale: info.stale };
+      // What the second cold start decides at this instant: the lock is
+      // somebody else's, so it must be told to skip, never to take over.
+      second = acquireBuildLock(v.vaultPath);
+    });
+    // A temp left by a killed writer is debris; a live writer's is not.
+    fs.writeFileSync(path.join(dir, "build.lock.tmp-0-crashed"), "{}");
+    const live = "build.lock.tmp-" + process.pid + "-live";
+    fs.writeFileSync(path.join(dir, live), "{}");
+    const lock = acquireBuildLock(v.vaultPath);
+    setBuildLockPublishedHookForTests(null);
+
+    expect(lock).not.toBeNull();
+    // The window is closed by the hardlink where the filesystem has one.
+    expect(how).toBe(links ? "link" : "write");
+    expect(seen).toEqual({ pid: process.pid, stale: false });
+    expect(second).toBeNull();
+    lock?.release();
+    // Released: no lock, no temp of ours, only the live writer's debris.
+    expect(readBuildLock(v.vaultPath)).toBeNull();
+    expect(fs.readdirSync(dir).sort()).toEqual([live]);
+  });
 
   test("two cold starts in two processes publish one generation", async () => {
     // Big enough that the winner still holds the lock when the loser reaches

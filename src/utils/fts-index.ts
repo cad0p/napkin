@@ -1005,8 +1005,10 @@ export interface BuildLock extends BuildLockInfo {
  * Read the build lock, or null when there is none.
  *
  * Unreadable content is reported as a stale lock owned by pid 0: a lock file
- * whose writer died between O_EXCL and write must not block the vault
- * forever.
+ * whose writer died before it could name an owner must not block the vault
+ * forever. That is the FALLBACK writer's window now — the lock is normally
+ * published with its owner already in it (see {@link publishLockFile}), so an
+ * ownerless file here is debris, not a live build (#159).
  */
 export function readBuildLock(
   configPath: string,
@@ -1072,23 +1074,25 @@ export function acquireBuildLock(
 ): BuildLock | null {
   ensureSearchDir(configPath);
   const file = path.join(searchDir(configPath), BUILD_LOCK_FILE);
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const fd = fs.openSync(file, "wx");
-      fs.writeFileSync(
-        fd,
-        JSON.stringify({
-          pid: process.pid,
-          startedAt: now,
-          startTime: processStartTime(process.pid),
-        }),
+  const owner = {
+    pid: process.pid,
+    startedAt: now,
+    startTime: processStartTime(process.pid),
+  };
+  const payload = JSON.stringify(owner);
+  for (let attempt = 0; attempt < LOCK_CREATE_ATTEMPTS; attempt++) {
+    const outcome = publishLockFile(file, payload);
+    if (outcome === "created-link" || outcome === "created-write") {
+      reapLockTemps(configPath);
+      // The lock is visible WITH its owner from here on: that is the whole
+      // point of the link below, and what the test hook watches (#159).
+      onLockPublishedForTests?.(
+        file,
+        outcome === "created-link" ? "link" : "write",
       );
-      fs.closeSync(fd);
       return {
         path: file,
-        pid: process.pid,
-        startedAt: now,
-        startTime: processStartTime(process.pid),
+        ...owner,
         ageMs: 0,
         stale: false,
         heartbeat() {
@@ -1112,19 +1116,103 @@ export function acquireBuildLock(
           }
         },
       };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return null;
-      const info = readBuildLock(configPath, now);
-      if (info === null) continue;
-      if (!info.stale) return null;
-      try {
-        fs.rmSync(file, { force: true });
-      } catch {
-        // Another process removed it first; retry the O_EXCL.
-      }
+    }
+    if (outcome === "failed") return null;
+    const info = readBuildLock(configPath, now);
+    if (info === null) continue;
+    if (!info.stale) return null;
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      // Another process removed it first; retry the create.
     }
   }
   return null;
+}
+
+/**
+ * Attempts of the create loop: removing a stale lock it found counts as one.
+ */
+const LOCK_CREATE_ATTEMPTS = 3;
+
+/** How a lock create ended: the file's owner is in it either way. */
+type LockCreate = "created-link" | "created-write" | "held" | "failed";
+
+/**
+ * Create the lock file with its owner already in it.
+ *
+ * `open(path, "wx")` and the write naming the owner are two syscalls, and in
+ * between the lock exists and says nothing — which {@link readBuildLock}, by
+ * design, calls a stale lock owned by pid 0. A second cold start that read
+ * there unlinked a LIVE builder's lock and that builder then exited 1 with
+ * "lost the build lock: another process took it over" (#159). Writing the
+ * owner to a temp file and hardlinking it into place makes the link both the
+ * exclusive create (EEXIST while the lock is held) and the publication, so no
+ * reader can ever observe an ownerless lock.
+ */
+function publishLockFile(file: string, payload: string): LockCreate {
+  const tmp =
+    file + ".tmp-" + process.pid + "-" + Math.random().toString(36).slice(2, 8);
+  try {
+    fs.writeFileSync(tmp, payload);
+    try {
+      fs.linkSync(tmp, file);
+      return "created-link";
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") return "held";
+      // Any other failure means this filesystem will not hardlink (EPERM,
+      // EOPNOTSUPP, ENOSYS, EXDEV…), so it keeps the create-then-write of
+      // before: the window comes back there, but the vault still builds. A
+      // create that fails for the real reason (ENOSPC, EROFS, EACCES) fails
+      // here too and the acquisition returns null, exactly as it does today.
+      try {
+        fs.writeFileSync(file, payload, { flag: "wx" });
+        return "created-write";
+      } catch (fallback) {
+        return (fallback as NodeJS.ErrnoException).code === "EEXIST"
+          ? "held"
+          : "failed";
+      }
+    }
+  } catch {
+    return "failed";
+  } finally {
+    try {
+      // Only a kill inside these two syscalls leaves the temp behind; the
+      // next acquisition reaps it (see {@link reapLockTemps}).
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // Nothing to remove.
+    }
+  }
+}
+
+/**
+ * Delete lock temps whose writer is gone.
+ *
+ * A writer unlinks its temp right after the link that publishes the lock, so
+ * a temp file is the debris of a writer killed in that window — or of a
+ * filesystem on the fallback path. A live pid's temp is left alone: the
+ * process is between its write and its link.
+ */
+function reapLockTemps(configPath: string): void {
+  const prefix = BUILD_LOCK_FILE + ".tmp-";
+  let names: string[];
+  try {
+    names = fs.readdirSync(searchDir(configPath));
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!name.startsWith(prefix)) continue;
+    const pid = Number(name.slice(prefix.length).split("-")[0]);
+    if (pid === process.pid || isPidAlive(pid)) continue;
+    try {
+      fs.rmSync(path.join(searchDir(configPath), name), { force: true });
+    } catch {
+      // Another process's reaper got it first.
+    }
+  }
 }
 
 /** True when the build lock is still ours (nothing took it over). */
@@ -1145,4 +1233,23 @@ export function clearBuildLockForTests(configPath: string): void {
   } catch {
     // Nothing to clear.
   }
+}
+
+/** Test seam: called the instant the lock file is visible with its owner. */
+let onLockPublishedForTests:
+  | ((file: string, how: "link" | "write") => void)
+  | null = null;
+
+/**
+ * Test seam: observe the instant `build.lock` becomes visible.
+ *
+ * The hook runs after the create and before the lock is returned, so what it
+ * can read is exactly what a second process can read at the same moment: a
+ * lock WITH its owner, never an empty file (#159). `how` says which create
+ * ran, so a test can tell the hardlink (atomic) from the fallback (not).
+ */
+export function setBuildLockPublishedHookForTests(
+  hook: ((file: string, how: "link" | "write") => void) | null,
+): void {
+  onLockPublishedForTests = hook;
 }
