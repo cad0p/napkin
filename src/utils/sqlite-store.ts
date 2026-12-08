@@ -223,6 +223,24 @@ interface FtsWrites {
   delete: StatementSync;
 }
 
+/**
+ * Run one write on this store's connection.
+ *
+ * Deliberately NOT `StatementSync.run()`: run REPORTS lastInsertRowid, and an
+ * FTS5 write can leave that connection value above Number.MAX_SAFE_INTEGER
+ * (contentless_delete keeps the replaced row's origin), after which EVERY
+ * `.run()` on the connection throws "Value is too large to be represented as
+ * a JavaScript number" — including a plain `DELETE FROM files`. `all()`
+ * returns no rows for a write and never converts that value, so the write
+ * path uses it everywhere and the connection stays usable (#142).
+ */
+function runWrite(stmt: StatementSync, ...params: (string | number)[]) {
+  stmt.all(...params);
+}
+
+/** @see runWrite — the FTS writes need no separate path. */
+const runFtsWrite = runWrite;
+
 /** Statements shared by the write paths; prepared once per open store. */
 interface Stmts {
   nextGen: StatementSync;
@@ -463,18 +481,29 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     }
     const sqlite = loadSqlite();
     if (sqlite === null) throw new Error("node:sqlite unavailable");
-    for (const mode of ["WAL", "DELETE"] as const) {
-      const db = tryOpen(sqlite, this.dbPath, mode);
-      if (db !== null) {
-        this.db = db;
-        this.stmts = prepareAll(db);
-        this.closed = false;
-        this.afterOpen();
-        this.touch();
-        return;
+    let db = openExisting(sqlite, this.dbPath);
+    if (db === null) {
+      // The directory or the file was removed under us: `rm -rf
+      // .napkin/cache`, a cleanup pass, a test helper dropping the store.
+      // Recreate the generation directory and the database instead of
+      // failing every search in this process forever.
+      try {
+        ensureSearchDir(this.configPath);
+      } catch {
+        // A read-only cache dir is the caller's fallback signal.
       }
+      db = openExisting(sqlite, this.dbPath);
     }
-    throw new Error(`cannot reopen index db ${this.dbPath}: ${lastOpenError}`);
+    if (db === null) {
+      throw new Error(
+        `cannot reopen index db ${this.dbPath}: ${lastOpenError}`,
+      );
+    }
+    this.db = db;
+    this.stmts = prepareAll(db);
+    this.closed = false;
+    this.afterOpen();
+    this.touch();
   }
 
   /**
@@ -832,7 +861,7 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
         if (fts !== null && doc.content === undefined) ftsComplete = false;
       }
       this.applyCountDeltas(countDeltas);
-      this.stmts.setMeta.run("ignore_fp", ignoreFingerprint);
+      runWrite(this.stmts.setMeta, "ignore_fp", ignoreFingerprint);
       this.setTokenizer(ftsComplete ? FTS_TOKENIZER : "");
       db.exec("COMMIT");
     } catch (err) {
@@ -853,10 +882,13 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
   saveDiff(diff: IndexDiff): void {
     this.ensureOpen();
     const db = this.db;
-    // The FTS columns are maintained only when this generation claims a
-    // complete index; a diff that cannot carry every note's text DEVALUES
-    // that claim (see below) rather than serving a stale hit.
-    const fts = this.ftsPopulated() ? this.prepareFtsWrites() : null;
+    // The FTS rows are written whenever the table exists and the caller has
+    // the note's text — the builder passes it for every note before the
+    // generation claims anything. A generation that ALREADY claims a complete
+    // index and then takes a note without its text loses that claim (see
+    // below) instead of serving a stale hit.
+    const claimsComplete = this.ftsPopulated();
+    const fts = this.prepareFtsWrites();
     db.exec("BEGIN IMMEDIATE");
     try {
       const gen = this.bumpGen();
@@ -869,21 +901,21 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
           for (const { target } of this.linksOf(row.id)) {
             bumpDelta(countDeltas, linkCountKey(linkTarget(target)), -1);
           }
-          this.stmts.linksDelete.run(row.id);
+          runWrite(this.stmts.linksDelete, row.id);
           this.dropNameTerms(row.id, row.basename);
-          fts?.delete.run(row.id);
-          this.stmts.fileDelete.run(removed.file);
+          if (fts !== null) runFtsWrite(fts.delete, row.id);
+          runWrite(this.stmts.fileDelete, removed.file);
         }
         this.touchFolder(parentDir(removed.file), gen);
-        this.stmts.tombUpsert.run(removed.file, removed.basename, gen);
+        runWrite(this.stmts.tombUpsert, removed.file, removed.basename, gen);
       }
-      let ftsComplete = true;
+      let missingContent = false;
       for (const doc of diff.upsert) {
         this.upsertDoc(gen, doc, doc.outgoingLinks, countDeltas, fts);
-        if (fts !== null && doc.content === undefined) ftsComplete = false;
+        if (fts !== null && doc.content === undefined) missingContent = true;
       }
-      this.stmts.setMeta.run("ignore_fp", diff.ignoreFingerprint);
-      if (fts !== null && !ftsComplete) this.setTokenizer("");
+      runWrite(this.stmts.setMeta, "ignore_fp", diff.ignoreFingerprint);
+      if (claimsComplete && missingContent) this.setTokenizer("");
       this.applyCountDeltas(countDeltas);
       db.exec("COMMIT");
     } catch (err) {
@@ -1086,7 +1118,7 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     if (!this.ftsPresent) return [];
     const scope = folderScope === null ? "" : "AND f.path >= ? AND f.path < ? ";
     const sql =
-      "SELECT f.path AS path, f.mtime AS mtime, " +
+      "SELECT f.path AS file, f.mtime AS mtime, " +
       "-bm25(note_fts, 10, 3, 1, 1, 0.5) AS score " +
       "FROM note_fts JOIN files f ON f.id = note_fts.rowid " +
       "WHERE note_fts MATCH ? " +
@@ -1333,7 +1365,7 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
    * index (#142).
    */
   private setTokenizer(value: string): void {
-    this.stmts.setMeta.run("tokenizer", value);
+    runWrite(this.stmts.setMeta, "tokenizer", value);
   }
 
   /** Hand the page cache and freed SQL memory back after a write (#142). */
@@ -1381,8 +1413,9 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     content: string,
   ): void {
     const columns = ftsColumns(content, file);
-    fts.delete.run(fileId);
-    fts.insert.run(
+    runFtsWrite(fts.delete, fileId);
+    runFtsWrite(
+      fts.insert,
       fileId,
       columns.title,
       columns.path,
@@ -1404,7 +1437,8 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     const folderId = this.touchFolder(dir, gen);
     const existed = this.stmts.fileIdByPath.get(doc.file) !== undefined;
     const analysis = analyzeName(doc.basename);
-    this.stmts.fileUpsert.run(
+    runWrite(
+      this.stmts.fileUpsert,
       doc.file,
       folderId,
       doc.basename,
@@ -1425,16 +1459,16 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     // new row needs postings; an edit leaves them alone.
     if (!existed) {
       for (const [term, tf] of analysis.terms) {
-        this.stmts.nameInsert.run(term, row.id, tf);
-        this.stmts.vocabInsert.run(term);
+        runWrite(this.stmts.nameInsert, term, row.id, tf);
+        runWrite(this.stmts.vocabInsert, term);
       }
     }
     for (const { target } of this.linksOf(row.id)) {
       bumpDelta(countDeltas, linkCountKey(linkTarget(target)), -1);
     }
-    this.stmts.linksDelete.run(row.id);
+    runWrite(this.stmts.linksDelete, row.id);
     for (const target of targets) {
-      this.stmts.linkInsert.run(row.id, target);
+      runWrite(this.stmts.linkInsert, row.id, target);
       bumpDelta(countDeltas, linkCountKey(linkTarget(target)), 1);
     }
     // One row per note, keyed by files.id: the metadata and the FTS columns
@@ -1442,7 +1476,7 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     if (fts !== null && doc.content !== undefined) {
       this.writeFtsRow(fts, row.id, doc.file, doc.content);
     }
-    this.stmts.tombDelete.run(doc.file);
+    runWrite(this.stmts.tombDelete, doc.file);
   }
 
   /** Upsert a folder row and bump its generation; returns the folder id. */
@@ -1460,16 +1494,16 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
   /** Remove a file's basename postings and any vocabulary term they orphan. */
   private dropNameTerms(fileId: number, basename: string): void {
     for (const term of analyzeName(basename).terms.keys()) {
-      this.stmts.nameDelete.run(term, fileId);
-      this.stmts.vocabPrune.run(term, term);
+      runWrite(this.stmts.nameDelete, term, fileId);
+      runWrite(this.stmts.vocabPrune, term, term);
     }
   }
 
   private applyCountDeltas(deltas: Map<string, number>): void {
     for (const [key, delta] of deltas) {
-      if (delta !== 0) this.stmts.countBump.run(key, delta);
+      if (delta !== 0) runWrite(this.stmts.countBump, key, delta);
     }
-    this.stmts.countPrune.run();
+    runWrite(this.stmts.countPrune);
   }
 
   private rollback(): void {

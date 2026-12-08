@@ -44,10 +44,11 @@ export function ftsQuery(
 }
 
 /**
- * bm25 scores are small positives (a few units), so the scan engine's
- * one-decimal rounding would collapse a result list into ties. Three decimals
- * keeps the ordering the SQL produced without publishing float noise.
+ * bm25 scores can be arbitrarily small (a two-note vault scores in micro
+ * units), so the scan engine's one-decimal rounding would collapse a whole
+ * result list into ties. Six decimals keeps the ordering the SQL produced
+ * without publishing float noise.
  */
 export function roundFtsScore(score: number): number {
-  return Math.round(score * 1000) / 1000;
+  return Math.round(score * 1e6) / 1e6;
 }

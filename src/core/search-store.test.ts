@@ -12,8 +12,8 @@ import {
 } from "../utils/index-store.js";
 import { markSearchPathsDirty } from "../utils/search-freshness.js";
 import {
-  searchStoreDbPath,
   SqliteStore,
+  searchStoreDbPath,
   setBusyTimeoutForTests,
 } from "../utils/sqlite-store.js";
 import {
@@ -387,9 +387,7 @@ describe("SQLite search path failure modes (#109)", () => {
     );
     // The bad file was parked; the next search rebuilds a clean database.
     expect(
-      fs
-        .readdirSync(path.dirname(db))
-        .some((f) => f.includes(".corrupt-")),
+      fs.readdirSync(path.dirname(db)).some((f) => f.includes(".corrupt-")),
     ).toBe(true);
     expect(canonical(run(v, "alpha roadmap"))).toEqual(expected);
   });

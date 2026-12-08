@@ -30,6 +30,28 @@ napkin config set --key search.limit --value 50
 | `search.contextLines` | `5` | Context lines around matches. 0 = match-only |
 | `search.resultsPerPage` | `10` | Max results returned per page. Use `--page N` to paginate. |
 | `search.freshnessMs` | `0` | Freshness window for the search index walk. `0` = validate against disk on every search; N = reuse the index for N ms (see below) |
+| `search.engine` | `"scan"` | Which engine answers a search: `"scan"` (the metadata store plus a per-query content scan) or `"fts"` (the SQLite FTS5 index, see below) |
+
+#### Search engine
+
+`search.engine` selects the query engine. It does not change results for
+`"scan"`, which is the default and behaves exactly as before.
+
+`"fts"` answers from an SQLite FTS5 index stored in
+`.napkin/cache/search-v3/`: one database per published generation, swapped by
+rename, built in a child process (`napkin index build`, 256 MB heap cap,
+niced) and kept fresh incrementally while searches run. A search reads the
+index instead of scanning every note, so it costs milliseconds and holds no
+note text. A query that matches nothing, a query FTS5 cannot express, and a
+failed build all fall back to the scan engine for that search.
+
+Requirements: FTS5 in the host's SQLite, i.e. Node 22.16 or later. On an older
+Node, or a build without FTS5, napkin keeps the scan engine and prints one
+warning. Build the index ahead of time with:
+
+```bash
+napkin index build
+```
 
 #### Search freshness
 

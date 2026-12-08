@@ -8,7 +8,7 @@
   "description": "\ud83d\udcdc Knowledge system for agents. Local-first, file-based, progressively disclosed.",
   "type": "module",
   "engines": {
-    "node": ">=22.13"
+    "node": ">=22.16"
   },
   "main": "./dist/index.js",
   "exports": {

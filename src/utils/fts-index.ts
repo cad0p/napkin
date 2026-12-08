@@ -166,6 +166,12 @@ const TOKEN_RE = /[\p{L}\p{N}\p{M}\p{Co}]+/gu;
 const CAMEL_RE = /[A-Za-z][A-Za-z0-9]*[A-Z][A-Za-z0-9]*/g;
 /** Bound on the parts column of ONE note, in characters. */
 const PARTS_MAX_CHARS = 64 * 1024;
+/**
+ * Longest identifier segment copied into parts. A real identifier is short;
+ * a 200k-character run of one case is a minified blob or a base64 payload,
+ * and indexing it would both blow the bound and index noise.
+ */
+const MAX_PART_CHARS = 128;
 /** Bound on the H1 scan, in lines. */
 const H1_SCAN_LINES = 200;
 
@@ -250,17 +256,25 @@ export function camelParts(text: string): string {
   const seen = new Set<string>();
   const out: string[] = [];
   let chars = 0;
+  let full = false;
   for (const match of text.matchAll(CAMEL_RE)) {
+    if (full) break;
     const ident = match[0];
     if (seen.has(ident)) continue;
     seen.add(ident);
     const parts = splitIdentifier(ident);
     if (parts.length < 2) continue;
     for (const part of parts) {
+      if (part.length > MAX_PART_CHARS) continue;
+      // The budget is checked per part: one long identifier must not blow the
+      // bound before the outer loop can stop.
+      if (chars >= PARTS_MAX_CHARS) {
+        full = true;
+        break;
+      }
       out.push(part);
       chars += part.length + 1;
     }
-    if (chars >= PARTS_MAX_CHARS) break;
   }
   return out.length === 0 ? "" : out.join(" ");
 }
@@ -325,7 +339,9 @@ export function translateFtsQuery(query: string): string | null {
     const tokens = groups[i].match(TOKEN_RE);
     if (tokens === null || tokens.length === 0) continue;
     lastTokens = tokens;
-    lastQuoted = groups[i].startsWith('"');
+    // A quote at either end marks a phrase: the user typed "quoted words",
+    // which the whitespace split cut in two.
+    lastQuoted = groups[i].startsWith('"') || groups[i].endsWith('"');
     phrases.push(tokens.map((t) => '"' + t + '"').join(" "));
   }
   if (lastTokens === null) return null;
@@ -365,9 +381,25 @@ export function currentFilePath(configPath: string): string {
   return path.join(searchDir(configPath), CURRENT_FILE);
 }
 
-/** A fresh generation id: sortable by age, unique per process and call. */
+/** Per-process counter: two builds in the same millisecond stay distinct. */
+let generationCounter = 0;
+
+/**
+ * A fresh generation id: sortable by age, unique per process and call.
+ *
+ * The counter matters: the async path can spend two builds in one
+ * millisecond, and two generations with one name would overwrite each
+ * other's database.
+ */
 export function newGenerationId(now: number = Date.now()): string {
-  return now.toString(36) + "-" + process.pid;
+  generationCounter = (generationCounter + 1) % 0x100000;
+  return (
+    now.toString(36) +
+    "-" +
+    process.pid +
+    "-" +
+    generationCounter.toString(36)
+  );
 }
 
 /**

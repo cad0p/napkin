@@ -53,6 +53,7 @@ import {
   propertySet,
 } from "./commands/properties.js";
 import { search } from "./commands/search.js";
+import { indexBuild } from "./commands/search-index.js";
 import { tag, tags } from "./commands/tags.js";
 import { task, tasks } from "./commands/tasks.js";
 import {
@@ -882,6 +883,19 @@ bookmarkCmd
   });
 
 // ── config ──────────────────────────────────────────────────────────
+
+const indexCmd = program
+  .command("index")
+  .description("Search index maintenance");
+
+indexCmd
+  .command("build")
+  .description("Build and publish the FTS5 search index")
+  .option("--chunk <n>", "Notes per transaction (default 500)")
+  .action(async (opts, cmd) => {
+    const root = { ...cmd.optsWithGlobals(), ...opts };
+    await indexBuild(root);
+  });
 
 const configCmd = program.command("config").description("Vault configuration");
 
