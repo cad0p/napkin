@@ -404,6 +404,21 @@ export function splitIdentifier(ident: string): string[] {
 
 /** Groups per query, matching the design's cap. */
 const MAX_QUERY_GROUPS = 32;
+/**
+ * Longest phrase that reaches the MATCH expression, in tokens.
+ *
+ * A quoted span is ONE group, so without a per-phrase cap the group bound
+ * stopped bounding anything: a 20,000-word quoted query built an 80 KB MATCH
+ * that took SQLite a second to reject (#149 r2 N3).
+ */
+const MAX_PHRASE_TOKENS = 32;
+/**
+ * Tokens per query, across all groups.
+ *
+ * Same number as the group cap: a query of N single-word groups already has N
+ * tokens, so this only bites when quoted spans would otherwise multiply it.
+ */
+const MAX_QUERY_TOKENS = MAX_QUERY_GROUPS;
 /** Shortest token that gets a prefix * on the last group. */
 const MIN_PREFIX_TOKEN = 4;
 
@@ -453,21 +468,38 @@ export function splitQueryGroups(query: string): QueryGroup[] {
  * last token of the last (unquoted) group gets a prefix star. The ranking PR
  * (#96 step 3) owns grouping, stopwords, bm25 weights and the fallback chain.
  *
- * Safety: every token is quoted and can only hold letters, numbers and
- * marks — the pattern that produced it cannot emit a quote, a brace or an
- * FTS5 operator, so a user query can never inject MATCH syntax.
+ * A group's tokens go into ONE quoted string: '"alpha roadmap"', never
+ * '("alpha" "roadmap")' — the second is FTS5's implicit AND and matches a
+ * note that has the two words apart, so a quoted span would not be a phrase
+ * at all (#149 r2 N2). Both sizes are bounded (MAX_PHRASE_TOKENS,
+ * MAX_QUERY_TOKENS) so a pasted document cannot build a MATCH of megabytes
+ * (#149 r2 N3).
+ *
+ * Safety: every token is quoted and can only hold letters, numbers, marks
+ * and private-use code points — the pattern that produced it cannot emit a
+ * quote, a brace or an FTS5 operator, so a user query can never inject MATCH
+ * syntax, and joining tokens with a space inside one pair of quotes cannot
+ * escape it either.
  */
 export function translateFtsQuery(query: string): string | null {
   const groups = splitQueryGroups(query);
   const phrases: string[] = [];
-  let lastTokens: RegExpMatchArray | null = null;
+  let lastTokens: string[] | null = null;
   let lastQuoted = false;
+  let totalTokens = 0;
   for (let i = 0; i < groups.length && phrases.length < MAX_QUERY_GROUPS; i++) {
-    const tokens = groups[i].text.match(TOKEN_RE);
-    if (tokens === null || tokens.length === 0) continue;
+    const matched = groups[i].text.match(TOKEN_RE);
+    if (matched === null || matched.length === 0) continue;
+    const budget = MAX_QUERY_TOKENS - totalTokens;
+    if (budget <= 0) break;
+    const tokens = matched.slice(
+      0,
+      Math.min(matched.length, MAX_PHRASE_TOKENS, budget),
+    );
+    totalTokens += tokens.length;
     lastTokens = tokens;
     lastQuoted = groups[i].quoted;
-    phrases.push(tokens.map((t) => '"' + t + '"').join(" "));
+    phrases.push('"' + tokens.join(" ") + '"');
   }
   if (lastTokens === null) return null;
   if (!lastQuoted) {

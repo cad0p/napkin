@@ -157,6 +157,27 @@ describe("the FTS5 engine (#142)", () => {
     ).toEqual(["projects/alpha.md"]);
   });
 
+  test("a quoted span is a phrase, not the words apart (#149 r2 N2)", () => {
+    // ("alpha" "roadmap") is FTS5's implicit AND: it matched both notes, so a
+    // quoted span was not a phrase at all. One quoted string matches only the
+    // note where they are adjacent.
+    const v = ftsVault({
+      "notes/phrase.md": "# Phrase\n\nthe alpha roadmap lives here\n",
+      "notes/apart.md": "# Apart\n\nalpha stuff, and a roadmap elsewhere\n",
+    });
+    expect(
+      searchVault(v.vaultPath, v.vaultPath, '"alpha roadmap"').map(
+        (r) => r.file,
+      ),
+    ).toEqual(["notes/phrase.md"]);
+    // The same query unquoted is still an OR: both notes have the words.
+    expect(
+      searchVault(v.vaultPath, v.vaultPath, "alpha roadmap")
+        .map((r) => r.file)
+        .sort(),
+    ).toEqual(["notes/apart.md", "notes/phrase.md"]);
+  });
+
   test("the camelCase parts column indexes an identifier's words", () => {
     const v = ftsVault({
       "notes/camel.md": "# camel\n\nthe searchVaultAsync helper\n",

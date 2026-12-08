@@ -157,7 +157,7 @@ describe("note to FTS columns", () => {
 describe("query translation", () => {
   test("groups become quoted phrases joined with OR", () => {
     expect(translateFtsQuery("pc-host guide")).toBe(
-      '("pc" "host") OR ("guide"*)',
+      '("pc host") OR ("guide"*)',
     );
   });
 
@@ -170,12 +170,32 @@ describe("query translation", () => {
   });
 
   test("a quoted span is ONE phrase group and gets no prefix (#149 F5)", () => {
-    expect(translateFtsQuery('"alpha roadmap"')).toBe('("alpha" "roadmap")');
+    // ONE quoted string, not one per token: ("alpha" "roadmap") is FTS5's
+    // implicit AND, which matches the words apart (#149 r2 N2).
+    expect(translateFtsQuery('"alpha roadmap"')).toBe('("alpha roadmap")');
     expect(translateFtsQuery('"exact phrase" other')).toBe(
-      '("exact" "phrase") OR ("other"*)',
+      '("exact phrase") OR ("other"*)',
     );
     // An unbalanced quote takes the rest of the query as one phrase.
-    expect(translateFtsQuery('"alpha roadmap')).toBe('("alpha" "roadmap")');
+    expect(translateFtsQuery('"alpha roadmap')).toBe('("alpha roadmap")');
+  });
+
+  test("a pasted document is bounded in tokens, not just in groups (N3)", () => {
+    const words = Array.from({ length: 20_000 }, (_, i) => "w" + i);
+    const match = translateFtsQuery('"' + words.join(" ") + '"');
+    expect(match).not.toBeNull();
+    // The 20 000-word span used to become an 80 KB MATCH (~1 s in SQLite).
+    expect((match as string).length).toBeLessThan(1024);
+    expect((match as string).match(/\bw\d+\b/g)?.length).toBe(32);
+    // The same cap applies across groups: 32 groups of one token is the whole
+    // budget, so a quoted span before them gets nothing left to spend.
+    const mixed = translateFtsQuery(
+      '"' +
+        words.slice(0, 40).join(" ") +
+        '" ' +
+        words.slice(100, 140).join(" "),
+    );
+    expect((mixed as string).match(/\bw\d+\b/g)?.length).toBe(32);
   });
 
   test("no token means no query", () => {
@@ -190,8 +210,8 @@ describe("query translation", () => {
     expect(match as string).not.toMatch(/[A-Z]:[a-z]/);
     expect((match as string).split(" OR ").length).toBe(5);
     expect(match as string).toContain('"alpha"');
-    expect(match as string).toContain('"body" "x"');
-    expect(match as string).toContain('"NEAR" "2"');
+    expect(match as string).toContain('"body x"');
+    expect(match as string).toContain('"NEAR 2"');
     expect(match as string).toContain('"beta"');
     // The quoted span stayed ONE phrase: the group splitter respects quotes.
     expect(splitQueryGroups('a "b c" d')).toEqual([
