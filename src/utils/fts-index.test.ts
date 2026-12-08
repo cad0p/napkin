@@ -4,6 +4,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import {
   acquireBuildLock,
   BUILD_LOCK_FILE,
+  BUILD_LOCK_MAX_AGE_MS,
   CORRUPT_TTL_MS,
   camelParts,
   cleanupGenerations,
@@ -19,6 +20,7 @@ import {
   liveLeasePids,
   newGenerationId,
   PARTIAL_STALE_MS,
+  processStartTime,
   publishGeneration,
   readBuildLock,
   releaseLease,
@@ -328,6 +330,51 @@ describe("build lock", () => {
     lock?.release();
   });
 
+  // Linux-only by design (#149 r2 N5): the start time comes from /proc, and
+  // the macOS equivalent is a spawn, which this read path cannot pay for. On
+  // other platforms the age backstop below is what un-wedges the vault.
+  test.skipIf(process.platform !== "linux")(
+    "a reused pid does not keep a dead builder's lock alive (N1)",
+    () => {
+      const v = vault();
+      fs.mkdirSync(searchDir(v.vaultPath), { recursive: true });
+      const file = path.join(searchDir(v.vaultPath), BUILD_LOCK_FILE);
+      const current = processStartTime(process.pid);
+      expect(current).not.toBeNull();
+      // Our own pid — alive — but a start time that is not this process's: the
+      // pid was reused, so the builder that wrote this lock is gone.
+      fs.writeFileSync(
+        file,
+        JSON.stringify({
+          pid: process.pid,
+          startedAt: Date.now(),
+          startTime: "1",
+        }),
+      );
+      expect(readBuildLock(v.vaultPath)?.stale).toBe(true);
+      const lock = acquireBuildLock(v.vaultPath);
+      expect(lock?.pid).toBe(process.pid);
+      expect(lock?.startTime).toBe(current);
+      lock?.release();
+    },
+  );
+
+  test("a lock with no heartbeat for hours is stale even with a live pid (N1)", () => {
+    const v = vault();
+    const lock = acquireBuildLock(v.vaultPath);
+    expect(lock).not.toBeNull();
+    const file = path.join(searchDir(v.vaultPath), BUILD_LOCK_FILE);
+    // A crashed builder whose pid (or a reboot's) is still alive: nothing
+    // touched the lock for hours, so it is debris, not a build.
+    const old = new Date(Date.now() - BUILD_LOCK_MAX_AGE_MS - 60_000);
+    fs.utimesSync(file, old, old);
+    expect(readBuildLock(v.vaultPath)?.stale).toBe(true);
+    // A second build takes it over instead of refusing forever.
+    const taken = acquireBuildLock(v.vaultPath);
+    expect(taken?.pid).toBe(process.pid);
+    taken?.release();
+  });
+
   test("a young .partial survives a start; an abandoned one does not (#149 A1)", () => {
     const v = vault();
     const dir = searchDir(v.vaultPath);
@@ -420,21 +467,26 @@ describe("generation safety (#149)", () => {
     expect(removed).toContain("gB.db-wal");
   });
 
-  test("a reused pid does not keep a dead process's lease alive (A6)", () => {
-    const v = vault();
-    const gen = "gen-reuse";
-    const leases = path.join(searchDir(v.vaultPath), "leases");
-    fs.mkdirSync(leases, { recursive: true });
-    // Our own pid, but a start time that is not this process's.
-    fs.writeFileSync(
-      path.join(leases, gen + "." + process.pid),
-      process.pid + " 1 999999999",
-    );
-    expect(liveLeasePids(v.vaultPath, gen)).toEqual([]);
-    expect(fs.existsSync(path.join(leases, gen + "." + process.pid))).toBe(
-      false,
-    );
-  });
+  // Linux-only, same reason as the build-lock test above: /proc is the only
+  // start-time source, and a spawn on this path is not acceptable.
+  test.skipIf(process.platform !== "linux")(
+    "a reused pid does not keep a dead process's lease alive (A6)",
+    () => {
+      const v = vault();
+      const gen = "gen-reuse";
+      const leases = path.join(searchDir(v.vaultPath), "leases");
+      fs.mkdirSync(leases, { recursive: true });
+      // Our own pid, but a start time that is not this process's.
+      fs.writeFileSync(
+        path.join(leases, gen + "." + process.pid),
+        process.pid + " 1 999999999",
+      );
+      expect(liveLeasePids(v.vaultPath, gen)).toEqual([]);
+      expect(fs.existsSync(path.join(leases, gen + "." + process.pid))).toBe(
+        false,
+      );
+    },
+  );
 
   test("a symlinked generation database is refused (A3)", () => {
     const v = vault();

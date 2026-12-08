@@ -22,7 +22,8 @@
  * <config>/cache/search-v3/ holds one database per published generation:
  *
  *   CURRENT                the published generation's id (atomic swap)
- *   build.lock             O_EXCL write lock of the process building (pid+hb)
+ *   build.lock             O_EXCL write lock of the process building
+ *                          (pid, pid start time, heartbeat mtime)
  *   leases/<gen>.<pid>     a process holding <gen> open right now
  *   <gen>.db               a published generation
  *   <gen>.db.partial       a build in progress (renamed to <gen>.db on success)
@@ -66,15 +67,34 @@ export const LEASE_DIR = "leases";
  * The heartbeat is a courtesy, not the staleness rule: the build is one
  * synchronous stage, so a timer can never fire inside it (#149 A1). The lock
  * is touched from inside the build loop instead, and staleness is decided by
- * pid liveness alone — an owner that is alive owns the lock, however long the
- * build takes on a loaded machine.
+ * pid liveness plus identity — an owner that is alive and whose pid still has
+ * the recorded start time owns the lock, however long the build takes on a
+ * loaded machine. A pid with a different start time is a reused pid, and
+ * hours without a touch is debris: see {@link BUILD_LOCK_MAX_AGE_MS}.
  */
 export const BUILD_LOCK_HEARTBEAT_MS = 2_000;
+/**
+ * A build lock whose heartbeat is older than this is stale even when its pid
+ * is alive.
+ *
+ * Liveness alone is not identity: a builder killed by SIGKILL leaves a lock
+ * naming a pid the kernel is free to reuse, and after a reboot a low pid can
+ * belong to an unrelated long-lived process. Without this backstop such a
+ * lock is "live" forever, `index build` prints built:false and exits 0, and
+ * every search keeps serving the stale generation (#149 r2 N1). A live
+ * builder touches its lock once per committed batch (seconds, not hours), so
+ * this only ever fires on debris.
+ */
+export const BUILD_LOCK_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 /**
  * A .partial file untouched for this long is the debris of a killed build.
  *
  * A live builder's .partial is written on every committed batch, so it is
- * never this old; a takeover must never delete one that is.
+ * never this old; a takeover must never delete one that is. The cost of the
+ * window is deliberate (#149 r2 N6): a build killed moments ago leaves a
+ * .partial nobody can prove is dead, so it stays for up to five minutes and
+ * the next build deletes it. Leaving it is free — CURRENT never points at a
+ * .partial, so nothing serves it.
  */
 export const PARTIAL_STALE_MS = 5 * 60 * 1000;
 /** A parked (`.corrupt-*`) database is collected after this long. */
@@ -733,6 +753,14 @@ function leasePath(configPath: string, gen: string, pid: number): string {
  * A bare pid is not an identity: pids are reused, and a lease left by a dead
  * holder must not protect its generation forever once an unrelated process
  * inherits the number (#149 A6).
+ *
+ * Linux-only by design (#149 r2 N5): the macOS equivalent (`ps -o lstart=`)
+ * is a process spawn, and this function is on the lease/lock read path of
+ * every search that opens a store, so a spawn per read is not acceptable
+ * there. On a platform without procfs this returns null, the callers skip the
+ * identity check, and the age backstops cover the wedge instead
+ * ({@link BUILD_LOCK_MAX_AGE_MS} for the build lock, the generation TTL for
+ * leases).
  */
 export function processStartTime(pid: number): string | null {
   try {
@@ -955,6 +983,13 @@ export interface BuildLockInfo {
   path: string;
   pid: number;
   startedAt: number;
+  /**
+   * The owner's process start time, or null when the platform has none.
+   *
+   * A pid alone is not an identity (#149 r2 N1): the kernel reuses pids, so a
+   * lock left by a SIGKILL'd builder can name an unrelated live process.
+   */
+  startTime: string | null;
   /** Age of the last heartbeat, in ms. */
   ageMs: number;
   stale: boolean;
@@ -988,26 +1023,48 @@ export function readBuildLock(
   }
   let pid = 0;
   let startedAt = stat.mtimeMs;
+  let startTime: string | null = null;
   try {
-    const parsed = JSON.parse(raw) as { pid?: unknown; startedAt?: unknown };
+    const parsed = JSON.parse(raw) as {
+      pid?: unknown;
+      startedAt?: unknown;
+      startTime?: unknown;
+    };
     if (typeof parsed.pid === "number") pid = parsed.pid;
     if (typeof parsed.startedAt === "number") startedAt = parsed.startedAt;
+    if (typeof parsed.startTime === "string") startTime = parsed.startTime;
   } catch {
     // A torn write: treated as stale below.
   }
   const ageMs = Math.max(0, now - stat.mtimeMs);
   // Liveness, not age: the build is one synchronous stage, so a heartbeat
-  // timer cannot fire inside it and an age rule declared a healthy 40 s build
-  // (an E-core, #142's own measurement) stale and took the lock over — which
-  // then deleted the live builder's .partial (#149 A1).
-  const stale = pid <= 0 || !isPidAlive(pid);
-  return { path: file, pid, startedAt, ageMs, stale };
+  // timer cannot fire inside it and a short age rule declared a healthy 40 s
+  // build (an E-core, #142's own measurement) stale and took the lock over —
+  // which then deleted the live builder's .partial (#149 A1).
+  let stale = pid <= 0 || !isPidAlive(pid);
+  // A live pid is not a live builder: pid reuse (or a reboot that handed the
+  // number to something else) makes a dead builder's lock look healthy, and
+  // the vault then never builds again (#149 r2 N1).
+  if (!stale && startTime !== null) {
+    const current = processStartTime(pid);
+    if (current !== null && current !== startTime) stale = true;
+  }
+  // Backstop for the platforms with no start time (and for anything else that
+  // keeps a stale lock's pid alive): a real builder touches this file once per
+  // committed batch, so hours of silence are debris (#149 r2 N1).
+  if (!stale && ageMs > BUILD_LOCK_MAX_AGE_MS) stale = true;
+  return { path: file, pid, startedAt, startTime, ageMs, stale };
 }
 
 /**
  * Take the cross-process build lock (O_EXCL), or null when a live build owns
- * it. A stale lock — dead pid, or no heartbeat for 30 s — is removed and the
+ * it. A stale lock — dead pid, a pid whose start time is not the recorded
+ * one, or no heartbeat for {@link BUILD_LOCK_MAX_AGE_MS} — is removed and the
  * acquisition retried.
+ *
+ * There is no takeover on a short age: a live build's lock is refreshed once
+ * per committed batch (#149 A1), so a 30 s-old lock on a loaded machine is a
+ * build, not debris.
  */
 export function acquireBuildLock(
   configPath: string,
@@ -1020,13 +1077,18 @@ export function acquireBuildLock(
       const fd = fs.openSync(file, "wx");
       fs.writeFileSync(
         fd,
-        JSON.stringify({ pid: process.pid, startedAt: now }),
+        JSON.stringify({
+          pid: process.pid,
+          startedAt: now,
+          startTime: processStartTime(process.pid),
+        }),
       );
       fs.closeSync(fd);
       return {
         path: file,
         pid: process.pid,
         startedAt: now,
+        startTime: processStartTime(process.pid),
         ageMs: 0,
         stale: false,
         heartbeat() {
