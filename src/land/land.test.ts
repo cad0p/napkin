@@ -415,6 +415,55 @@ describe("a --vault spelled through a symlink (#138)", () => {
       reason: "inside the run's scratch",
     });
   });
+
+  test("a state whose scratch is a symlink spelling resumes with either spelling", () => {
+    const w = world();
+    const other = session(w, "session-other");
+    write(other, "notes/a.md", "# A\nalpha line\nbeta line, upstream\n");
+    pushFrom(w, other, "upstream");
+    write(w.checkout, "notes/a.md", "# A\nalpha line\nbeta line, local\n");
+    writeOps(w, appendOps("notes/b.md", "- alias scratch"));
+    expect(() => landIt(w)).toThrow(LandConflictError);
+    // The blocked state records the scratch the caller passed, and the
+    // --continue the block printed carries it back. A binary that resolves
+    // the CLI value must resolve the recorded one too, or a run blocked
+    // before the upgrade (macOS: /var/... against /private/var/...) can no
+    // longer be resumed — and its .resolved files become unreadable.
+    const alias = path.join(w.root, "scratch-alias");
+    fs.symlinkSync(w.scratch, alias);
+    const privateFile = landStatePath(options(w), "run-1");
+    const state = readState(options(w), "run-1");
+    const spelled = (scratch: string) =>
+      fs.writeFileSync(privateFile, JSON.stringify({ ...state, scratch }));
+    spelled(alias);
+    // the same run id in the same scratch is not a different workspace
+    expect(() => landIt(w)).toThrow(LandConflictError);
+    spelled(alias);
+    write(
+      w.scratch,
+      "land/conflicts/notes/a.md.resolved",
+      "# A\nalpha line\nbeta line, merged\n",
+    );
+    const physical = continueOptions(options(w));
+    expect(physical.scratchDir).toBe(fs.realpathSync(w.scratch));
+    expect(
+      continueOptions({ ...options(w), scratchDir: alias }).scratchDir,
+    ).toBe(fs.realpathSync(w.scratch));
+    // a genuinely different scratch is still refused
+    expect(() =>
+      continueOptions({
+        ...options(w),
+        scratchDir: path.join(w.root, "done-scratch"),
+      }),
+    ).toThrow(/names scratch/);
+    const resumed = landIt(w, physical);
+    expect(resumed.status).toBe("landed");
+    expect(show(w.origin as string, "main", "notes/a.md")).toContain(
+      "beta line, merged",
+    );
+    // the landed run's own state goes with it, alias spelling and all
+    expect(readState(options(w), "run-1")).toBeUndefined();
+  });
 });
 
 describe("a git common dir without a .git segment", () => {

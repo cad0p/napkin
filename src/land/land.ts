@@ -428,11 +428,14 @@ function writeState(paths: LandPaths, state: LandState): void {
   // not take the file over: the blocked land would lose the state its
   // printed --continue needs. An ops file rewritten inside the same scratch
   // is the same run workspace (the fence lets the child write it anyway).
+  // Both sides are resolved physically, like every other comparison land
+  // makes: a state written before #138 records the caller's spelling, and
+  // the same directory must not read as two.
   const existing = readState(paths, run);
   if (
     existing !== undefined &&
-    (path.resolve(existing.repoRoot) !== path.resolve(state.repoRoot) ||
-      path.resolve(existing.scratch) !== path.resolve(state.scratch) ||
+    (canonicalPath(existing.repoRoot) !== canonicalPath(state.repoRoot) ||
+      canonicalPath(existing.scratch) !== canonicalPath(state.scratch) ||
       existing.prefix !== state.prefix)
   ) {
     throw new LandError(
@@ -540,10 +543,14 @@ function forgetRunState(
 ): void {
   if (run === undefined || run.trim().length === 0) return;
   const existing = readState(options, run);
+  // The same guard writeState applies, resolved the same way: a state that
+  // records the scratch through a symlink spelling is this run's to remove.
   if (
     existing !== undefined &&
-    (path.resolve(existing.repoRoot) !== path.resolve(options.repoRoot) ||
-      path.resolve(existing.scratch) !== path.resolve(options.scratchDir) ||
+    (canonicalPath(existing.repoRoot) !==
+      canonicalPath(options.repoRoot) ||
+      canonicalPath(existing.scratch) !==
+        canonicalPath(options.scratchDir) ||
       existing.prefix !== options.prefix)
   ) {
     return;
@@ -1508,7 +1515,7 @@ export function continueOptions(options: LandOptions): LandOptions {
     );
   }
   if (
-    path.resolve(state.repoRoot) !== path.resolve(options.repoRoot) ||
+    canonicalPath(state.repoRoot) !== canonicalPath(options.repoRoot) ||
     state.prefix !== options.prefix
   ) {
     throw new LandError(
@@ -1517,8 +1524,11 @@ export function continueOptions(options: LandOptions): LandOptions {
   }
   // The scratch holds the sides and the resolutions, so it must be the one
   // the blocked land recorded; the value itself is land's, not the child's.
-  const stateScratch = path.resolve(state.scratch);
-  if (stateScratch !== path.resolve(options.scratchDir)) {
+  // Both sides resolve physically: a state written before #138 records the
+  // caller's spelling (and the printed --continue command carries it), so
+  // comparing the spellings would refuse the scratch the state itself names.
+  const stateScratch = canonicalPath(state.scratch);
+  if (stateScratch !== canonicalPath(options.scratchDir)) {
     throw new LandError(
       `the private state names scratch ${state.scratch}, not ${options.scratchDir}; pass the scratch the blocked land used`,
     );
