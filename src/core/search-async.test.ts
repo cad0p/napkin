@@ -16,11 +16,16 @@ import {
   useJsonIndexStore,
 } from "../utils/test-helpers.js";
 import {
+  getCachedDocForTests,
   resetSearchIndexForTests,
   searchVault,
   searchVaultPaginated,
 } from "./search.js";
-import { searchVaultAsync, searchVaultPaginatedAsync } from "./search-async.js";
+import {
+  searchVaultAsync,
+  searchVaultPaginatedAsync,
+  setStoreDiffHookForTests,
+} from "./search-async.js";
 
 /**
  * The async search path (#102) is an implementation change, not a behaviour
@@ -33,6 +38,7 @@ type TempVault = { path: string; vaultPath: string; cleanup: () => void };
 const vaults: TempVault[] = [];
 
 afterEach(() => {
+  setStoreDiffHookForTests(null);
   resetSearchIndexForTests();
   for (const v of vaults.splice(0)) v.cleanup();
 });
@@ -275,6 +281,49 @@ describe("overlapping searches and the read budget (#140)", () => {
     expect(bResults.map((r) => r.file)).toContain("Inbox/race-note.md");
     expect(n.search("racemarkeronly").map((r) => r.file)).toContain(
       "Inbox/race-note.md",
+    );
+  });
+
+  test("a sync write during an async walk survives the walk's stale diff (R2-2)", async () => {
+    const v = vault(corpus(50));
+    const n = new Napkin(v.path, { searchFreshnessMs: 600_000 });
+    resetSearchIndexForTests();
+    dropSearchStoreFiles(v.vaultPath);
+    // Warm store and an open freshness window.
+    expect((await n.searchAsync("alpha")).length).toBeGreaterThan(0);
+
+    // Deterministic form of the interleaving: the async walk lists the vault,
+    // THEN the sync path (which cannot take the async mutex) creates and
+    // indexes a note the walk never saw. The walk's diff says "in the store,
+    // not in my listing" — writing it used to delete the row the sync search
+    // had just written, and the note stayed invisible for the whole freshness
+    // window.
+    let wrote = false;
+    setStoreDiffHookForTests(() => {
+      if (wrote) return;
+      wrote = true;
+      n.create({
+        path: "Inbox/sync-race-note.md",
+        content: "# race\nsyncracemarkeronly\n",
+      });
+      expect(n.search("syncracemarkeronly").map((r) => r.file)).toEqual([
+        "Inbox/sync-race-note.md",
+      ]);
+    });
+    try {
+      await n.searchAsync("alpha", { freshnessMs: 0 });
+    } finally {
+      setStoreDiffHookForTests(null);
+    }
+
+    expect(wrote).toBe(true);
+    // Still indexed after the walk wrote its diff...
+    expect(
+      getCachedDocForTests(v.vaultPath, "Inbox/sync-race-note.md"),
+    ).toBeDefined();
+    // ...so the next search finds it instead of waiting out the window.
+    expect(n.search("syncracemarkeronly").map((r) => r.file)).toContain(
+      "Inbox/sync-race-note.md",
     );
   });
 

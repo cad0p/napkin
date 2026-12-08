@@ -271,13 +271,18 @@ export function acquireQueryStore(
   return store;
 }
 
-/** Release one lease; the last one closes the connection (#140). */
+/**
+ * Release one lease; the last one closes the connection (#140).
+ *
+ * A store this process never leased is left alone (#140, R2-5): the old code
+ * closed it, so a second release after a fresh `acquireQueryStore` — which
+ * creates a NEW lease on a possibly re-opened handle — would close the
+ * connection the new lease is using. Closing is the last lease's job, and
+ * every caller pairs acquire with release.
+ */
 export function releaseQueryStore(store: QueryableIndexStore): void {
   const lease = leases.get(store);
-  if (lease === undefined) {
-    store.release();
-    return;
-  }
+  if (lease === undefined) return;
   lease.count -= 1;
   if (lease.count > 0) return;
   leases.delete(store);
@@ -313,6 +318,9 @@ export function reportIndexStoreFailure(
   const corrupt = CORRUPTION.test(message);
   try {
     // The next search must not inherit a handle this one just failed on.
+    // (Narrow and not reproduced, R2-6: a store opened for the same path
+    // between this point and the last release shares the file, so the
+    // deferred `discard()` below can rename the database out from under it.)
     stores.delete(`${configPath}sqlite`);
     const lease = leases.get(store);
     if (lease !== undefined && lease.count > 0) {

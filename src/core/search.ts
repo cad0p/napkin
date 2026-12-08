@@ -1907,6 +1907,25 @@ function refreshStore(
   recordSearchWalk(contentPath, memKey);
 }
 
+/**
+ * Keep only the removals whose note is still gone (#140, R2-2).
+ *
+ * The diff's `toRemove` comes from a listing that can predate a write by the
+ * OTHER search path: the async refresh holds the per-vault mutex, a sync
+ * search cannot wait on it, and either path's write can land between the
+ * other's stat walk and its `saveDiff`. The listing then says "not there"
+ * while the store says "indexed", and writing that diff deletes the row the
+ * other path just wrote — the note stays invisible for the rest of the
+ * freshness window, which is F1's symptom reached through the sync API.
+ *
+ * One stat per removal settles it, and it does not weaken the ENOENT
+ * tolerance: a path that really is gone stays in the list.
+ */
+function vanishedPaths(contentPath: string, files: string[]): string[] {
+  if (files.length === 0) return files;
+  return files.filter((file) => statFile(contentPath, file) === null);
+}
+
 function applyStoreDiff(
   store: QueryableIndexStore,
   contentPath: string,
@@ -1923,10 +1942,9 @@ function applyStoreDiff(
   }
   store.saveDiff({
     upsert,
-    remove: [...diff.toRemove, ...vanished].map((file) => ({
-      file,
-      basename: path.basename(file, ".md"),
-    })),
+    remove: [...vanishedPaths(contentPath, diff.toRemove), ...vanished].map(
+      (file) => ({ file, basename: path.basename(file, ".md") }),
+    ),
     ignoreFingerprint: ignoreFp,
   });
 }

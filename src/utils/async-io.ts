@@ -39,7 +39,9 @@ export const DEFAULT_CONCURRENCY = 64;
  * few huge notes is bounded by a constant instead of the batch size. A note
  * larger than the whole budget is admitted alone, so the peak is
  * `max(16 MiB, largest note)` — never worse than the sync path, which also
- * holds one whole note.
+ * holds one whole note. A note that grew past the size it was admitted by is
+ * charged its growth without waiting (`readFileWithIndexedSize`), so the set
+ * in flight can exceed the budget by at most that growth.
  */
 export const DEFAULT_READ_BUDGET_BYTES = 16 * 1024 * 1024;
 
@@ -123,6 +125,12 @@ export class SliceMeter {
  * async search path must feed the index in the walk order the sync path uses,
  * because a different order changes score ties `rankHits` breaks by stable
  * sort.
+ *
+ * The first rejection stops the pipeline (#140, R2-7): no worker starts
+ * another item, and the promise rejects only after the in-flight calls have
+ * settled. The caller's `finally` (which releases the store lease and the
+ * read permits) therefore runs after the last read, not beside it — a store
+ * closed while a worker still touches it is the failure #140 F4 removed.
  */
 export async function mapBounded<T, R>(
   items: readonly T[],
@@ -132,27 +140,48 @@ export async function mapBounded<T, R>(
   const results = new Array<R>(items.length);
   if (items.length === 0) return results;
   let next = 0;
+  let failed = false;
+  let firstError: unknown;
   const workers = Array.from(
-    { length: Math.min(limit, items.length) },
+    { length: Math.max(1, Math.min(limit, items.length)) },
     async () => {
-      for (let index = next++; index < items.length; index = next++) {
-        results[index] = await fn(items[index], index);
+      while (!failed) {
+        const index = next++;
+        if (index >= items.length) return;
+        try {
+          results[index] = await fn(items[index], index);
+        } catch (error) {
+          if (!failed) {
+            failed = true;
+            firstError = error;
+          }
+          return;
+        }
       }
     },
   );
+  // Every worker has caught its own failure, so this waits for the in-flight
+  // siblings instead of rejecting past them.
   await Promise.all(workers);
+  if (failed) throw firstError;
   return results;
 }
 
 /** A granted permission to hold `bytes` of note text in memory. */
 export interface ReadPermit {
-  readonly bytes: number;
+  /** Bytes charged for this note; `growReadBudget` adds to it. */
+  bytes: number;
   released: boolean;
+  /** @internal budget generation that granted it (`reset` bumps it, R2-4). */
+  generation: number;
+  /** @internal admitted alone for being larger than the whole budget. */
+  oversize: boolean;
 }
 
 interface Waiter {
   bytes: number;
   resolve: (permit: ReadPermit) => void;
+  reject: (error: Error) => void;
 }
 
 /**
@@ -163,7 +192,21 @@ interface Waiter {
  * and keeps everything else out until it is released, so its peak is
  * `max(budget, largest note)` rather than `batch x largest note`. Permits are
  * never nested — every acquisition wraps one file's read, which releases
- * before its worker reads the next — so the budget cannot deadlock.
+ * before its worker reads the next — so a read cannot wait on a permit it
+ * holds.
+ *
+ * ## Staying under the bound
+ *
+ * The budget bounds what the process is RESIDENTLY holding, so the only way
+ * to exceed it is to find out that a note is bigger than the size it was
+ * admitted by. That growth is charged to the permit already held (`grow`),
+ * without waiting: waiting for more bytes while holding bytes is the one
+ * shape that can deadlock (a growth larger than the budget needs an empty
+ * budget, and the holder makes that impossible). The invariant is therefore:
+ * **the in-flight set stays inside the budget except for the growth of the
+ * notes being read** — at most one growth per permit, bounded by how much the
+ * vault changed under this process, and never a permanent excess, because the
+ * grown bytes are released together with the original admission.
  */
 class ReadBudget {
   private maxBytes = DEFAULT_READ_BUDGET_BYTES;
@@ -172,6 +215,8 @@ class ReadBudget {
   private files = 0;
   private peak = 0;
   private exclusive = false;
+  /** Bumped by `reset`; a permit from an older generation is not accounted. */
+  private generation = 0;
   private readonly waiters: Waiter[] = [];
 
   constructor() {
@@ -191,18 +236,41 @@ class ReadBudget {
     if (this.waiters.length === 0 && this.fits(size)) {
       return Promise.resolve(this.grant(size));
     }
-    return new Promise((resolve) => {
-      this.waiters.push({ bytes: size, resolve });
+    return new Promise((resolve, reject) => {
+      this.waiters.push({ bytes: size, resolve, reject });
     });
   }
 
   release(permit: ReadPermit): void {
     if (permit.released) return;
     permit.released = true;
-    this.bytes -= permit.bytes;
-    this.files -= 1;
-    if (permit.bytes > this.maxBytes) this.exclusive = false;
+    // A permit handed out before a `reset` belongs to counters that no longer
+    // exist: releasing it must not touch this generation's bytes/files.
+    if (permit.generation !== this.generation) return;
+    this.bytes = Math.max(0, this.bytes - permit.bytes);
+    this.files = Math.max(0, this.files - 1);
+    if (permit.oversize) this.exclusive = false;
     this.drain();
+  }
+
+  /**
+   * Charge extra bytes to a permit already held, without waiting (#140,
+   * R2-1).
+   *
+   * The top-up path: a note admitted at its indexed size came back larger,
+   * so the difference is added to the in-flight counters and released with
+   * the original permit. Waiting for it instead would deadlock the whole
+   * process — a growth larger than the budget is admitted only on an empty
+   * budget, which the holder itself makes impossible, and FIFO parks every
+   * other reader behind it.
+   */
+  grow(permit: ReadPermit, extraBytes: number): void {
+    const extra = Math.max(0, Math.ceil(extraBytes));
+    if (extra === 0 || permit.released) return;
+    if (permit.generation !== this.generation) return;
+    permit.bytes += extra;
+    this.bytes += extra;
+    if (this.bytes > this.peak) this.peak = this.bytes;
   }
 
   snapshot(): {
@@ -223,13 +291,24 @@ class ReadBudget {
     return this.peak;
   }
 
-  /** Test hook: forget the peak and re-read the env (call only when idle). */
+  /**
+   * Test hook: forget the peak and re-read the env (call only when idle).
+   *
+   * A waiter queued before the reset is rejected rather than dropped, and the
+   * generation bump makes every permit from before it a no-op on release and
+   * grow — so the counters this generation reports can never go negative
+   * (#140, R2-4).
+   */
   reset(): void {
+    const waiters = this.waiters.splice(0);
+    this.generation += 1;
+    for (const waiter of waiters) {
+      waiter.reject(new Error("read budget was reset"));
+    }
     this.bytes = 0;
     this.files = 0;
     this.peak = 0;
     this.exclusive = false;
-    this.waiters.length = 0;
     this.readLimitsFromEnv();
   }
 
@@ -245,9 +324,15 @@ class ReadBudget {
   private grant(bytes: number): ReadPermit {
     this.bytes += bytes;
     this.files += 1;
-    if (bytes > this.maxBytes) this.exclusive = true;
+    const oversize = bytes > this.maxBytes;
+    if (oversize) this.exclusive = true;
     if (this.bytes > this.peak) this.peak = this.bytes;
-    return { bytes, released: false };
+    return {
+      bytes,
+      released: false,
+      generation: this.generation,
+      oversize,
+    };
   }
 
   private drain(): void {
@@ -278,6 +363,18 @@ export function acquireReadBudget(bytes: number): Promise<ReadPermit> {
 /** Give the bytes back; the next waiter is admitted if it fits. */
 export function releaseReadBudget(permit: ReadPermit): void {
   readBudget.release(permit);
+}
+
+/**
+ * Charge a note's growth to the permit it was admitted with, without waiting
+ * (#140, R2-1).
+ *
+ * Used by the indexed-size read path: the note is read first and charged for
+ * what it really occupies. Never waits, so it cannot deadlock against the
+ * permit the caller already holds (see `ReadBudget.grow`).
+ */
+export function growReadBudget(permit: ReadPermit, extraBytes: number): void {
+  readBudget.grow(permit, extraBytes);
 }
 
 /** The peak note bytes ever held at once (test hook, #140). */
@@ -321,10 +418,17 @@ export interface BudgetedNote {
  * The index carries every note's size, so the permit is taken from it (no
  * syscall) and the read is Node's single-call utf8 fast path. Staleness: a
  * note that grew since the index was refreshed is read at its new size; the
- * excess is admitted BEFORE the consumer runs, so the counted/rendered set
- * still stays inside the budget. Only that read can transiently exceed its
- * share, and only for a note changed outside this process's dirty-path
- * tracking.
+ * excess is charged to the SAME permit before the consumer runs
+ * (`growReadBudget`), so the counted/rendered set is accounted for and the
+ * permit still releases as one unit.
+ *
+ * The top-up never waits, which is the point (#140, R2-1): a growth larger
+ * than the whole budget is only admitted on an empty budget, so a second
+ * acquisition would wait forever on the permit the caller itself holds, and
+ * FIFO would park every later note behind it — a permanent, process-wide
+ * hang. The cost is that a grown note can push the in-flight set past the
+ * budget by its growth while it is read (see `ReadBudget`); the note is
+ * released with its original admission, so nothing accumulates.
  */
 export async function readFileWithIndexedSize<T>(
   fullPath: string,
@@ -332,17 +436,15 @@ export async function readFileWithIndexedSize<T>(
   consume: (content: string) => T | Promise<T>,
 ): Promise<T> {
   const permit = await acquireReadBudget(Math.max(0, indexedSize));
-  let topUp: ReadPermit | undefined;
   try {
     const content = await fsp.readFile(fullPath, { encoding: "utf-8" });
-    // UTF-16 length vs UTF-8 bytes: for a note that did not change the length
-    // is <= the indexed size. A larger length means it grew since indexing.
-    if (content.length > permit.bytes) {
-      topUp = await acquireReadBudget(content.length - permit.bytes);
-    }
+    // Bytes, not UTF-16 code units: the budget counts UTF-8 bytes, and a note
+    // of multibyte characters would otherwise be charged at a fraction of
+    // what it occupies (#140, R2-3).
+    const bytes = Buffer.byteLength(content, "utf8");
+    if (bytes > permit.bytes) growReadBudget(permit, bytes - permit.bytes);
     return await consume(content);
   } finally {
-    if (topUp !== undefined) releaseReadBudget(topUp);
     releaseReadBudget(permit);
   }
 }

@@ -6,11 +6,14 @@ import {
   acquireReadBudget,
   DEFAULT_READ_BUDGET_BYTES,
   DEFAULT_READ_BUDGET_FILES,
+  growReadBudget,
+  mapBounded,
   peakInFlightBytes,
   READ_BUDGET_ENV,
   type ReadPermit,
   readBudgetStateForTests,
   readFileWithBudget,
+  readFileWithIndexedSize,
   releaseReadBudget,
   resetReadBudgetForTests,
 } from "./async-io.js";
@@ -65,6 +68,36 @@ function permitOf(permits: Map<string, ReadPermit>, label: string): ReadPermit {
 /** Give the microtask queue and the budget's drain a turn. */
 function settle(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
+}
+
+const HUNG = Symbol("hung");
+
+/**
+ * Await `promise` but give up after `ms`: the R2-1 regressions HANG the
+ * process-wide budget instead of rejecting, so the assertion has to be one a
+ * reverted fix fails with a readable message rather than a test timeout.
+ */
+function within<T>(promise: Promise<T>, ms = 3000): Promise<T | typeof HUNG> {
+  return Promise.race([
+    promise,
+    new Promise<typeof HUNG>((resolve) =>
+      setTimeout(() => resolve(HUNG), ms).unref(),
+    ),
+  ]);
+}
+
+/** A temp dir for notes on disk. */
+function noteDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "napkin-budget-"));
+  tmpDirs.push(dir);
+  return dir;
+}
+
+/** Write one note of `bytes` bytes and return its path. */
+function note(dir: string, name: string, body: string): string {
+  const full = path.join(dir, name);
+  fs.writeFileSync(full, body);
+  return full;
 }
 
 describe("ReadBudget (#140)", () => {
@@ -220,5 +253,170 @@ describe("ReadBudget (#140)", () => {
     fs.rmSync(file);
     await expect(readFileWithBudget(file, () => undefined)).rejects.toThrow();
     expect(readBudgetStateForTests().bytes).toBe(0);
+  });
+});
+
+/**
+ * The indexed-size read path tops a grown note up (#140, R2-1).
+ *
+ * It used to take a SECOND permit for the growth while holding the first, and
+ * that deadlocks: an oversize growth is admitted only on an empty budget, the
+ * holder makes that impossible, and FIFO parks every later search behind it.
+ * The top-up is accounting-only now. Every case here hangs without the fix,
+ * so each one is bounded by `within` and every one ends at {bytes: 0,
+ * files: 0}.
+ */
+describe("ReadBudget top-ups (#140, R2-1)", () => {
+  test("a note grown past the whole budget resolves", async () => {
+    process.env[READ_BUDGET_ENV] = "1";
+    resetReadBudgetForTests();
+    const dir = noteDir();
+    // 2 MiB on disk, admitted at the 100 bytes the index still claims.
+    const file = note(dir, "grown.md", "a".repeat(2 * MiB));
+
+    let seen: { bytes: number; files: number } | undefined;
+    const read = await within(
+      readFileWithIndexedSize(file, 100, (content) => {
+        seen = readBudgetStateForTests();
+        expect(content).toHaveLength(2 * MiB);
+        return content.length;
+      }),
+    );
+
+    expect(read).not.toBe(HUNG);
+    expect(read).toBe(2 * MiB);
+    // Charged what it really occupies, on the permit it already held.
+    expect(seen?.bytes).toBe(2 * MiB);
+    expect(seen?.files).toBe(1);
+    expect(readBudgetStateForTests()).toMatchObject({ bytes: 0, files: 0 });
+  });
+
+  test("two grown notes resolve together", async () => {
+    process.env[READ_BUDGET_ENV] = "4";
+    resetReadBudgetForTests();
+    const dir = noteDir();
+    // Both admitted at 2 MiB (the budget holds both), both 3 MiB on disk:
+    // each top-up needs 1 MiB, which neither can get while the other holds.
+    const a = note(dir, "grow-a.md", "a".repeat(3 * MiB));
+    const b = note(dir, "grow-b.md", "b".repeat(3 * MiB));
+
+    const both = await within(
+      Promise.all([
+        readFileWithIndexedSize(a, 2 * MiB, (content) => content.length),
+        readFileWithIndexedSize(b, 2 * MiB, (content) => content.length),
+      ]),
+    );
+
+    expect(both).not.toBe(HUNG);
+    expect(both).toEqual([3 * MiB, 3 * MiB]);
+    expect(readBudgetStateForTests()).toMatchObject({ bytes: 0, files: 0 });
+  });
+
+  test("a grown note resolves while an oversize read waits", async () => {
+    process.env[READ_BUDGET_ENV] = "1";
+    resetReadBudgetForTests();
+    const dir = noteDir();
+    const grown = note(dir, "grown-small.md", "c".repeat(600));
+
+    // The grown read takes its 100-byte permit FIRST (the counters are
+    // charged synchronously), then an oversize read (2 MiB: admitted only on
+    // an empty budget) parks at the head of the queue while that permit is
+    // held. The read comes back 600 bytes: taking a second permit for the
+    // 500-byte growth queues behind the oversize waiter, which is waiting for
+    // the first permit to go away — a permanent hang, FIFO-parked in front of
+    // every later search in the process.
+    const read = readFileWithIndexedSize(grown, 100, (c) => c.length);
+    const oversizeWait = acquireReadBudget(2 * MiB);
+    // Nothing may leave this promise unobserved if the test fails early.
+    void oversizeWait.catch(() => {});
+
+    const got = await within(read);
+    expect(got).not.toBe(HUNG);
+    expect(got).toBe(600);
+    // The grown note's permit went back, so the oversize waiter runs alone.
+    const oversize = await oversizeWait;
+    expect(oversize.bytes).toBe(2 * MiB);
+    releaseReadBudget(oversize);
+    expect(readBudgetStateForTests()).toMatchObject({ bytes: 0, files: 0 });
+  });
+
+  test("the top-up is charged in UTF-8 bytes, not code units", async () => {
+    process.env[READ_BUDGET_ENV] = "1";
+    resetReadBudgetForTests();
+    const dir = noteDir();
+    // 1000 characters, 2000 bytes: code units would charge half.
+    const body = "è".repeat(1000);
+    const file = note(dir, "multibyte.md", body);
+    expect(Buffer.byteLength(body, "utf8")).toBe(2000);
+
+    let seen: { bytes: number; files: number } | undefined;
+    await readFileWithIndexedSize(file, 100, () => {
+      seen = readBudgetStateForTests();
+    });
+    expect(seen?.bytes).toBe(2000);
+    expect(readBudgetStateForTests()).toMatchObject({ bytes: 0, files: 0 });
+  });
+});
+
+describe("ReadBudget reset (#140, R2-4)", () => {
+  test("drops waiters with a rejection and never goes negative afterwards", async () => {
+    // A full budget, so the next request has to queue.
+    const first = await acquireReadBudget(16 * MiB);
+    const queued = acquireReadBudget(1);
+    await settle();
+
+    resetReadBudgetForTests();
+    // Settled, not dropped: an awaiting reader must not wait forever.
+    await expect(within(queued, 1000)).rejects.toThrow("read budget was reset");
+    expect(readBudgetStateForTests()).toMatchObject({ bytes: 0, files: 0 });
+
+    // A permit from before the reset is stale: releasing it (or growing it)
+    // must not drive this generation's counters below zero.
+    releaseReadBudget(first);
+    expect(readBudgetStateForTests()).toMatchObject({ bytes: 0, files: 0 });
+    growReadBudget(first, 8 * MiB);
+    expect(readBudgetStateForTests()).toMatchObject({ bytes: 0, files: 0 });
+
+    // And the budget still works: admit, grow, release.
+    const fresh = await acquireReadBudget(100);
+    growReadBudget(fresh, 50);
+    expect(readBudgetStateForTests()).toMatchObject({ bytes: 150, files: 1 });
+    releaseReadBudget(fresh);
+    expect(readBudgetStateForTests()).toMatchObject({ bytes: 0, files: 0 });
+  });
+});
+
+describe("mapBounded (#140, R2-7)", () => {
+  test("keeps input order", async () => {
+    const out = await mapBounded([3, 1, 2], 2, async (n) => {
+      await new Promise((resolve) => setTimeout(resolve, n));
+      return n * 2;
+    });
+    expect(out).toEqual([6, 2, 4]);
+  });
+
+  test("stops starting work and drains in-flight siblings before rejecting", async () => {
+    const started: number[] = [];
+    let inFlight = 0;
+    const boom = new Error("boom");
+    const run = mapBounded([0, 1, 2, 3, 4, 5, 6, 7], 2, async (item) => {
+      started.push(item);
+      inFlight += 1;
+      try {
+        if (item === 0) throw boom;
+        // A sibling still working while the first item rejects.
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        return item;
+      } finally {
+        inFlight -= 1;
+      }
+    });
+
+    await expect(run).rejects.toThrow("boom");
+    // The rejection waited for the sibling: nothing is still touching the
+    // store (or holding a permit) when the caller releases it.
+    expect(inFlight).toBe(0);
+    // And no new item was started after the failure.
+    expect(started).toHaveLength(2);
   });
 });

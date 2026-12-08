@@ -289,6 +289,41 @@ async function diffFromDirtyPathsAsync(
   };
 }
 
+/**
+ * The async twin of `vanishedPaths` (#140, R2-2): keep only the removals
+ * whose note is still gone.
+ *
+ * The walk that produced the diff cannot be inside the store write, and the
+ * sync path cannot wait on this module's refresh mutex, so a note created by
+ * a sync search between the walk and this call is in the store but not in the
+ * walk — and would be deleted by the diff. The re-stat is per REMOVAL, not
+ * per note, so a normal refresh pays nothing.
+ */
+async function vanishedPathsAsync(
+  contentPath: string,
+  files: string[],
+): Promise<string[]> {
+  if (files.length === 0) return files;
+  const sigs = await mapBounded(files, DEFAULT_CONCURRENCY, (file) =>
+    statFileAsync(contentPath, file),
+  );
+  return files.filter((_, index) => sigs[index] === null);
+}
+
+/**
+ * Test seam: runs between the async stat walk and the diff it writes (#140,
+ * R2-2) — the window in which the sync path, which cannot wait on this
+ * module's refresh mutex, writes the store.
+ */
+let beforeStoreDiff: (() => Promise<void> | void) | null = null;
+
+/** Test-only: install the post-walk hook (pass null to clear it). */
+export function setStoreDiffHookForTests(
+  hook: (() => Promise<void> | void) | null,
+): void {
+  beforeStoreDiff = hook;
+}
+
 /** `applyStoreDiff` with the notes read off the event loop. */
 async function applyStoreDiffAsync(
   store: QueryableIndexStore,
@@ -307,10 +342,10 @@ async function applyStoreDiffAsync(
     .filter((file) => !read.has(file) && store.hasFile(file));
   store.saveDiff({
     upsert,
-    remove: [...diff.toRemove, ...vanished].map((file) => ({
-      file,
-      basename: path.basename(file, ".md"),
-    })),
+    remove: [
+      ...(await vanishedPathsAsync(contentPath, diff.toRemove)),
+      ...vanished,
+    ].map((file) => ({ file, basename: path.basename(file, ".md") })),
     ignoreFingerprint: ignoreFp,
   });
 }
@@ -405,6 +440,7 @@ async function refreshStoreAsync(
   }
 
   const current = await statAllFilesAsync(contentPath, undefined, ignorer);
+  if (beforeStoreDiff !== null) await beforeStoreDiff();
   await applyStoreDiffAsync(
     store,
     contentPath,

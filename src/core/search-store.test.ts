@@ -317,6 +317,26 @@ describe("store leases (#140, F4)", () => {
       "Projects/alpha-roadmap.md",
     );
   });
+
+  test("releasing a store that was never leased does not close it (R2-5)", () => {
+    const v = vault(corpus());
+    run(v, "alpha"); // build, so the store it created is cached
+    const store = createIndexStore(v.vaultPath);
+    if (!isQueryableIndexStore(store)) throw new Error("expected a store");
+
+    const release = vi.spyOn(SqliteStore.prototype, "release");
+    try {
+      // A release with no lease to give back: the store may be a handle a
+      // fresh acquire is using, so closing it here would pull the store out
+      // from under that search. It is a no-op now.
+      releaseQueryStore(store);
+      expect(release).not.toHaveBeenCalled();
+    } finally {
+      release.mockRestore();
+    }
+    // The store still answers, and the next search still finds the notes.
+    expect(run(v, "alpha").length).toBeGreaterThan(0);
+  });
 });
 
 test("a basename containing U+10FFFF matches the in-memory path", () => {
