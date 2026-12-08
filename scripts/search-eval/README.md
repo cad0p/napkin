@@ -18,6 +18,12 @@ holds the committed fixture vault, query set and session logs that CI runs.
 | rss (#141) | `--rss <n> --queries <file>` | what does a search cost in memory? |
 | BEIR (#141) | `--beir <dataset-dir> --beir-vault <dir>` | how does it score on public retrieval benchmarks? |
 
+`--vault` names the vault directory (the one containing `.napkin/`) or any
+path inside it, and is resolved through `requireVaultAt`: a path with no
+marker is refused, where `findVault` would walk up and fall back to the
+vault in the user's global config — a scratch run that built a generation
+into the owner's real cache (#152).
+
 The first three compare two runs (see the main README). The last four record
 numbers for the engine under test; each writes a machine-readable copy with
 `--json <file>` and finds its search through `Napkin.search` (or
