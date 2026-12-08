@@ -702,19 +702,16 @@ async function runRssMode(opts: Options, ctx: EvalContext): Promise<number> {
   const result = await runRssProbe({
     queries,
     n,
+    // Default options, snippets included: the probe measures what a consumer
+    // pays for a search, and #96's "today" RSS was taken that way (the SDK
+    // builds snippets unless told otherwise). Every other mode passes
+    // `snippets: false` because snippets cannot change a ranking.
     search: async (query) => {
       const started = performance.now();
+      const options = { limit: ctx.limit, path: ctx.folder ?? undefined };
       const results = opts.async
-        ? await ctx.napkin.searchAsync(query, {
-            limit: ctx.limit,
-            path: ctx.folder ?? undefined,
-            snippets: false,
-          })
-        : ctx.napkin.search(query, {
-            limit: ctx.limit,
-            path: ctx.folder ?? undefined,
-            snippets: false,
-          });
+        ? await ctx.napkin.searchAsync(query, options)
+        : ctx.napkin.search(query, options);
       return {
         results: results.length,
         ms: performance.now() - started,

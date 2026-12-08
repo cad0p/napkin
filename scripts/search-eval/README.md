@@ -109,6 +109,14 @@ with `--expose-gc` when it is missing (run node yourself with
 does **not** drop the search index: a probe measures steady state, and the cold
 build's memory belongs to the build mode in #96 step 2, not to a search.
 
+The probe searches with the SDK's default options, snippets included: a
+consumer pays for snippets (`snippets` defaults to on, which is what pi-napkin
+renders) and the #96 "today" column was measured that way. Every other mode
+passes `snippets: false` because snippets cannot change a ranking. The
+anonymous column here is `RssAnon`, which excludes file-backed pages; the
+research's 251 MB is `smaps_rollup`'s `Anonymous`, a slightly wider counter
+(it includes shared anonymous pages), so compare the two with that in mind.
+
 ## BEIR (`--beir`)
 
 ```bash
@@ -133,3 +141,63 @@ The data is not vendored: BEIR's README disclaims upstream provenance of the
 mirrors, and the recommended five include non-commercial sources. The
 `workflow_dispatch` workflow `.github/workflows/search-eval-beir.yml`
 downloads SciFact and NFCorpus (~5 MB) at run time and uploads only scores.
+
+## Reproducing a run
+
+The numbers below were taken on a copy of the maintainer's vault — never on the
+live vault, which sessions and other agents write to, so its fingerprint moves
+and every number with it. One process per mode, one mode at a time: two
+searches over the same vault contend for its index and make both latency and
+memory unreadable.
+
+```bash
+VAULT=/path/to/vault-copy ; Q=queries.txt
+pnpm eval:search --vault "$VAULT" --clicks ~/.pi/agent/sessions \
+  --clicks-direct-only --json clicks-direct.json
+pnpm eval:search --vault "$VAULT" --clicks ~/.pi/agent/sessions \
+  --json clicks-all.json
+pnpm eval:search --vault "$VAULT" --queries "$Q" --share --json share.json
+pnpm eval:search --vault "$VAULT" --rss 20 --queries "$Q" --json rss.json
+pnpm eval:search --beir "$BEIR/scifact" --beir-vault "$V/scifact" \
+  --json beir-scifact.json
+pnpm eval:search --beir "$BEIR/nfcorpus" --beir-vault "$V/nfcorpus" \
+  --json beir-nfcorpus.json
+```
+
+Every report carries the engine version and git sha, the vault fingerprint and
+the options, so a number can be traced to the run that produced it. On a vault
+of this size the click runs cost ~2.5 s per query (a few hundred queries), the
+share run ~75 minutes for 1,728 queries, and the BEIR runs a couple of minutes
+each. The session corpus keeps growing: `--session-until <iso>` pins it, and
+each run prints the file and line counts it saw, so a later difference can be
+explained instead of guessed at.
+
+## Recorded numbers
+
+Measured 2026-12-08 on a copy of the maintainer's vault (`/data/tmp/fts-research/vault`, 35,857 notes, fingerprint `sha256:45664a2c…`) with the engine at napkin 0.14.0, commit `57a2536`; this harness working tree differs from that commit (no `src/` change, so the engine is main's). Every query ran at `--limit 30` with the vault's freshness window (0: walk on every search). The "#96 today" column is what the issue quotes from the research snapshot (`62a81ca`); "this run" is what the commands above print now.
+
+| report | #96 today | this run | why it differs |
+| --- | --- | --- | --- |
+| click MRR@30 / R@10 / R@30, native calls only (the #96 rule) | 0.137 / 0.374 / 0.535 | **0.1378 / 0.3785 / 0.5433** | reproduced; the corpus grew (182 → 181 queries, 246 → 243 clicks, and two queries' click sets changed), which is the whole of the ±0.01 |
+| same, native + codemode calls | — | 0.1812 / 0.5073 / 0.6334 (423 queries, 581 clicks) | informational, not comparable to the issue: a bigger, different query set (mined from 1,200 session files), which scores higher because a read after a codemode search is more often a read of a ranked result |
+| largest one-file share of top-10s | 96.4% | **96.4%** (1,665/1,728) | reproduced, and the same note holds it: `personal/github/pc-control/guides/2026-10-28-audit-an-absorb-main-merge.md` |
+| RSS / anon / heapUsed after 20 searches | ~300 / 251 / 118 MB | **261.3 / 212.3 / 73.4 MB** | the engine, measured: the baseline commit reads 327 / 278 / 131 with the same probe minutes apart — see below |
+| RSS growth, search 1 → 20 | +206 MB | +179.5 MB | |
+| peak RSS over 20 searches | 394.7 MB | 342.7 MB | |
+| search p50 | 2,322 ms | 1,980 ms | |
+| SciFact nDCG@10 / R@100 | 0.345 / 0.590 | **0.3450 / 0.5903** | reproduced (MRR@10 0.3259, 0 empty results, 5,183 notes, p50 261 ms) |
+| NFCorpus nDCG@10 / R@100 / empty results | 0.246 / 0.212 / 15 | **0.2454 / 0.2117 / 15** | within 0.0002 nDCG@10 and 0.0001 R@100: the same conversion, a different tie order in the fresh index |
+
+Inputs, for anyone re-running: the native-shape click run saw 1,199 session files / 1,346,549 lines (549 searches, 264 in-window reads, 243 clicks over 181 queries); the both-shapes run saw 1,200 files (1,626 searches, 630 reads, 581 clicks over 423 queries, and 62 codemode calls whose query is not a literal); the share run covered the full 1,728-query set in ~75 minutes; the load average at probe time was 1.93/3.77/6.76 on 10 cores.
+
+### On the RSS gap
+
+The probe read 261.3 MB RSS / 212.3 MB anonymous / 73.4 MB heap after 20 searches (repeats: 276.0 / 228.8 / 77.3 and 273.0 / 224.0 / 78.3), against the issue's ~300 / 251 / 118. The gap is the engine, not the probe and not the options: snippets on and off differ by less than run-to-run noise, and every probe ran the same 20 queries on the same vault copy at freshness 0 through the same sync `Napkin.search`.
+
+**Cross-check.** The research's own probe (`/data/tmp/fts-research/rss-probe.mjs`, same vault copy, same 20 queries, freshness 0) run against the baseline checkout reads, four minutes after the harness probe: **327.1 MB RSS / 277.8 MB anonymous / 131.4 MB heap / p50 2,175 ms** at `62a81ca`, against **261.3 / 212.3 / 73.4 / p50 1,980 ms** at `57a2536`. `process.memoryUsage().rss` and `heapUsed` are the same counters in both probes, so 327 vs 261 MB RSS and 131 vs 73 MB heap are like-for-like: the current engine holds ~66 MB less RSS and ~58 MB less heap over a 20-search run.
+
+That drop is consistent with `#140` (async search, `21914d3`), the only change to the search path between the two commits: it refactored the sync scan and the snippet rendering this probe drives. This probe does not isolate a commit, so the honest statement is "the engine got leaner after the baseline, and #140 is the change that could have done it". `#134` (gray-matter's parse cache) is not a factor: search never parses frontmatter.
+
+Two caveats on the column itself. The issue's 251 MB is `smaps_rollup`'s `Anonymous` while the harness reads `/proc/self/status` `RssAnon`, a slightly narrower counter (it excludes shared anonymous pages), so the anonymous figures are directional only; and the baseline-engine run today (327 MB) sits above the recorded 300 MB, i.e. the probe itself moves with machine load (load average was 5.6-6.8 on 10 cores during these runs).
+
+For the #96 step 3 gate: measure on the gate machine and gate on the harness's numbers there (261-276 MB RSS, 212-229 MB anonymous, 73-78 MB heap today on this one). 300 / 251 / 118 is the historical snapshot, not a target that a leaner engine fails to meet.
