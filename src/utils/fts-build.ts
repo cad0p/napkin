@@ -55,7 +55,7 @@ export const BUILD_CHUNK = 500;
  * A batch closes on whichever bound is hit first, so the build's peak is one
  * batch plus the note being read (#149 A4).
  */
-export const BUILD_CHUNK_BYTES = 16 * 1024 * 1024;
+export const BUILD_CHUNK_BYTES = 8 * 1024 * 1024;
 
 /**
  * Largest slice of one note that reaches the index.
