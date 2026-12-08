@@ -66,12 +66,21 @@ export type AutocommitConflictReason =
   | "checkout-moved"
   | "stale-resolution";
 
+/** One side of a conflict, as the scratch directory names it. */
+export type ConflictSide = "base" | "ours" | "theirs";
+
 export interface AutocommitConflict {
   path: string;
   /** The three sides, for the scratch directory (raw bytes). */
   base: Buffer;
   ours: Buffer;
   theirs: Buffer;
+  /**
+   * Sides this plan could not read through the path's filters. They are not
+   * written as 0-byte files documented as the real sides; the scratch gets a
+   * `<path>.<side>.unavailable` marker instead.
+   */
+  unavailable?: readonly ConflictSide[];
   /** zdiff3 output with markers, for the human report. */
   hunks: string;
   reason: AutocommitConflictReason;
@@ -308,6 +317,9 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
           ? baseRead.detail
           : undefined;
     if (unreadable !== undefined) {
+      const unavailable: ConflictSide[] = [];
+      if (base === undefined) unavailable.push("base");
+      if (ours === undefined) unavailable.push("ours");
       conflicted({
         path: entry.path,
         base: base ?? Buffer.alloc(0),
@@ -321,6 +333,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
         reason: "filter-failed",
         oursSha: oursEntry?.sha,
         theirsSha: contentSha(working),
+        unavailable,
       });
       continue;
     }
@@ -597,6 +610,9 @@ function refuseUncleanable(pass: CleanPass): {
       file.path,
       pass.baseAttributes.get(file.path),
     );
+    const unavailable: ConflictSide[] = [];
+    if (baseSide.kind !== "content") unavailable.push("base");
+    if (oursSide.kind !== "content") unavailable.push("ours");
     pass.conflicts.push({
       path: file.path,
       base: baseSide.kind === "content" ? baseSide.content : Buffer.alloc(0),
@@ -610,6 +626,7 @@ function refuseUncleanable(pass: CleanPass): {
       reason: "filter-failed",
       oursSha: pass.baseTree.get(file.path)?.sha,
       theirsSha: contentSha(file.source),
+      unavailable,
     });
     const index = pass.resolved.indexOf(file.path);
     if (index !== -1) pass.resolved.splice(index, 1);

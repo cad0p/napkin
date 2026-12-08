@@ -1415,6 +1415,34 @@ describe("a path under a clean filter (#139)", () => {
       // Nothing was pushed, and the checkout keeps the session's bytes.
       expect(branchHead(w.origin as string, "main")).toBe(before);
       expect(read(w.checkout, "assets/d.md")).toBe("# D\nbody, local\n");
+      // A side the filters could not read is a marker, never a 0-byte file
+      // documented as the real side (#139 LOW).
+      const sides = fs
+        .readdirSync(path.join(w.scratch, "land", "conflicts", "assets"))
+        .sort();
+      expect(sides).toEqual([
+        "d.md.base.unavailable",
+        "d.md.hunks",
+        "d.md.ours.unavailable",
+        "d.md.theirs",
+      ]);
+      const state = readState(options(w), "run-1");
+      expect(state?.conflicts[0]?.sideSha?.base).toBeUndefined();
+      expect(state?.conflicts[0]?.sideSha?.ours).toBeUndefined();
+      expect(state?.conflicts[0]?.sideSha?.theirs).toBeDefined();
+      // The marker says what it is; the hunks carry git's own report.
+      expect(
+        fs.readFileSync(
+          path.join(
+            w.scratch,
+            "land",
+            "conflicts",
+            "assets",
+            "d.md.ours.unavailable",
+          ),
+          "utf-8",
+        ),
+      ).toContain("could not be read through its git filters");
     },
   );
 

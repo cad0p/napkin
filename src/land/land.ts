@@ -294,6 +294,21 @@ function writeConflictSides(
   conflict: AutocommitConflict,
 ): void {
   for (const side of ["base", "ours", "theirs"] as const) {
+    if (conflict.unavailable?.includes(side)) {
+      // A side the filters could not produce is not a 0-byte file the agent
+      // would read as the real side: name it unavailable instead (#139).
+      const marker = conflictSide(
+        scratchDir,
+        conflict.path,
+        `${side}.unavailable`,
+      );
+      fs.mkdirSync(path.dirname(marker), { recursive: true });
+      fs.writeFileSync(
+        marker,
+        `the ${side} side of ${conflict.path} could not be read through its git filters at this land\nsee ${conflict.path}.hunks for git's report\n`,
+      );
+      continue;
+    }
     const file = conflictSide(scratchDir, conflict.path, side);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, conflict[side]);
@@ -374,11 +389,18 @@ function fromAutocommitConflict(
     theirsSha: conflict.theirsSha,
     refusedSha: conflict.refusedSha,
     // The exact bytes written to .base/.ours/.theirs: a resolution is only
-    // read against the sides this land recorded, never altered ones.
+    // read against the sides this land recorded, never altered ones. A side
+    // the filters could not produce has no file and no pin.
     sideSha: {
-      base: digest(conflict.base),
-      ours: digest(conflict.ours),
-      theirs: digest(conflict.theirs),
+      base: conflict.unavailable?.includes("base")
+        ? undefined
+        : digest(conflict.base),
+      ours: conflict.unavailable?.includes("ours")
+        ? undefined
+        : digest(conflict.ours),
+      theirs: conflict.unavailable?.includes("theirs")
+        ? undefined
+        : digest(conflict.theirs),
     },
   };
 }
