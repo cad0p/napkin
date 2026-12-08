@@ -128,6 +128,10 @@ export function isQueryableIndexStore(
 /**
  * One indexed note. Metadata only — never note text (#85): the content scan
  * reads notes from disk per query, so a warm process retains none.
+ *
+ * The v3 store adds one exception (#142): `IndexDiffDoc.content`, which the
+ * FTS builder and an FTS-enabled incremental write carry as far as the
+ * transaction and then drop.
  */
 export interface IndexedDoc {
   file: string;
@@ -140,6 +144,16 @@ export interface IndexedDoc {
 export interface IndexDiffDoc extends IndexedDoc {
   /** Raw wikilink targets, for the links/link_counts tables. */
   outgoingLinks: string[];
+  /**
+   * The note's text, when the caller already has it (#142).
+   *
+   * The FTS5 columns are derived from it in the same transaction as the
+   * note's metadata row, so a crash can never leave a note whose FTS row
+   * belongs to the previous version. Optional on purpose: a metadata-only
+   * writer (the legacy import, a JSON snapshot) leaves it out and the store
+   * drops its "FTS is complete" claim instead of indexing a partial note.
+   */
+  content?: string;
 }
 
 /**

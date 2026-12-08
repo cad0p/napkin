@@ -1,5 +1,19 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import {
+  cacheDir,
+  createLease,
+  currentGeneration,
+  FTS_TOKENIZER,
+  ftsColumns,
+  generationDbPath,
+  hasFts5,
+  newGenerationId,
+  publishGeneration,
+  releaseLease,
+  SEARCH_DIR,
+  ensureSearchDir,
+} from "./fts-index.js";
 import type {
   IndexDiff,
   IndexDiffDoc,
@@ -28,9 +42,15 @@ export { loadSqlite };
 /**
  * The SQLite search-index store (#106, part of #94).
  *
- * `.napkin/cache/index-v2.db` — a versioned file name so napkin versions that
- * change the schema never fight over one database. WAL mode, per-file
- * upserts/deletes inside one transaction per diff.
+ * `.napkin/cache/search-v3/<gen>.db` — one database per published generation,
+ * with a CURRENT pointer swapped by rename (#142, #96 step 2). WAL mode,
+ * per-file upserts/deletes inside one transaction per diff.
+ *
+ * The generation layout is what makes the FTS5 build safe to interrupt: a
+ * builder writes a `.partial` file, renames it into place and only then moves
+ * CURRENT, so a `kill -9` leaves the previous generation (or the new one)
+ * published and never a half-written database. See fts-index.ts for the
+ * layout, the build lock and the cross-process leases.
  *
  * Since #109 the store is QUERIED, not loaded: `searchVault` reads what a
  * query needs (candidate paths, mtimes, backlink tallies, basename postings)
@@ -38,10 +58,17 @@ export { loadSqlite };
  * by SQL postings (`name_terms`, `name_vocab`, `files.name_len`) that
  * `name-search.ts` ranks with MiniSearch's exact BM25/prefix/fuzzy formulas.
  *
- * Schema (v2, `PRAGMA user_version = 2`):
+ * Schema (v3, `PRAGMA user_version = 3`):
  *
- *   meta(k, v)                       'gen', 'ignore_fp'; reserved: 'scan_lease',
- *                                    'last_scan_at', 'body_state' (later issues)
+ *   note_fts(title, path, meta, body, parts)
+ *                                    contentless FTS5 table (#142), rowid =
+ *                                    files.id, porter unicode61; absent when
+ *                                    the host's SQLite has no FTS5
+ *   meta(k, v)                       'gen', 'ignore_fp', 'tokenizer'
+ *                                    ('tokenizer' = FTS_TOKENIZER only when
+ *                                    the FTS columns are complete and fresh);
+ *                                    reserved: 'scan_lease', 'last_scan_at',
+ *                                    'body_state' (later issues)
  *   folders(id, path, depth, gen)    folder row per dirname; gen bumps when a
  *                                    direct file is added/changed/removed
  *                                    (reserved for the overview store, #94 s4)
@@ -74,14 +101,52 @@ export { loadSqlite };
 type DatabaseSync = import("node:sqlite").DatabaseSync;
 type StatementSync = import("node:sqlite").StatementSync;
 
-const CACHE_DIR = "cache";
-const DB_FILE = "index-v2.db";
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
-/** Test seam: SQLite busy timeout in ms (default 5000). */
-let busyTimeoutMs = 5000;
+/** Statements the query path keeps prepared (the design's "about 8"). */
+const MAX_CACHED_STATEMENTS = 8;
+
+/** A connection no operation touched for this long closes itself (#142). */
+const IDLE_CLOSE_MS = 60_000;
+
+/** The CLI is a one-shot process: a blocking busy timeout costs it nothing. */
+const CLI_BUSY_TIMEOUT_MS = 5000;
+
+/**
+ * Busy timeout of the store connections, in ms.
+ *
+ * `node:sqlite` is synchronous, so a positive timeout is a synchronous
+ * busy-wait INSIDE the host's event loop: up to 5 s of frozen interface when
+ * another process holds the write lock. The CLI (a one-shot process with no
+ * loop to protect) keeps the 5 s default; the async API selects "in-process",
+ * which is 0 and makes the caller retry on a timer (#142).
+ */
+let busyTimeoutMs = CLI_BUSY_TIMEOUT_MS;
+
+/** Open stores, so a profile change reaches every live connection. */
+const openStores = new Set<SqliteStore>();
+
+/** Test seam: SQLite busy timeout in ms. */
 export function setBusyTimeoutForTests(ms: number): void {
   busyTimeoutMs = ms;
+  for (const store of openStores) store.applyBusyTimeout();
+}
+
+/**
+ * Pick this process's busy-timeout profile (#142): "cli" keeps 5 s,
+ * "in-process" is 0 plus timer backoff in the caller. Idempotent.
+ */
+export function setBusyTimeoutProfile(profile: "cli" | "in-process"): void {
+  const next =
+    profile === "cli" ? CLI_BUSY_TIMEOUT_MS : 0;
+  if (next === busyTimeoutMs) return;
+  busyTimeoutMs = next;
+  for (const store of openStores) store.applyBusyTimeout();
+}
+
+/** The busy timeout in force (tests, diagnostics). */
+export function busyTimeoutMsForTests(): number {
+  return busyTimeoutMs;
 }
 
 const SCHEMA_DDL = `
@@ -135,6 +200,29 @@ CREATE TABLE IF NOT EXISTS name_vocab(
   term TEXT PRIMARY KEY
 ) WITHOUT ROWID;
 `;
+
+/**
+ * The contentless FTS5 table (#142). Contentless + contentless_delete means
+ * FTS5 stores only the inverted index: no copy of the note text, and DELETE
+ * still works (an UPDATE becomes a delete plus an insert).
+ *
+ * `detail=full` keeps positions, which the ranking PR needs for phrase and
+ * snippet queries; `porter unicode61 remove_diacritics 2` is the tokenizer
+ * the design measured (BM25 on BEIR + owner clicks).
+ */
+const FTS_DDL =
+  "CREATE VIRTUAL TABLE IF NOT EXISTS note_fts USING fts5(" +
+  "title, path, meta, body, parts, " +
+  "content='', contentless_delete=1, detail=full, " +
+  "tokenize='" +
+  FTS_TOKENIZER +
+  "')";
+
+/** The per-transaction FTS writes (contentless: delete, then insert). */
+interface FtsWrites {
+  insert: StatementSync;
+  delete: StatementSync;
+}
 
 /** Statements shared by the write paths; prepared once per open store. */
 interface Stmts {
@@ -232,15 +320,16 @@ function prepareAll(db: DatabaseSync): Stmts {
   };
 }
 
-/** Write `.napkin/cache/.gitignore` once so the DB is never committed. */
-function writeCacheGitignore(dir: string): void {
-  const gitignore = path.join(dir, ".gitignore");
-  try {
-    if (fs.readFileSync(gitignore, "utf-8") === "*\n") return;
-  } catch {
-    // Missing or unreadable — (re)write below.
+/** Open an existing database: WAL first, then DELETE (see `open`). */
+function openExisting(
+  sqlite: SqliteModule,
+  dbPath: string,
+): DatabaseSync | null {
+  for (const mode of ["WAL", "DELETE"] as const) {
+    const db = tryOpen(sqlite, dbPath, mode);
+    if (db !== null) return db;
   }
-  fs.writeFileSync(gitignore, "*\n");
+  return null;
 }
 
 interface FileRow {
@@ -260,7 +349,8 @@ interface FileRow {
 function tryOpen(
   sqlite: SqliteModule,
   dbPath: string,
-  journalMode: "WAL" | "DELETE",
+  journalMode: "WAL" | "DELETE" | "OFF",
+  withFts: boolean = hasFts5(),
 ): DatabaseSync | null {
   let db: DatabaseSync | undefined;
   try {
@@ -271,6 +361,11 @@ function tryOpen(
     // 2 MB page cache: the connection is closed after every search (#109),
     // so nothing stays resident between queries.
     db.exec("PRAGMA cache_size = -2048");
+    // #142 memory: a 160 MB index must never be mapped into the host's
+    // address space (mmap inflates RSS by the file size and outlives the
+    // query), and temp b-trees stay in memory rather than in a temp file.
+    db.exec("PRAGMA mmap_size = 0");
+    db.exec("PRAGMA temp_store = MEMORY");
     db.exec("PRAGMA foreign_keys = OFF");
     const row = db.prepare("PRAGMA user_version").get() as
       | { user_version: number }
@@ -284,6 +379,7 @@ function tryOpen(
       );
     }
     db.exec(SCHEMA_DDL);
+    if (withFts) db.exec(FTS_DDL);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     // Probe the tables a schema-skewed file might be missing columns on.
     db.prepare(
@@ -292,6 +388,11 @@ function tryOpen(
     db.prepare("SELECT term, file_id, tf FROM name_terms LIMIT 0").get();
     db.prepare("SELECT term FROM name_vocab LIMIT 0").get();
     db.prepare("SELECT src, target FROM links LIMIT 0").get();
+    if (withFts) {
+      db.prepare(
+        "SELECT title, path, meta, body, parts FROM note_fts LIMIT 0",
+      ).get();
+    }
     return db;
   } catch (error) {
     lastOpenError = error instanceof Error ? error.message : String(error);
@@ -316,13 +417,39 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
    * reader process would otherwise hold forever (#106 review).
    */
   private closed = false;
+  private db: DatabaseSync;
+  private stmts: Stmts;
+
+  /** The published generation this handle belongs to (null: a builder). */
+  private gen: string | null;
+  /** Follow CURRENT and move to a newly published generation (#142). */
+  private readonly followCurrent: boolean;
+  /** Absolute path of the open database (moves with the generation). */
+  private dbPath: string;
+  /** The FTS5 table exists in this database (absent without FTS5). */
+  private ftsPresent = false;
+  /** Prepared statements reused by the query path, bounded (#142). */
+  private readonly stmtCache = new Map<string, StatementSync>();
+  /** Idle-close timer (#142): nobody touched the connection for 60 s. */
+  private idleTimer: NodeJS.Timeout | null = null;
+  private lastUsedAt = Date.now();
+  /** This process wrote a lease file for `gen` (#142). */
+  private holdsLease = false;
 
   private constructor(
     private readonly configPath: string,
-    private readonly dbPath: string,
-    private db: DatabaseSync,
-    private stmts: Stmts,
-  ) {}
+    dbPath: string,
+    gen: string | null,
+    db: DatabaseSync,
+    stmts: Stmts,
+    followCurrent: boolean,
+  ) {
+    this.dbPath = dbPath;
+    this.gen = gen;
+    this.followCurrent = followCurrent;
+    this.db = db;
+    this.stmts = stmts;
+  }
 
   /**
    * Reopen the database if it was closed after a `load()`. Reopen cost is
@@ -330,7 +457,11 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
    * operation, and diffs are rare compared to searches.
    */
   private ensureOpen(): void {
-    if (!this.closed) return;
+    this.followPublishedGeneration();
+    if (!this.closed) {
+      this.touch();
+      return;
+    }
     const sqlite = loadSqlite();
     if (sqlite === null) throw new Error("node:sqlite unavailable");
     for (const mode of ["WAL", "DELETE"] as const) {
@@ -339,19 +470,121 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
         this.db = db;
         this.stmts = prepareAll(db);
         this.closed = false;
+        this.afterOpen();
+        this.touch();
         return;
       }
     }
     throw new Error(`cannot reopen index db ${this.dbPath}: ${lastOpenError}`);
   }
 
+  /**
+   * Bookkeeping every successful open needs: the FTS5 table probe, the lease
+   * file and the registry of live handles.
+   */
+  private afterOpen(): void {
+    openStores.add(this);
+    try {
+      const row = this.db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE name = 'note_fts' AND type = 'table'",
+        )
+        .get();
+      this.ftsPresent = row !== undefined;
+    } catch {
+      this.ftsPresent = false;
+    }
+    if (this.gen !== null && !this.holdsLease) {
+      createLease(this.configPath, this.gen);
+      this.holdsLease = true;
+    }
+  }
+
+  /**
+   * Record a use and arm the idle-close timer (#142).
+   *
+   * One timer per store, not one per call: it fires 60 s after the FIRST
+   * untouched moment and closes the connection only when nothing used the
+   * store in the meantime, then re-arms itself while work continues.
+   */
+  private touch(): void {
+    this.lastUsedAt = Date.now();
+    if (this.idleTimer !== null) return;
+    const timer = setTimeout(() => {
+      this.idleTimer = null;
+      if (Date.now() - this.lastUsedAt < IDLE_CLOSE_MS) {
+        this.touch();
+        return;
+      }
+      // Idle for a minute: hand the page cache back instead of holding it
+      // for the life of the process. The next call reopens lazily.
+      this.closeDb();
+    }, IDLE_CLOSE_MS);
+    timer.unref();
+    this.idleTimer = timer;
+  }
+
+  /**
+   * Move to a generation another process published (#142).
+   *
+   * A child build publishes by swapping CURRENT; the parent must follow, or
+   * it would keep serving the previous generation until it restarts. Only
+   * handles opened through `open()` follow: a builder's handle is pinned to
+   * the `.partial` file it is writing.
+   */
+  private followPublishedGeneration(): void {
+    if (!this.followCurrent) return;
+    const gen = currentGeneration(this.configPath);
+    if (gen === null || gen === this.gen) return;
+    const dbPath = generationDbPath(this.configPath, gen);
+    this.closeDb();
+    this.dbPath = dbPath;
+    this.gen = gen;
+  }
+
+  /** Follow CURRENT now and reopen (the async path, after a child build). */
+  refreshGeneration(): void {
+    this.followPublishedGeneration();
+    this.ensureOpen();
+  }
+
+  /** The generation this handle is on (tests, diagnostics). */
+  generationForTests(): string | null {
+    return this.gen;
+  }
+
+  /** Absolute path of the open database (tests, diagnostics). */
+  dbPathForTests(): string {
+    return this.dbPath;
+  }
+
+  /** @internal apply the current busy-timeout profile to this connection. */
+  applyBusyTimeout(): void {
+    if (this.closed) return;
+    try {
+      this.db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+    } catch {
+      // A closed or parked handle; the next open applies the profile.
+    }
+  }
+
   private closeDb(): void {
+    if (this.idleTimer !== null) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    this.stmtCache.clear();
     try {
       this.db.close();
     } catch {
       // Already closed.
     }
     this.closed = true;
+    openStores.delete(this);
+    if (this.holdsLease && this.gen !== null) {
+      this.holdsLease = false;
+      releaseLease(this.configPath, this.gen);
+    }
   }
 
   /**
@@ -368,45 +601,110 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     const sqlite = loadSqlite();
     if (sqlite === null) return null;
 
-    const dir = path.join(configPath, CACHE_DIR);
-    const dbPath = path.join(dir, DB_FILE);
     try {
-      fs.mkdirSync(dir, { recursive: true });
-      writeCacheGitignore(dir);
+      ensureSearchDir(configPath);
     } catch {
       return null;
     }
 
-    let db: DatabaseSync | null = null;
-    for (const mode of ["WAL", "DELETE"] as const) {
-      db = tryOpen(sqlite, dbPath, mode);
-      if (db !== null) break;
+    let gen = currentGeneration(configPath);
+    if (gen === null) {
+      // Nothing published yet: create the first generation and point CURRENT
+      // at it, so a second process opens the same file instead of racing a
+      // second generation. The database is empty — no ignore fingerprint —
+      // which is exactly what makes the first search build it.
+      gen = newGenerationId();
+      const fresh = tryOpen(sqlite, generationDbPath(configPath, gen), "WAL");
+      if (fresh === null) return null;
+      try {
+        fresh.close();
+      } catch {
+        // Nothing was written yet.
+      }
+      try {
+        // No cleanup: the legacy files are still the fastest way to fill
+        // this generation (see migrateFromJson), and #142 deletes them after
+        // the first real build publishes.
+        publishGeneration(configPath, gen, { cleanup: false });
+      } catch {
+        return null;
+      }
     }
+
+    const dbPath = generationDbPath(configPath, gen);
+    let db = openExisting(sqlite, dbPath);
     if (db === null) {
       // Corrupt, not-a-database, or wrong schema — park it and recreate.
       // The -wal/-shm sidecars must move with it: an orphaned WAL replays
       // into the fresh database and resurrects the very rows we parked.
       parkAside(dbPath);
-      for (const mode of ["WAL", "DELETE"] as const) {
-        db = tryOpen(sqlite, dbPath, mode);
-        if (db !== null) break;
-      }
+      db = openExisting(sqlite, dbPath);
       if (db === null) return null;
     }
 
-    const store = new SqliteStore(configPath, dbPath, db, prepareAll(db));
+    const store = new SqliteStore(
+      configPath,
+      dbPath,
+      gen,
+      db,
+      prepareAll(db),
+      true,
+    );
+    store.afterOpen();
     store.migrateFromJson();
     return store;
   }
 
   /**
-   * Import file rows and links from a valid v1 database (#106 layout), so the
-   * move to v2 does not cost a cold build. The v1 file is only read and is
-   * left in place: older napkin processes keep writing it until they restart.
-   * Name postings are derived from the basenames by `replaceAll`.
+   * Open (or create) a database at an explicit path, without following
+   * CURRENT or importing legacy files: the builder's handle on the
+   * `<gen>.db.partial` it is writing (#142).
+   *
+   * `journal` is OFF for a build (nothing published reads the file, and the
+   * publish is the atomic step) so the 40k-note write does not pay journal
+   * overhead.
    */
-  private importV1(): boolean {
-    const v1Path = path.join(path.dirname(this.dbPath), "index-v1.db");
+  static openAt(
+    configPath: string,
+    dbPath: string,
+    journal: "OFF" | "WAL" = "OFF",
+  ): SqliteStore | null {
+    const sqlite = loadSqlite();
+    if (sqlite === null) return null;
+    try {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    } catch {
+      return null;
+    }
+    const db = tryOpen(sqlite, dbPath, journal);
+    if (db === null) return null;
+    const store = new SqliteStore(configPath, dbPath, null, db, prepareAll(db), false);
+    store.afterOpen();
+    return store;
+  }
+
+  /**
+   * Import file rows, links and the ignore fingerprint from a legacy
+   * database (v1 or v2 layout), so the move to the generation store does not
+   * cost a full vault walk. The legacy file is only read and is left in
+   * place: older napkin processes may keep writing it until they restart,
+   * and #142's migration deletes it on the 7-day schedule.
+   *
+   * No note text is imported, which is why `meta.tokenizer` stays empty: the
+   * FTS columns are rebuilt by the builder the first time
+   * `search.engine` is `"fts"`. Name postings are derived from the
+   * basenames by `replaceAll`.
+   */
+  private importLegacyDb(): boolean {
+    for (const file of ["index-v2.db", "index-v1.db"]) {
+      if (this.importLegacy(path.join(cacheDir(this.configPath), file))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private importLegacy(v1Path: string): boolean {
     if (!fs.existsSync(v1Path)) return false;
     const sqlite = loadSqlite();
     if (sqlite === null) return false;
@@ -479,7 +777,7 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
       const count = this.stmts.fileCount.get() as { n: number } | undefined;
       if ((count?.n ?? 0) > 0) return;
       if (this.readMeta().ignoreFp !== undefined) return;
-      if (this.importV1()) return;
+      if (this.importLegacyDb()) return;
       const snapshot = new JsonStore(this.configPath).load();
       if (snapshot !== null) this.save(snapshot);
     } catch {
@@ -516,17 +814,26 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
       db.exec("DELETE FROM tombstones");
       db.exec("DELETE FROM name_terms");
       db.exec("DELETE FROM name_vocab");
+      // The FTS columns are rebuilt whole, so every note needs its text. A
+      // doc without it makes the claim false and the next "fts" search
+      // rebuilds instead of serving a partial index (#142).
+      let ftsComplete = this.ftsPresent;
+      const fts = this.ftsPresent ? this.prepareFtsWrites() : null;
+      if (fts !== null) db.exec("DELETE FROM note_fts");
       const countDeltas = new Map<string, number>();
       for (const doc of docs) {
-        this.upsertDoc(gen, doc, doc.outgoingLinks, countDeltas);
+        this.upsertDoc(gen, doc, doc.outgoingLinks, countDeltas, fts);
+        if (fts !== null && doc.content === undefined) ftsComplete = false;
       }
       this.applyCountDeltas(countDeltas);
       this.stmts.setMeta.run("ignore_fp", ignoreFingerprint);
+      this.setTokenizer(ftsComplete ? FTS_TOKENIZER : "");
       db.exec("COMMIT");
     } catch (err) {
       this.rollback();
       throw err;
     }
+    this.shrinkMemoryAfterWrite();
   }
 
   /**
@@ -540,6 +847,10 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
   saveDiff(diff: IndexDiff): void {
     this.ensureOpen();
     const db = this.db;
+    // The FTS columns are maintained only when this generation claims a
+    // complete index; a diff that cannot carry every note's text DEVALUES
+    // that claim (see below) rather than serving a stale hit.
+    const fts = this.ftsPopulated() ? this.prepareFtsWrites() : null;
     db.exec("BEGIN IMMEDIATE");
     try {
       const gen = this.bumpGen();
@@ -554,21 +865,26 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
           }
           this.stmts.linksDelete.run(row.id);
           this.dropNameTerms(row.id, row.basename);
+          fts?.delete.run(row.id);
           this.stmts.fileDelete.run(removed.file);
         }
         this.touchFolder(parentDir(removed.file), gen);
         this.stmts.tombUpsert.run(removed.file, removed.basename, gen);
       }
+      let ftsComplete = true;
       for (const doc of diff.upsert) {
-        this.upsertDoc(gen, doc, doc.outgoingLinks, countDeltas);
+        this.upsertDoc(gen, doc, doc.outgoingLinks, countDeltas, fts);
+        if (fts !== null && doc.content === undefined) ftsComplete = false;
       }
       this.stmts.setMeta.run("ignore_fp", diff.ignoreFingerprint);
+      if (fts !== null && !ftsComplete) this.setTokenizer("");
       this.applyCountDeltas(countDeltas);
       db.exec("COMMIT");
     } catch (err) {
       this.rollback();
       throw err;
     }
+    this.shrinkMemoryAfterWrite();
   }
 
   /**
@@ -662,6 +978,118 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     return this.readMeta().ignoreFp === ignoreFingerprint;
   }
 
+  // ── FTS5 query path (#142) ──────────────────────────────────────
+
+  /** The database has an FTS5 table (it was created on an FTS5 host). */
+  hasNoteFts(): boolean {
+    this.ensureOpen();
+    return this.ftsPresent;
+  }
+
+  /**
+   * The FTS columns are COMPLETE and fresh for this generation: the store
+   * recorded the tokenizer they were built with, and it is the tokenizer
+   * this build uses. Anything else — never built, imported from a legacy
+   * store, written without a note's text — means a rebuild, never a partial
+   * index served as if it were whole (#142).
+   */
+  ftsPopulated(): boolean {
+    this.ensureOpen();
+    return this.ftsPresent && this.readMeta().tokenizer === FTS_TOKENIZER;
+  }
+
+  /**
+   * Record that every note's FTS row is present, and verify it: the builder
+   * calls this once at the end of a build, so a build that silently skipped
+   * notes can never be published as complete.
+   */
+  markFtsComplete(tokenizer: string = FTS_TOKENIZER): number {
+    this.ensureOpen();
+    const docs = this.ftsDocCount();
+    const files = this.fileCount();
+    if (docs !== files) {
+      throw new Error(
+        `FTS rows (${docs}) do not match files (${files}) — refusing to ` +
+          "publish a partial index",
+      );
+    }
+    this.setTokenizer(tokenizer);
+    return docs;
+  }
+
+  /** Rows in the FTS table (one per indexed note). */
+  ftsDocCount(): number {
+    this.ensureOpen();
+    if (!this.ftsPresent) return 0;
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS n FROM note_fts")
+      .get() as { n: number } | undefined;
+    return row?.n ?? 0;
+  }
+
+  /** Notes in the metadata table. */
+  fileCount(): number {
+    this.ensureOpen();
+    const row = this.stmts.fileCount.get() as { n: number } | undefined;
+    return row?.n ?? 0;
+  }
+
+  /**
+   * One FTS query: the top `limit` notes by bm25, with the column weights
+   * the design measured (title 10, path 3, meta 1, body 1, parts 0.5).
+   *
+   * `score` is the negated bm25 (higher is better, like every other score
+   * the search API reports — the scale is not comparable to the scan
+   * engine's). Ties break on mtime then path, so a repeated query is
+   * deterministic. A MATCH expression this throws on is the caller's
+   * fallback signal, never a query the user has to retry.
+   */
+  ftsSearch(
+    match: string,
+    folderScope: string | null,
+    limit: number,
+  ): { file: string; score: number; mtime: number }[] {
+    this.ensureOpen();
+    if (!this.ftsPresent) return [];
+    const scope =
+      folderScope === null ? "" : "AND f.path >= ? AND f.path < ? ";
+    const sql =
+      "SELECT f.path AS path, f.mtime AS mtime, " +
+      "-bm25(note_fts, 10, 3, 1, 1, 0.5) AS score " +
+      "FROM note_fts JOIN files f ON f.id = note_fts.rowid " +
+      "WHERE note_fts MATCH ? " +
+      scope +
+      "ORDER BY score DESC, f.mtime DESC, f.path ASC LIMIT ?";
+    const params: (string | number)[] = [match];
+    if (folderScope !== null) {
+      params.push(`${folderScope}/`, `${folderScope}0`);
+    }
+    params.push(Math.max(1, limit));
+    return this.cached(sql).all(...params) as unknown as {
+      file: string;
+      score: number;
+      mtime: number;
+    }[];
+  }
+
+  /**
+   * One prepared statement from a bounded cache (#142: about eight cached
+   * statements). The query path prepares the same handful of statements on
+   * every search; caching them keeps the sqlite-side allocation flat without
+   * growing a statement per distinct query.
+   */
+  private cached(sql: string): StatementSync {
+    const hit = this.stmtCache.get(sql);
+    if (hit !== undefined) return hit;
+    const stmt = this.db.prepare(sql);
+    if (this.stmtCache.size >= MAX_CACHED_STATEMENTS) {
+      const oldest = this.stmtCache.keys().next().value;
+      if (oldest !== undefined) this.stmtCache.delete(oldest);
+    }
+    this.stmtCache.set(sql, stmt);
+    return stmt;
+  }
+
   hasFile(file: string): boolean {
     this.ensureOpen();
     return this.stmts.fileIdByPath.get(file) !== undefined;
@@ -742,17 +1170,15 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     this.ensureOpen();
     const out = new Map<string, { mtime: number; links: number }>();
     if (files.length === 0) return out;
-    const rows = this.db
-      .prepare(
-        "SELECT f.path AS path, f.mtime AS mtime, " +
-          "COALESCE((SELECT n FROM link_counts WHERE key = 'p:' || f.path), 0) AS pn, " +
-          "CASE WHEN f.path = (SELECT g.path FROM files g " +
-          "WHERE g.basename_lc = f.basename_lc ORDER BY g.depth, g.path LIMIT 1) " +
-          "THEN COALESCE((SELECT n FROM link_counts WHERE key = f.basename_lc), 0) " +
-          "ELSE 0 END AS bn " +
-          "FROM files f WHERE f.path IN (SELECT value FROM json_each(?))",
-      )
-      .all(JSON.stringify(files)) as unknown as {
+    const rows = this.cached(
+      "SELECT f.path AS path, f.mtime AS mtime, " +
+        "COALESCE((SELECT n FROM link_counts WHERE key = 'p:' || f.path), 0) AS pn, " +
+        "CASE WHEN f.path = (SELECT g.path FROM files g " +
+        "WHERE g.basename_lc = f.basename_lc ORDER BY g.depth, g.path LIMIT 1) " +
+        "THEN COALESCE((SELECT n FROM link_counts WHERE key = f.basename_lc), 0) " +
+        "ELSE 0 END AS bn " +
+        "FROM files f WHERE f.path IN (SELECT value FROM json_each(?))",
+    ).all(JSON.stringify(files)) as unknown as {
       path: string;
       mtime: number;
       pn: number;
@@ -766,48 +1192,40 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
 
   nameStats(): { docs: number; lenSum: number } {
     this.ensureOpen();
-    const row = this.db
-      .prepare(
-        "SELECT COUNT(*) AS docs, COALESCE(SUM(name_len), 0) AS lenSum FROM files",
-      )
-      .get() as { docs: number; lenSum: number };
+    const row = this.cached(
+      "SELECT COUNT(*) AS docs, COALESCE(SUM(name_len), 0) AS lenSum FROM files",
+    ).get() as { docs: number; lenSum: number };
     return { docs: row.docs, lenSum: row.lenSum };
   }
 
   postingsWithPrefix(prefix: string): NamePosting[] {
     this.ensureOpen();
-    return this.db
-      .prepare(
-        "SELECT n.term AS term, n.file_id AS fileId, n.tf AS tf, " +
-          "f.name_len AS nameLen, f.path AS path " +
-          "FROM name_terms n JOIN files f ON f.id = n.file_id " +
-          "WHERE n.term >= ? AND n.term < ? ORDER BY n.term, n.file_id",
-      )
-      .all(prefix, prefixUpperBound(prefix)) as unknown as NamePosting[];
+    return this.cached(
+      "SELECT n.term AS term, n.file_id AS fileId, n.tf AS tf, " +
+        "f.name_len AS nameLen, f.path AS path " +
+        "FROM name_terms n JOIN files f ON f.id = n.file_id " +
+        "WHERE n.term >= ? AND n.term < ? ORDER BY n.term, n.file_id",
+    ).all(prefix, prefixUpperBound(prefix)) as unknown as NamePosting[];
   }
 
   postingsForTerms(terms: string[]): NamePosting[] {
     this.ensureOpen();
     if (terms.length === 0) return [];
-    return this.db
-      .prepare(
-        "SELECT n.term AS term, n.file_id AS fileId, n.tf AS tf, " +
-          "f.name_len AS nameLen, f.path AS path " +
-          "FROM name_terms n JOIN files f ON f.id = n.file_id " +
-          "WHERE n.term IN (SELECT value FROM json_each(?)) " +
-          "ORDER BY n.term, n.file_id",
-      )
-      .all(JSON.stringify(terms)) as unknown as NamePosting[];
+    return this.cached(
+      "SELECT n.term AS term, n.file_id AS fileId, n.tf AS tf, " +
+        "f.name_len AS nameLen, f.path AS path " +
+        "FROM name_terms n JOIN files f ON f.id = n.file_id " +
+        "WHERE n.term IN (SELECT value FROM json_each(?)) " +
+        "ORDER BY n.term, n.file_id",
+    ).all(JSON.stringify(terms)) as unknown as NamePosting[];
   }
 
   vocabBetween(min: number, max: number): string[] {
     this.ensureOpen();
     return (
-      this.db
-        .prepare(
-          "SELECT term FROM name_vocab WHERE length(term) BETWEEN ? AND ? ORDER BY term",
-        )
-        .all(min, max) as unknown as { term: string }[]
+      this.cached(
+        "SELECT term FROM name_vocab WHERE length(term) BETWEEN ? AND ? ORDER BY term",
+      ).all(min, max) as unknown as { term: string }[]
     ).map((r) => r.term);
   }
 
@@ -859,24 +1277,96 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     return row?.gen ?? 0;
   }
 
-  private readMeta(): { ignoreFp?: string } {
+  private readMeta(): { ignoreFp?: string; tokenizer?: string } {
     this.ensureOpen();
-    const row = this.db
-      .prepare("SELECT v FROM meta WHERE k = 'ignore_fp'")
-      .get() as { v: unknown } | undefined;
-    return { ignoreFp: typeof row?.v === "string" ? row.v : undefined };
+    const rows = this.db
+      .prepare(
+        "SELECT k, v FROM meta WHERE k IN ('ignore_fp', 'tokenizer') ORDER BY k",
+      )
+      .all() as unknown as { k: string; v: unknown }[];
+    const out: { ignoreFp?: string; tokenizer?: string } = {};
+    for (const row of rows) {
+      if (typeof row.v !== "string") continue;
+      if (row.k === "ignore_fp") out.ignoreFp = row.v;
+      else if (row.k === "tokenizer") out.tokenizer = row.v;
+    }
+    return out;
+  }
+
+  /**
+   * Record whether the FTS columns are complete (`"tokenizer"` = the
+   * tokenizer they were built with) or must be rebuilt (`""`). A mismatch
+   * with the running tokenizer — or an empty value — is what makes the next
+   * `search.engine: "fts"` search rebuild instead of serving a partial
+   * index (#142).
+   */
+  private setTokenizer(value: string): void {
+    this.stmts.setMeta.run("tokenizer", value);
+  }
+
+  /** Hand the page cache and freed SQL memory back after a write (#142). */
+  private shrinkMemoryAfterWrite(): void {
+    try {
+      this.db.exec("PRAGMA shrink_memory");
+    } catch {
+      // Older SQLite builds may lack it; memory stays cached, still fine.
+    }
   }
 
   private linksOf(src: number): { target: string }[] {
     return this.stmts.linksOf.all(src) as unknown as { target: string }[];
   }
 
-  /** Insert/update one file row, its links, and its folder row. */
+  /**
+   * The FTS writes of one transaction, prepared once per call (a build is 72
+   * transactions of 500 notes, not 36k one-off statements).
+   */
+  private prepareFtsWrites(): FtsWrites | null {
+    if (!this.ftsPresent) return null;
+    try {
+      return {
+        insert: this.db.prepare(
+          "INSERT INTO note_fts(rowid, title, path, meta, body, parts) " +
+            "VALUES (?, ?, ?, ?, ?, ?)",
+        ),
+        delete: this.db.prepare("DELETE FROM note_fts WHERE rowid = ?"),
+      };
+    } catch {
+      // The table was dropped under us; treat the generation as scan-only.
+      this.ftsPresent = false;
+      return null;
+    }
+  }
+
+  /**
+   * Replace one note's FTS row. The table is contentless (no stored text),
+   * so an update is a delete plus an insert — there is nothing to read back.
+   */
+  private writeFtsRow(
+    fts: FtsWrites,
+    fileId: number,
+    file: string,
+    content: string,
+  ): void {
+    const columns = ftsColumns(content, file);
+    fts.delete.run(fileId);
+    fts.insert.run(
+      fileId,
+      columns.title,
+      columns.path,
+      columns.meta,
+      columns.body,
+      columns.parts,
+    );
+  }
+
+  /** Insert/update one file row, its links, its folder row and its FTS row. */
   private upsertDoc(
     gen: number,
-    doc: IndexedDoc,
+    doc: IndexDiffDoc,
     targets: string[],
     countDeltas: Map<string, number>,
+    fts: FtsWrites | null = null,
   ): void {
     const dir = parentDir(doc.file);
     const folderId = this.touchFolder(dir, gen);
@@ -914,6 +1404,11 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     for (const target of targets) {
       this.stmts.linkInsert.run(row.id, target);
       bumpDelta(countDeltas, linkCountKey(linkTarget(target)), 1);
+    }
+    // One row per note, keyed by files.id: the metadata and the FTS columns
+    // of a note commit in the same transaction (#142).
+    if (fts !== null && doc.content !== undefined) {
+      this.writeFtsRow(fts, row.id, doc.file, doc.content);
     }
     this.stmts.tombDelete.run(doc.file);
   }
@@ -1010,6 +1505,9 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     fileCount: number;
     linkCount: number;
     tombstones: number;
+    ftsRows: number;
+    tokenizer: string;
+    generation: string | null;
   } {
     this.ensureOpen();
     const scalar = (sql: string): number => {
@@ -1026,8 +1524,29 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
       fileCount: scalar("SELECT COUNT(*) AS n FROM files"),
       linkCount: scalar("SELECT COUNT(*) AS n FROM links"),
       tombstones: scalar("SELECT COUNT(*) AS n FROM tombstones"),
+      ftsRows: this.ftsDocCount(),
+      tokenizer: this.readMeta().tokenizer ?? "",
+      generation: this.gen,
     };
   }
+}
+
+/** Absolute path of the vault's current search-store database. */
+export function searchStoreDbPath(configPath: string): string | null {
+  const gen = currentGeneration(configPath);
+  return gen === null ? null : generationDbPath(configPath, gen);
+}
+
+/** Every database file (and sidecar) in the generation directory. */
+export function searchStoreFilesForTests(configPath: string): string[] {
+  const dir = path.join(cacheDir(configPath), SEARCH_DIR);
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+  return names.map((name) => path.join(dir, name));
 }
 
 /** Rename the DB and its WAL/SHM sidecars together (see `open`). */

@@ -1,0 +1,765 @@
+/**
+ * The FTS5 search index (#142, #96 step 2): capability, layout, publishing.
+ *
+ * This module is the pieces of the store-v3 index that are NOT the SQLite
+ * schema: detecting whether node:sqlite can build an FTS5 table at runtime,
+ * turning a note into the five FTS columns, translating a query into an FTS5
+ * MATCH expression, and the on-disk protocol that makes a generation
+ * swapable by rename (CURRENT, build.lock, leases) plus the legacy-file
+ * cleanup migration #142 asks for.
+ *
+ * ## Why a runtime check when engines already says 22.16
+ *
+ * engines is advisory: a host can run napkin on a Node it was not installed
+ * for (a bundled binary, a global store built under an older Node,
+ * --ignore-engines). FTS5 shipped in Node 22.16 (nodejs/node#57621), so the
+ * floor moved with it — but a host that lands here without FTS5 must keep
+ * working on the scan engine (the metadata store) with one warning, not fail.
+ * hasFts5() probes the actual library, once per process.
+ *
+ * ## Layout
+ *
+ * <config>/cache/search-v3/ holds one database per published generation:
+ *
+ *   CURRENT                the published generation's id (atomic swap)
+ *   build.lock             O_EXCL write lock of the process building (pid+hb)
+ *   leases/<gen>.<pid>     a process holding <gen> open right now
+ *   <gen>.db               a published generation
+ *   <gen>.db.partial       a build in progress (renamed to <gen>.db on success)
+ *
+ * A generation is only ever REPLACED, never rewritten by a builder: the
+ * builder writes '.partial', renames it into place and then swaps CURRENT.
+ * A kill -9 at any point therefore leaves either the old CURRENT (and a stale
+ * .partial that the next build deletes) or the new one — never a
+ * half-written database that CURRENT points at.
+ *
+ * ## Leases
+ *
+ * Unlinking a database another process has open (with a live WAL) corrupts
+ * its view, so an old generation is deleted only when no lease for it belongs
+ * to a live pid. The lease files extend PR #140's in-process lease across
+ * processes; the in-process one still decides when the connection closes.
+ */
+
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { loadSqlite } from "./sqlite-loader.js";
+
+/** The FTS5 tokenizer pinned by the schema. Stored in meta.tokenizer. */
+export const FTS_TOKENIZER = "porter unicode61 remove_diacritics 2";
+
+/** Columns of note_fts, in bm25 weight order (see fts-search). */
+export const FTS_COLUMNS = ["title", "path", "meta", "body", "parts"] as const;
+
+/** The cache subdirectory holding the generation databases. */
+export const SEARCH_DIR = "search-v3";
+/** Name of the pointer file inside SEARCH_DIR. */
+export const CURRENT_FILE = "CURRENT";
+/** Name of the cross-process build lock inside SEARCH_DIR. */
+export const BUILD_LOCK_FILE = "build.lock";
+/** Subdirectory of SEARCH_DIR holding per-generation leases. */
+export const LEASE_DIR = "leases";
+
+/** A build lock untouched for this long is stale even if its pid looks alive. */
+export const BUILD_LOCK_STALE_MS = 30_000;
+/** Heartbeat interval of a live build lock. */
+export const BUILD_LOCK_HEARTBEAT_MS = 2_000;
+
+/** index-v2.db (and search-cache.json) survive this long untouched. */
+export const LEGACY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+// ── FTS5 capability ──────────────────────────────────────────────
+
+let detected: boolean | null = null;
+/** Test seam: force the capability on/off (null = detect for real). */
+let forced: boolean | null = null;
+
+/**
+ * True when this process's SQLite can create an FTS5 table.
+ *
+ * Detected once: sqlite_compileoption_used('ENABLE_FTS5') answers for a build
+ * that compiles it in, and the 'no such module' path catches a build that
+ * does not (or one where FTS5 was compiled out but the option is reported).
+ * Both are cheap; the result never changes within a process.
+ */
+export function hasFts5(): boolean {
+  if (forced !== null) return forced;
+  if (detected !== null) return detected;
+  detected = detectFts5();
+  return detected;
+}
+
+function detectFts5(): boolean {
+  const sqlite = loadSqlite();
+  if (sqlite === null) return false;
+  let db: import("node:sqlite").DatabaseSync | undefined;
+  try {
+    db = new sqlite.DatabaseSync(":memory:");
+    const row = db
+      .prepare("SELECT sqlite_compileoption_used('ENABLE_FTS5') AS enabled")
+      .get() as { enabled: number } | undefined;
+    if (Number(row?.enabled) === 1) return true;
+    // Compiled out but reported? The module is only there if the table can be
+    // created.
+    db.exec("CREATE VIRTUAL TABLE temp.__fts5_probe USING fts5(x)");
+    db.exec("DROP TABLE temp.__fts5_probe");
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // In-memory handle; nothing to flush.
+    }
+  }
+}
+
+/** Test seam: force the FTS5 capability (null restores detection). */
+export function setFts5AvailableForTests(value: boolean | null): void {
+  forced = value;
+  if (value !== null) detected = null;
+}
+
+/** Test seam: forget the cached detection. */
+export function resetFts5DetectionForTests(): void {
+  forced = null;
+  detected = null;
+}
+
+// ── Warnings (one per process) ───────────────────────────────────
+
+const warned = new Set<string>();
+
+/**
+ * Emit a warning once per process.
+ *
+ * The no-FTS5 fallback has to be loud enough to explain a slow search and
+ * quiet enough that a host searching 400 times prints it once.
+ */
+export function warnOnce(key: string, message: string): boolean {
+  if (warned.has(key)) return false;
+  warned.add(key);
+  process.stderr.write("napkin: warning: " + message + "\n");
+  return true;
+}
+
+/** Test seam: forget every warning already emitted. */
+export function resetWarningsForTests(): void {
+  warned.clear();
+}
+
+// ── Note → columns ───────────────────────────────────────────────
+
+/** The five indexed columns of one note. */
+export interface FtsColumns {
+  title: string;
+  path: string;
+  meta: string;
+  body: string;
+  parts: string;
+}
+
+/** Letters, numbers, marks and private-use code points: what a token is. */
+const TOKEN_RE = /[\p{L}\p{N}\p{M}\p{Co}]+/gu;
+/** An identifier with an internal capital: the camelCase signal in a note. */
+const CAMEL_RE = /[A-Za-z][A-Za-z0-9]*[A-Z][A-Za-z0-9]*/g;
+/** Bound on the parts column of ONE note, in characters. */
+const PARTS_MAX_CHARS = 64 * 1024;
+/** Bound on the H1 scan, in lines. */
+const H1_SCAN_LINES = 200;
+
+/**
+ * Split a note into the five FTS columns.
+ *
+ * - title: the basename plus the note's first H1 (an Obsidian basename is
+ *   often an id, the H1 is the prose title);
+ * - path: the folder segments, space separated (the separators are replaced
+ *   before they reach the tokenizer so no path segment is read as one token);
+ * - meta: the frontmatter block, verbatim;
+ * - body: everything after the frontmatter;
+ * - parts: the camelCase identifiers of the note, split in JS
+ *   (searchVaultAsync → search vault async), because unicode61 cannot split
+ *   an identifier with no separator. Only identifiers with an internal
+ *   capital are copied and the column is bounded, so this stays small: a
+ *   verbatim copy of a 1.7 MB note would double the write for no recall.
+ */
+export function ftsColumns(content: string, file: string): FtsColumns {
+  const basename = path.basename(file, ".md");
+  const dir = path.posix.dirname(file);
+  const folder = dir === "." ? "" : dir.replaceAll("/", " ");
+  const { meta, body } = splitFrontmatter(content);
+  const h1 = firstHeading(body);
+  const title = h1 === null ? basename : basename + " " + h1;
+  return {
+    title,
+    path: folder,
+    meta,
+    body,
+    parts: camelParts(basename + " " + folder + " " + body),
+  };
+}
+
+/** Split a note into its frontmatter text and the rest (no YAML parse). */
+export function splitFrontmatter(content: string): {
+  meta: string;
+  body: string;
+} {
+  if (!content.startsWith("---")) return { meta: "", body: content };
+  const firstBreak = content.indexOf("\n");
+  if (firstBreak < 0) return { meta: "", body: content };
+  if (content.slice(0, firstBreak).trimEnd() !== "---") {
+    return { meta: "", body: content };
+  }
+  const lines = content.slice(firstBreak + 1).split("\n");
+  let end = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trimEnd();
+    if (line === "---" || line === "...") {
+      end = i;
+      break;
+    }
+  }
+  if (end < 0) return { meta: "", body: content };
+  return {
+    meta: lines.slice(0, end).join("\n"),
+    body: lines.slice(end + 1).join("\n"),
+  };
+}
+
+/** The note's first H1 line, or null. Scans at most H1_SCAN_LINES lines. */
+export function firstHeading(body: string): string | null {
+  const lines = body.split("\n", H1_SCAN_LINES + 1);
+  for (const line of lines) {
+    if (!line.startsWith("# ")) continue;
+    const text = line.slice(2).trim();
+    if (text !== "") return text;
+  }
+  return null;
+}
+
+/**
+ * The camelCase identifiers of a note, split at case boundaries and
+ * deduplicated, space separated and bounded by PARTS_MAX_CHARS.
+ *
+ * Only identifiers with an internal capital are considered: those are the
+ * ones unicode61 cannot split, and copying the whole note here would double
+ * the bytes the builder writes per note.
+ */
+export function camelParts(text: string): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  let chars = 0;
+  for (const match of text.matchAll(CAMEL_RE)) {
+    const ident = match[0];
+    if (seen.has(ident)) continue;
+    seen.add(ident);
+    const parts = splitIdentifier(ident);
+    if (parts.length < 2) continue;
+    for (const part of parts) {
+      out.push(part);
+      chars += part.length + 1;
+    }
+    if (chars >= PARTS_MAX_CHARS) break;
+  }
+  return out.length === 0 ? "" : out.join(" ");
+}
+
+/**
+ * Split one identifier at its case boundaries: searchVaultAsync becomes
+ * ["search","Vault","Async"], and an acronym hands over to a word
+ * (URLParser becomes ["URL","Parser"]). Digits and lowercase stay with the
+ * segment they follow, so utf8Decode becomes ["utf8","Decode"]. Underscores
+ * are left for unicode61 to split.
+ */
+export function splitIdentifier(ident: string): string[] {
+  const parts: string[] = [];
+  let current = "";
+  for (let i = 0; i < ident.length; i++) {
+    const ch = ident[i];
+    const prev = i === 0 ? "" : ident[i - 1];
+    const upper = ch >= "A" && ch <= "Z";
+    const prevUpper = prev >= "A" && prev <= "Z";
+    const next = i + 1 < ident.length ? ident[i + 1] : "";
+    const nextLower = next >= "a" && next <= "z";
+    // A boundary is: lower→upper, or an acronym handing over to a word.
+    if (i > 0 && upper && (!prevUpper || nextLower)) {
+      if (current !== "") parts.push(current);
+      current = "";
+    }
+    current += ch;
+  }
+  if (current !== "") parts.push(current);
+  return parts;
+}
+
+// ── Query translation ────────────────────────────────────────────
+
+/** Groups per query, matching the design's cap. */
+const MAX_QUERY_GROUPS = 32;
+/** Shortest token that gets a prefix * on the last group. */
+const MIN_PREFIX_TOKEN = 4;
+
+/**
+ * Translate a user query into an FTS5 MATCH expression, or null when it has
+ * no token to search for.
+ *
+ * This is the step-2 translation, enough to serve search.engine "fts": every
+ * whitespace group becomes a phrase of its tokens, joined with OR, and the
+ * last token of the last (unquoted) group gets a prefix star. The ranking PR
+ * (#96 step 3) owns grouping, stopwords, bm25 weights and the fallback chain.
+ *
+ * Safety: every token is quoted and can only hold letters, numbers and
+ * marks — the pattern that produced it cannot emit a quote, a brace or an
+ * FTS5 operator, so a user query can never inject MATCH syntax.
+ */
+export function translateFtsQuery(query: string): string | null {
+  const groups = query
+    .trim()
+    .split(/\s+/)
+    .filter((g) => g !== "");
+  const phrases: string[] = [];
+  let lastTokens: RegExpMatchArray | null = null;
+  let lastQuoted = false;
+  for (let i = 0; i < groups.length && phrases.length < MAX_QUERY_GROUPS; i++) {
+    const tokens = groups[i].match(TOKEN_RE);
+    if (tokens === null || tokens.length === 0) continue;
+    lastTokens = tokens;
+    lastQuoted = groups[i].startsWith('"');
+    phrases.push(tokens.map((t) => '"' + t + '"').join(" "));
+  }
+  if (lastTokens === null) return null;
+  if (!lastQuoted) {
+    const token = lastTokens[lastTokens.length - 1];
+    if (token.length >= MIN_PREFIX_TOKEN && !/^\d+$/.test(token)) {
+      phrases[phrases.length - 1] += "*";
+    }
+  }
+  return phrases.map((p) => "(" + p + ")").join(" OR ");
+}
+
+// ── Generation layout ────────────────────────────────────────────
+
+/** <config>/cache — shared with the legacy files and the overview store. */
+export function cacheDir(configPath: string): string {
+  return path.join(configPath, "cache");
+}
+
+/** <config>/cache/search-v3 — the generation directory. */
+export function searchDir(configPath: string): string {
+  return path.join(cacheDir(configPath), SEARCH_DIR);
+}
+
+/** Absolute path of one generation's database. */
+export function generationDbPath(configPath: string, gen: string): string {
+  return path.join(searchDir(configPath), gen + ".db");
+}
+
+/** Absolute path of the partial file a build writes before publishing. */
+export function generationPartialPath(configPath: string, gen: string): string {
+  return generationDbPath(configPath, gen) + ".partial";
+}
+
+/** Absolute path of the CURRENT pointer. */
+export function currentFilePath(configPath: string): string {
+  return path.join(searchDir(configPath), CURRENT_FILE);
+}
+
+/** A fresh generation id: sortable by age, unique per process and call. */
+export function newGenerationId(now: number = Date.now()): string {
+  return now.toString(36) + "-" + process.pid;
+}
+
+/**
+ * The published generation's id, or null when nothing was ever published.
+ *
+ * The id is validated before use: it becomes a file name, so a CURRENT
+ * written by something else must not point outside the generation directory.
+ */
+export function currentGeneration(configPath: string): string | null {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(currentFilePath(configPath), "utf-8").trim();
+  } catch {
+    return null;
+  }
+  if (!/^[A-Za-z0-9._-]{1,128}$/.test(raw)) return null;
+  if (raw.startsWith(".") || raw.includes("..")) return null;
+  try {
+    const stat = fs.statSync(generationDbPath(configPath, raw));
+    if (!stat.isFile()) return null;
+  } catch {
+    return null;
+  }
+  return raw;
+}
+
+/** Ensure the generation directory exists and the cache ignores itself. */
+export function ensureSearchDir(configPath: string): void {
+  fs.mkdirSync(searchDir(configPath), { recursive: true });
+  const gitignore = path.join(cacheDir(configPath), ".gitignore");
+  try {
+    if (fs.readFileSync(gitignore, "utf-8") === "*\n") return;
+  } catch {
+    // Missing or unreadable — (re)write below.
+  }
+  try {
+    fs.writeFileSync(gitignore, "*\n");
+  } catch {
+    // A read-only cache dir is handled by the caller (JsonStore fallback).
+  }
+}
+
+/** fsync a file path (fsync needs a descriptor). */
+function fsyncFile(file: string): void {
+  const fd = fs.openSync(file, "r+");
+  try {
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** fsync a directory entry (best effort: not every filesystem allows it). */
+function fsyncDir(dir: string): void {
+  try {
+    const fd = fs.openSync(dir, "r");
+    try {
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    // Directory fsync is a durability nicety, not a requirement.
+  }
+}
+
+/**
+ * Publish <gen>.db: fsync it, atomically swap CURRENT onto it, then clean up
+ * what the swap orphaned.
+ *
+ * Order matters. The database is fsynced BEFORE the pointer moves, so a crash
+ * between the two leaves the previous generation published and the new one as
+ * an unreferenced file (cleaned up later). The pointer swap itself is a
+ * rename, so a reader sees either the old or the new id, never a torn one.
+ */
+export function publishGeneration(
+  configPath: string,
+  gen: string,
+  opts: { cleanup?: boolean } = {},
+): void {
+  fsyncFile(generationDbPath(configPath, gen));
+  const current = currentFilePath(configPath);
+  const tmp = current + ".tmp-" + process.pid;
+  fs.writeFileSync(tmp, gen + "\n");
+  fsyncFile(tmp);
+  fs.renameSync(tmp, current);
+  fsyncDir(searchDir(configPath));
+  if (opts.cleanup === false) return;
+  cleanupGenerations(configPath, gen);
+  // Only a REAL build publishes the migration: the first empty generation a
+  // process creates must not delete index-v2.db before it has been imported.
+  cleanupLegacyFiles(configPath);
+}
+
+/** Delete leftover .partial files: only one builder runs at a time. */
+export function removeStalePartials(configPath: string): void {
+  let names: string[];
+  try {
+    names = fs.readdirSync(searchDir(configPath));
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!name.includes(".db.partial")) continue;
+    try {
+      fs.rmSync(path.join(searchDir(configPath), name), { force: true });
+    } catch {
+      // A transient ENOENT or another process's file: nothing to do.
+    }
+  }
+}
+
+/** True when pid is a live process (EPERM still means alive). */
+export function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+// ── Leases ───────────────────────────────────────────────────────
+
+function leaseDir(configPath: string): string {
+  return path.join(searchDir(configPath), LEASE_DIR);
+}
+
+function leasePath(configPath: string, gen: string, pid: number): string {
+  return path.join(leaseDir(configPath), gen + "." + pid);
+}
+
+/**
+ * Record that this process holds gen open, so a publisher does not unlink a
+ * database with a live reader. Idempotent; best effort (a read-only cache dir
+ * must not fail a search).
+ */
+export function createLease(configPath: string, gen: string): void {
+  try {
+    fs.mkdirSync(leaseDir(configPath), { recursive: true });
+    fs.writeFileSync(
+      leasePath(configPath, gen, process.pid),
+      process.pid + " " + Date.now() + "\n",
+    );
+  } catch {
+    // No lease: a generation may be deleted later than ideal, never sooner.
+  }
+}
+
+/** Drop this process's lease on gen (best effort). */
+export function releaseLease(configPath: string, gen: string): void {
+  try {
+    fs.rmSync(leasePath(configPath, gen, process.pid), { force: true });
+  } catch {
+    // Already gone.
+  }
+}
+
+/** Pids (other than ours) still holding gen open. */
+export function liveLeasePids(configPath: string, gen: string): number[] {
+  let names: string[];
+  try {
+    names = fs.readdirSync(leaseDir(configPath));
+  } catch {
+    return [];
+  }
+  const alive: number[] = [];
+  for (const name of names) {
+    if (!name.startsWith(gen + ".")) continue;
+    const pid = Number(name.slice(gen.length + 1));
+    if (!Number.isInteger(pid)) continue;
+    if (!isPidAlive(pid)) {
+      // Reap the stale lease along the way.
+      try {
+        fs.rmSync(path.join(leaseDir(configPath), name), { force: true });
+      } catch {
+        // Another process reaped it first.
+      }
+      continue;
+    }
+    if (pid !== process.pid) alive.push(pid);
+  }
+  return alive;
+}
+
+/** Generations younger than this are never deleted without a lease. */
+const YOUNG_GENERATION_MS = 5 * 60 * 1000;
+
+/**
+ * Delete every generation except keep that no live pid holds.
+ *
+ * A young generation is left alone even without a lease: the window between
+ * currentGeneration() returning a path and the reader writing its lease is
+ * real, and losing that race would unlink the database it is about to open.
+ */
+export function cleanupGenerations(
+  configPath: string,
+  keep: string,
+  now: number = Date.now(),
+): string[] {
+  const dir = searchDir(configPath);
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const removed: string[] = [];
+  for (const name of names) {
+    const match = /^([A-Za-z0-9._-]+)\.db(-wal|-shm)?$/.exec(name);
+    if (match === null) continue;
+    const gen = match[1];
+    if (gen === keep) continue;
+    const full = path.join(dir, name);
+    try {
+      const stat = fs.statSync(full);
+      if (now - stat.mtimeMs < YOUNG_GENERATION_MS) continue;
+      if (match[2] === undefined && liveLeasePids(configPath, gen).length > 0) {
+        continue;
+      }
+      fs.rmSync(full, { force: true });
+      removed.push(name);
+    } catch {
+      // Vanished or unreadable: the next publish retries.
+    }
+  }
+  return removed;
+}
+
+/**
+ * The migration #142 asks for, run after every publish:
+ *
+ *  - index-v1.db* goes as soon as a v3 generation exists: the v1 import in
+ *    the store stops being reachable, and no released napkin writes it.
+ *  - index-v2.db* and search-cache.json go only after seven days untouched,
+ *    because a still-running older napkin may have them open and is the
+ *    reason they still exist.
+ */
+export function cleanupLegacyFiles(
+  configPath: string,
+  now: number = Date.now(),
+): string[] {
+  const removed: string[] = [];
+  const cache = cacheDir(configPath);
+  const rm = (file: string): void => {
+    try {
+      fs.rmSync(file, { force: true });
+      removed.push(file);
+    } catch {
+      // Busy or already gone.
+    }
+  };
+  for (const suffix of ["", "-wal", "-shm"]) {
+    rm(path.join(cache, "index-v1.db" + suffix));
+  }
+  const olderThanTtl = (file: string): boolean => {
+    try {
+      return now - fs.statSync(file).mtimeMs > LEGACY_TTL_MS;
+    } catch {
+      return false;
+    }
+  };
+  for (const suffix of ["", "-wal", "-shm"]) {
+    const file = path.join(cache, "index-v2.db" + suffix);
+    if (olderThanTtl(file)) rm(file);
+  }
+  const json = path.join(configPath, "search-cache.json");
+  if (olderThanTtl(json)) rm(json);
+  return removed;
+}
+
+// ── Build lock ───────────────────────────────────────────────────
+
+/** What a build.lock file says (plus how long ago it was touched). */
+export interface BuildLockInfo {
+  path: string;
+  pid: number;
+  startedAt: number;
+  /** Age of the last heartbeat, in ms. */
+  ageMs: number;
+  stale: boolean;
+}
+
+/** A held build lock. */
+export interface BuildLock extends BuildLockInfo {
+  heartbeat(): void;
+  release(): void;
+}
+
+/**
+ * Read the build lock, or null when there is none.
+ *
+ * Unreadable content is reported as a stale lock owned by pid 0: a lock file
+ * whose writer died between O_EXCL and write must not block the vault
+ * forever.
+ */
+export function readBuildLock(
+  configPath: string,
+  now: number = Date.now(),
+): BuildLockInfo | null {
+  const file = path.join(searchDir(configPath), BUILD_LOCK_FILE);
+  let stat: fs.Stats;
+  let raw: string;
+  try {
+    stat = fs.statSync(file);
+    raw = fs.readFileSync(file, "utf-8");
+  } catch {
+    return null;
+  }
+  let pid = 0;
+  let startedAt = stat.mtimeMs;
+  try {
+    const parsed = JSON.parse(raw) as { pid?: unknown; startedAt?: unknown };
+    if (typeof parsed.pid === "number") pid = parsed.pid;
+    if (typeof parsed.startedAt === "number") startedAt = parsed.startedAt;
+  } catch {
+    // A torn write: treated as stale below.
+  }
+  const ageMs = Math.max(0, now - stat.mtimeMs);
+  const stale = pid <= 0 || !isPidAlive(pid) || ageMs > BUILD_LOCK_STALE_MS;
+  return { path: file, pid, startedAt, ageMs, stale };
+}
+
+/**
+ * Take the cross-process build lock (O_EXCL), or null when a live build owns
+ * it. A stale lock — dead pid, or no heartbeat for 30 s — is removed and the
+ * acquisition retried.
+ */
+export function acquireBuildLock(
+  configPath: string,
+  now: number = Date.now(),
+): BuildLock | null {
+  ensureSearchDir(configPath);
+  const file = path.join(searchDir(configPath), BUILD_LOCK_FILE);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const fd = fs.openSync(file, "wx");
+      fs.writeFileSync(
+        fd,
+        JSON.stringify({ pid: process.pid, startedAt: now }),
+      );
+      fs.closeSync(fd);
+      return {
+        path: file,
+        pid: process.pid,
+        startedAt: now,
+        ageMs: 0,
+        stale: false,
+        heartbeat() {
+          try {
+            const stamp = new Date();
+            fs.utimesSync(file, stamp, stamp);
+          } catch {
+            // Lost the lock (removed as stale): the build still finishes.
+          }
+        },
+        release() {
+          try {
+            const info = readBuildLock(configPath);
+            // Only remove OUR lock: a takeover must not let the loser unlink
+            // the winner's file.
+            if (info !== null && info.pid === process.pid) {
+              fs.rmSync(file, { force: true });
+            }
+          } catch {
+            // Already gone.
+          }
+        },
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return null;
+      const info = readBuildLock(configPath, now);
+      if (info === null) continue;
+      if (!info.stale) return null;
+      try {
+        fs.rmSync(file, { force: true });
+      } catch {
+        // Another process removed it first; retry the O_EXCL.
+      }
+    }
+  }
+  return null;
+}
+
+/** Test seam: drop the build lock file. */
+export function clearBuildLockForTests(configPath: string): void {
+  try {
+    fs.rmSync(path.join(searchDir(configPath), BUILD_LOCK_FILE), {
+      force: true,
+    });
+  } catch {
+    // Nothing to clear.
+  }
+}
