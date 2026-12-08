@@ -90,6 +90,57 @@ export function yieldToEventLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
+/** Resolve after at least 'ms', on a timer the event loop still waits for. */
+export function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, Math.max(0, ms));
+  });
+}
+
+/** How long a store write may spend retrying a busy database (#142). */
+export const BUSY_RETRY_DEADLINE_MS = 2_000;
+
+/**
+ * True when a store error is SQLite's "someone else holds the lock"
+ * (SQLITE_BUSY / SQLITE_LOCKED).
+ *
+ * node:sqlite surfaces it as an ERR_SQLITE_ERROR whose message says
+ * "database is locked"; the numeric errcode is not on every Node version, so
+ * both are checked.
+ */
+export function isStoreBusyError(error: unknown): boolean {
+  const errcode = (error as { errcode?: unknown } | null)?.errcode;
+  if (errcode === 5 || errcode === 6) return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /database (table )?is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(message);
+}
+
+/**
+ * Run a synchronous store write, retrying with a TIMER while the database is
+ * busy (#142).
+ *
+ * In-process connections run with busy_timeout = 0 on purpose: a
+ * synchronous busy-wait inside the host's event loop freezes the interface
+ * for as long as another process holds the write lock. The backoff gives the
+ * write the same two seconds of patience without ever blocking the loop.
+ */
+export async function retryOnBusy<T>(
+  fn: () => T,
+  deadlineMs: number = BUSY_RETRY_DEADLINE_MS,
+): Promise<T> {
+  const deadline = Date.now() + Math.max(0, deadlineMs);
+  let delay = 5;
+  for (;;) {
+    try {
+      return fn();
+    } catch (error) {
+      if (!isStoreBusyError(error) || Date.now() >= deadline) throw error;
+      await sleep(delay);
+      delay = Math.min(delay * 2, 200);
+    }
+  }
+}
+
 /**
  * Charge CPU work against a slice and yield when it is full.
  *

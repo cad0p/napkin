@@ -30,9 +30,10 @@ jobs:
       - name: Run tests
         run: ./node_modules/.bin/vitest run
 
-  # The declared engines floor (>=22.13: node:sqlite without a flag, needed by
-  # the index store, #94). A separate job, not a matrix, so the required
-  # `test` check keeps its name.
+  # The declared engines floor (>=22.16: node:sqlite without a flag, needed by
+  # the index store #94, plus ENABLE_FTS5 for the FTS5 index #142 — 22.13 and
+  # 22.15 ship SQLite builds without it). A separate job, not a matrix, so the
+  # required `test` check keeps its name.
   test-node-floor:
     runs-on: ubuntu-latest
     steps:
@@ -42,7 +43,7 @@ jobs:
           version: 11
       - uses: actions/setup-node@v6
         with:
-          node-version: "22.13"
+          node-version: "22.16"
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Lint

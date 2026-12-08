@@ -30,6 +30,43 @@ napkin config set --key search.limit --value 50
 | `search.contextLines` | `5` | Context lines around matches. 0 = match-only |
 | `search.resultsPerPage` | `10` | Max results returned per page. Use `--page N` to paginate. |
 | `search.freshnessMs` | `0` | Freshness window for the search index walk. `0` = validate against disk on every search; N = reuse the index for N ms (see below) |
+| `search.engine` | `"scan"` | Which engine answers a search: `"scan"` (the metadata store plus a per-query content scan) or `"fts"` (the SQLite FTS5 index, see below) |
+
+#### Search engine
+
+`search.engine` selects the query engine. It does not change results for
+`"scan"`, which is the default and behaves exactly as before.
+
+`"fts"` answers from an SQLite FTS5 index stored in
+`.napkin/cache/search-v3/`: one database per published generation, swapped by
+rename, built in a child process (`napkin index build`, 256 MB heap cap,
+niced) and kept fresh incrementally while searches run. A search reads the
+index instead of scanning every note, so it costs milliseconds and holds no
+note text. A query FTS5 cannot express (it has no word to search for) and a
+failed build both fall back to the scan engine for that search.
+
+A query that has words but matches no note returns **no results** — it does
+not silently re-run the scan engine, which would read the whole vault for a
+query that has none. The prefix retry, the fuzzy basename fallback and the
+bm25 weights are #96 step 3's; this step is the store, the build and the
+switch.
+
+A sync SDK call (`Napkin.search`, `searchPaginated`) that finds no usable
+index spawns the builder and **blocks the caller's event loop** for the length
+of that build — ~14 s on a 36k-note vault, capped at 5 minutes. That is
+inherent to a synchronous method, and it is why a long-lived host must search
+with `searchAsync` / `searchPaginatedAsync`, which spawn the same child and
+await it (pi-napkin moves `kb_search` there in pi-napkin #187). A host that
+only ever calls the sync API should build the index ahead of time
+(`napkin index build`), so the first search does not pay for it.
+
+Requirements: FTS5 in the host's SQLite, i.e. Node 22.16 or later. On an older
+Node, or a build without FTS5, napkin keeps the scan engine and prints one
+warning. Build the index ahead of time with:
+
+```bash
+napkin index build
+```
 
 #### Search freshness
 

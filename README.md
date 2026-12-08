@@ -12,12 +12,20 @@ pnpm add -g @cad0p/napkin
 npm install -g @cad0p/napkin
 ```
 
-Requires Node.js 22.13 or later.
+Requires Node.js 22.16 or later.
+
+**22.16 is a hard floor for `search.engine: "fts"`** (the FTS5 index): Node
+22.13–22.15 ship SQLite builds without the FTS5 module. Those versions, and a
+host that reports no FTS5, keep the scan engine described below with one
+warning — napkin still works, it is only slower. npm prints `EBADENGINE` on
+them, and `engine-strict` refuses the install.
 
 Search indexes filenames with [MiniSearch](https://github.com/lucaong/minisearch)
 (BM25) and scans note contents from disk for substring matches, ranking by a
 composite of basename BM25, content term frequency, backlink count, and
-recency. The index is cached with incremental invalidation
+recency. With `search.engine` set to `"fts"` a search instead queries an
+SQLite FTS5 index (`.napkin/cache/search-v3/`), which napkin builds in a
+child process and keeps fresh incrementally; the default stays `"scan"`. The index is cached with incremental invalidation
 (`.napkin/search-cache.json`) and holds metadata only — note text is read
 per query and never retained, so a large vault does not pin its contents in
 every process; repeat searches stay fast. The cache is a full snapshot,

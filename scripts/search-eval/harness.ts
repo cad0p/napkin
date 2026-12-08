@@ -184,13 +184,21 @@ export function dropSearchCache(napkin: Napkin): boolean {
     fs.rmSync(cacheFile, { force: true });
     dropped = true;
   }
-  // The SQLite store (#106): the DB plus its WAL/SHM sidecars.
-  const dbFile = path.join(napkin.vault.configPath, "cache", "index-v2.db");
-  for (const suffix of ["", "-wal", "-shm"]) {
-    const file = `${dbFile}${suffix}`;
-    if (fs.existsSync(file)) {
-      fs.rmSync(file, { force: true });
-      dropped = true;
+  // The SQLite store (#106): one database per published generation since
+  // #142, under cache/search-v3 (CURRENT, leases and the <gen>.db files).
+  const genDir = path.join(napkin.vault.configPath, "cache", "search-v3");
+  if (fs.existsSync(genDir)) {
+    fs.rmSync(genDir, { recursive: true, force: true });
+    dropped = true;
+  }
+  for (const name of ["index-v2.db", "index-v1.db"]) {
+    const dbFile = path.join(napkin.vault.configPath, "cache", name);
+    for (const suffix of ["", "-wal", "-shm"]) {
+      const file = `${dbFile}${suffix}`;
+      if (fs.existsSync(file)) {
+        fs.rmSync(file, { force: true });
+        dropped = true;
+      }
     }
   }
   return dropped;

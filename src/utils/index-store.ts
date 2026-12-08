@@ -1,7 +1,7 @@
 import { JsonStore } from "./json-store.js";
 import type { NameSource } from "./name-search.js";
 import type { FileDiff, FileMtimeEntry, FileStatSig } from "./search-cache.js";
-import { SqliteStore } from "./sqlite-store.js";
+import { lastOpenWasBusy, SqliteStore } from "./sqlite-store.js";
 
 /**
  * Persistence seam for the vault search index (#94).
@@ -117,6 +117,31 @@ export interface QueryableIndexStore extends IncrementalIndexStore, NameSource {
   release(): void;
   /** Park an unusable database aside so the next open rebuilds it. */
   discard(): void;
+
+  // ── FTS5 (#142, #96 step 2) ──
+  /** The database has an FTS5 table (it was created on an FTS5 host). */
+  hasNoteFts(): boolean;
+  /**
+   * The FTS columns are complete AND fresh for this generation. False means
+   * the next `search.engine: "fts"` search must rebuild, never query.
+   */
+  ftsPopulated(): boolean;
+  /** The top hits of one MATCH expression, by bm25. */
+  ftsSearch(
+    match: string,
+    folderScope: string | null,
+    limit: number,
+  ): { file: string; score: number; mtime: number }[];
+  /** Rows in the FTS table. */
+  ftsDocCount(): number;
+  /** Record (and verify) that every note has its FTS row. */
+  markFtsComplete(tokenizer?: string): number;
+  /** Finish a build: optimize, verify, switch to WAL. */
+  finalizeBuild(): { notes: number; fts: boolean };
+  /** Notes in the metadata table. */
+  fileCount(): number;
+  /** Move to the generation CURRENT names now (after a publish). */
+  refreshGeneration(): void;
 }
 
 export function isQueryableIndexStore(
@@ -128,6 +153,10 @@ export function isQueryableIndexStore(
 /**
  * One indexed note. Metadata only — never note text (#85): the content scan
  * reads notes from disk per query, so a warm process retains none.
+ *
+ * The v3 store adds one exception (#142): `IndexDiffDoc.content`, which the
+ * FTS builder and an FTS-enabled incremental write carry as far as the
+ * transaction and then drop.
  */
 export interface IndexedDoc {
   file: string;
@@ -140,6 +169,16 @@ export interface IndexedDoc {
 export interface IndexDiffDoc extends IndexedDoc {
   /** Raw wikilink targets, for the links/link_counts tables. */
   outgoingLinks: string[];
+  /**
+   * The note's text, when the caller already has it (#142).
+   *
+   * The FTS5 columns are derived from it in the same transaction as the
+   * note's metadata row, so a crash can never leave a note whose FTS row
+   * belongs to the previous version. Optional on purpose: a metadata-only
+   * writer (the legacy import, a JSON snapshot) leaves it out and the store
+   * drops its "FTS is complete" claim instead of indexing a partial note.
+   */
+  content?: string;
 }
 
 /**
@@ -150,8 +189,14 @@ export interface IndexDiffDoc extends IndexedDoc {
  * tombstone and repair a loaded basename index without the deleted doc.
  */
 export interface IndexDiff {
-  /** Added or modified docs, post-change. */
-  upsert: IndexDiffDoc[];
+  /**
+   * Added or modified docs, post-change.
+   *
+   * An Iterable, not an array (#142): the builder streams one chunk's notes
+   * inside the transaction instead of materialising the whole chunk — 500
+   * bodies at 50-59 MB of old space was the child's peak RSS.
+   */
+  upsert: Iterable<IndexDiffDoc>;
   /** Removed files (path + basename, for tombstones and index repair). */
   remove: { file: string; basename: string }[];
   /** Ignore fingerprint the diff was applied under. */
@@ -218,13 +263,27 @@ export function createIndexStore(configPath: string): IndexStore {
   const key = `${configPath}${kind}`;
   const cached = stores.get(key);
   if (cached) return cached;
-  const store =
-    kind === "sqlite"
-      ? (SqliteStore.open(configPath) ?? new JsonStore(configPath))
-      : new JsonStore(configPath);
-  stores.set(key, store);
-  return store;
+  if (kind === "json") {
+    const store = new JsonStore(configPath);
+    stores.set(key, store);
+    return store;
+  }
+  const sqlite = SqliteStore.open(configPath);
+  if (sqlite !== null) {
+    stores.set(key, sqlite);
+    return sqlite;
+  }
+  const fallback = new JsonStore(configPath);
+  // A busy database is TRANSIENT contention, not "this vault cannot use
+  // SQLite" (#149 F1): caching the JSON store under the sqlite key would pin
+  // the whole process to the slow path over a millisecond of lock. The next
+  // call retries the database instead.
+  if (!lastOpenWasBusy()) stores.set(key, fallback);
+  return fallback;
 }
+
+/** How long the async path waits for a database another pid is writing. */
+export const STORE_BUSY_BACKOFF_MS = 2_000;
 
 const stores = new Map<string, IndexStore>();
 
@@ -269,6 +328,30 @@ export function acquireQueryStore(
   lease.count += 1;
   leases.set(store, lease);
   return store;
+}
+
+/**
+ * Take a lease, waiting out a contended open on a timer (#149 F1).
+ *
+ * `acquireQueryStore` opens synchronously: with the in-process
+ * `busy_timeout=0` an ordinary concurrent writer makes that open fail, and
+ * the honest answer inside an event loop is to wait a few milliseconds and
+ * retry — never to spin, and never to fall back to a whole-vault scan for a
+ * lock that lives one millisecond.
+ */
+export async function acquireQueryStoreAsync(
+  configPath: string,
+  maxMs: number = STORE_BUSY_BACKOFF_MS,
+): Promise<QueryableIndexStore | null> {
+  const deadline = Date.now() + maxMs;
+  let delay = 5;
+  for (;;) {
+    const store = acquireQueryStore(configPath);
+    if (store !== null) return store;
+    if (!lastOpenWasBusy() || Date.now() >= deadline) return null;
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    delay = Math.min(delay * 2, 100);
+  }
 }
 
 /**

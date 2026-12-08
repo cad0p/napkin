@@ -2,6 +2,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { searchVaultPaginated } from "../core/search.js";
+import {
+  searchStoreDbPath,
+  searchStoreFilesForTests,
+} from "../utils/sqlite-store.js";
 import { createTempVault } from "../utils/test-helpers.js";
 import { search } from "./search.js";
 
@@ -334,15 +338,17 @@ describe("search", () => {
   });
 
   test("creates cache file after first search", async () => {
-    // The default store is SQLite (#106): .napkin/cache/index-v2.db.
-    const dbPath = path.join(v.vaultPath, "cache", "index-v2.db");
-    expect(fs.existsSync(dbPath)).toBe(false);
+    // The default store is SQLite (#106), one database per published
+    // generation since #142: .napkin/cache/search-v3/<gen>.db.
+    expect(searchStoreFilesForTests(v.vaultPath)).toEqual([]);
 
     await captureJson(() =>
       search({ json: true, vault: v.path, query: "alpha" }),
     );
 
-    expect(fs.existsSync(dbPath)).toBe(true);
+    const dbPath = searchStoreDbPath(v.vaultPath);
+    expect(dbPath).not.toBeNull();
+    expect(fs.existsSync(dbPath as string)).toBe(true);
   });
 
   test("second search uses cache and returns same results", async () => {

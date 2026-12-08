@@ -53,6 +53,7 @@ import {
   propertySet,
 } from "./commands/properties.js";
 import { search } from "./commands/search.js";
+import { indexBuild } from "./commands/search-index.js";
 import { tag, tags } from "./commands/tags.js";
 import { task, tasks } from "./commands/tasks.js";
 import {
@@ -64,11 +65,17 @@ import { update } from "./commands/update.js";
 import { vault } from "./commands/vault.js";
 import { wordcount } from "./commands/wordcount.js";
 import { rewriteLandHelpArgv } from "./utils/argv.js";
+import { allowInProcessBuilds } from "./utils/fts-build.js";
 import { VaultNotFoundError } from "./utils/vault.js";
 
 const { version } = packageJson;
 
 const program = new Command();
+
+// This process exits after one command, so an inline FTS index build costs it
+// nothing it was not already paying for. Long-lived hosts (the SDK) must not
+// do this: they spawn the builder child instead (#149 A5).
+allowInProcessBuilds();
 
 program
   .name("napkin")
@@ -882,6 +889,19 @@ bookmarkCmd
   });
 
 // ── config ──────────────────────────────────────────────────────────
+
+const indexCmd = program
+  .command("index")
+  .description("Search index maintenance");
+
+indexCmd
+  .command("build")
+  .description("Build and publish the FTS5 search index")
+  .option("--chunk <n>", "Notes per transaction (default 500)")
+  .action(async (opts, cmd) => {
+    const root = { ...cmd.optsWithGlobals(), ...opts };
+    await indexBuild(root);
+  });
 
 const configCmd = program.command("config").description("Vault configuration");
 
