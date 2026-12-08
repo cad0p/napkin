@@ -560,10 +560,8 @@ function forgetRunState(
   // records the scratch through a symlink spelling is this run's to remove.
   if (
     existing !== undefined &&
-    (canonicalPath(existing.repoRoot) !==
-      canonicalPath(options.repoRoot) ||
-      canonicalPath(existing.scratch) !==
-        canonicalPath(options.scratchDir) ||
+    (canonicalPath(existing.repoRoot) !== canonicalPath(options.repoRoot) ||
+      canonicalPath(existing.scratch) !== canonicalPath(options.scratchDir) ||
       existing.prefix !== options.prefix)
   ) {
     return;
