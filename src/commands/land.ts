@@ -104,6 +104,11 @@ topics: ops, commits, conflicts, status, retry`,
            <path>.ours     origin's blob (where the base tree is now)
            <path>.theirs   the file on disk in the main checkout
            <path>.hunks    zdiff3, labelled base / origin / checkout
+         A side land could not read through the path's git filters (a
+         missing git-lfs object, a filter program that is not installed) is
+         written as <path>.<side>.unavailable, never as an empty file that
+         reads like the real side; the hunks carry git's own report. Restore
+         the object (git lfs pull) and land again.
          Write <path>.resolved, then run the printed napkin land
          --continue command (it carries --run, which names the private state,
          and --through when the run pinned one; the child-writable scratch is

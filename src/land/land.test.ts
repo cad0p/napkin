@@ -4,6 +4,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import { land } from "../commands/land.js";
+import { __setGitVersionForTest, readAttributes } from "../utils/git.js";
+
+// Land spawns git itself, so the developer's global config (a machine-wide
+// git-lfs driver, say) must not reach it: the helper below and the code
+// under test then read the same config.
+process.env.GIT_CONFIG_GLOBAL = "/dev/null";
+process.env.GIT_CONFIG_SYSTEM = "/dev/null";
+
 import {
   ABANDONED_STATE_AGE_MS,
   canonicalPath,
@@ -1394,6 +1402,658 @@ describe("the commits and the report", () => {
     expect(show(w.origin as string, "main", "notes/a.md")).toContain(
       "- headed, fixed",
     );
+  });
+});
+
+const lfsAvailable =
+  spawnSync("git-lfs", ["version"], { encoding: "utf-8" }).status === 0;
+const lfsTest = test.skipIf(!lfsAvailable);
+
+describe("a path under a clean filter (#139)", () => {
+  /** A filter driver local to one checkout, plus its gitattributes line. */
+  function addFilter(
+    dir: string,
+    name: string,
+    attributes: string,
+    clean: string,
+    smudge: string,
+  ): void {
+    git(dir, "config", `filter.${name}.clean`, clean);
+    git(dir, "config", `filter.${name}.smudge`, smudge);
+    git(dir, "config", `filter.${name}.required`, "true");
+    fs.appendFileSync(path.join(dir, ".gitattributes"), attributes);
+  }
+
+  /** `clean:` is prefixed on the way in and stripped on the way out. */
+  const wrapAttributes = "wrapped/** filter=wrap\n";
+  function wrap(dir: string): void {
+    addFilter(
+      dir,
+      "wrap",
+      wrapAttributes,
+      "sed 's/^/clean:/'",
+      "sed 's/^clean://'",
+    );
+  }
+
+  /** What `git lfs install --local` configures, without its hooks. */
+  function lfs(dir: string): void {
+    addFilter(
+      dir,
+      "lfs",
+      "assets/** filter=lfs diff=lfs merge=lfs -text\n",
+      "git lfs clean -- %f",
+      "git lfs smudge -- %f",
+    );
+    git(dir, "config", "filter.lfs.process", "git lfs filter-process");
+  }
+
+  test("carries an untracked file through its clean filter and keeps the checkout clean", () => {
+    const w = world();
+    wrap(w.checkout);
+    pushFrom(w, w.checkout, "filter attributes");
+    write(w.checkout, "wrapped/a.md", "# A\n\nbody\n");
+    writeOps(w, { version: 1, ops: [] });
+    const result = landIt(w);
+    expect(result.status).toBe("landed");
+    expect(result.carried.map((file) => file.path)).toEqual(["wrapped/a.md"]);
+    // Stored as the clean filter emits it, not as the worktree holds it.
+    const landed = show(w.origin as string, "main", "wrapped/a.md");
+    expect(landed).toBe("clean:# A\nclean:\nclean:body");
+    // The worktree keeps its own spelling, and the checkout is not dirty.
+    expect(read(w.checkout, "wrapped/a.md")).toBe("# A\n\nbody\n");
+    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+  });
+
+  test("a text eol=crlf path is stored with LF and the checkout keeps CRLF", () => {
+    const w = world();
+    fs.writeFileSync(
+      path.join(w.checkout, ".gitattributes"),
+      "crlf/** text eol=crlf\n",
+    );
+    pushFrom(w, w.checkout, "eol attributes");
+    write(w.checkout, "crlf/a.md", "# A\r\n\r\nbody\r\n");
+    writeOps(w, { version: 1, ops: [] });
+    const result = landIt(w);
+    expect(result.status).toBe("landed");
+    expect(show(w.origin as string, "main", "crlf/a.md")).toBe("# A\n\nbody");
+    expect(read(w.checkout, "crlf/a.md")).toBe("# A\r\n\r\nbody\r\n");
+    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+  });
+
+  test("an append op edits the note, not the stored bytes", () => {
+    const w = world();
+    wrap(w.checkout);
+    pushFrom(w, w.checkout, "filter attributes");
+    write(w.checkout, "wrapped/n.md", "# N\n\n## Log\n\n- one\n");
+    pushFrom(w, w.checkout, "a wrapped note");
+    writeOps(w, appendOps("wrapped/n.md", "- two"));
+    const result = landIt(w);
+    expect(result.status).toBe("landed");
+    const landed = show(w.origin as string, "main", "wrapped/n.md");
+    expect(landed).toContain("clean:- one");
+    expect(landed).toContain("clean:- two");
+    expect(read(w.checkout, "wrapped/n.md")).toBe(
+      "# N\n\n## Log\n\n- one\n\n- two\n",
+    );
+    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+  });
+
+  lfsTest(
+    "carries an untracked asset as an LFS pointer, not its raw bytes",
+    () => {
+      const w = world();
+      lfs(w.checkout);
+      pushFrom(w, w.checkout, "lfs attributes");
+      const body = `# Big\n\n${"lorem ipsum ".repeat(600)}\n`;
+      write(w.checkout, "assets/a.md", body);
+      writeOps(w, { version: 1, ops: [] });
+      const result = landIt(w);
+      expect(result.status).toBe("landed");
+      const landed = show(w.origin as string, "main", "assets/a.md");
+      expect(
+        landed.startsWith("version https://git-lfs.github.com/spec/v1\n"),
+      ).toBe(true);
+      expect(landed).toContain("oid sha256:");
+      // The checkout keeps the note's content, never the pointer text.
+      expect(read(w.checkout, "assets/a.md")).toBe(body);
+      expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+    },
+  );
+
+  lfsTest(
+    "an append op on an LFS note lands a pointer to the appended note",
+    () => {
+      const w = world();
+      lfs(w.checkout);
+      pushFrom(w, w.checkout, "lfs attributes");
+      write(w.checkout, "assets/n.md", "# N\n\n## Log\n\n- one\n");
+      pushFrom(w, w.checkout, "an LFS note");
+      writeOps(w, appendOps("assets/n.md", "- two"));
+      const result = landIt(w);
+      expect(result.status).toBe("landed");
+      const pointer = show(w.origin as string, "main", "assets/n.md");
+      expect(
+        pointer.startsWith("version https://git-lfs.github.com/spec/v1"),
+      ).toBe(true);
+      const smudged = git(
+        w.checkout,
+        "cat-file",
+        "--filters",
+        `${result.sha}:assets/n.md`,
+      );
+      expect(smudged).toContain("## Log");
+      expect(smudged).toContain("- one\n\n- two");
+      expect(read(w.checkout, "assets/n.md")).toContain("- two");
+      expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+    },
+  );
+
+  lfsTest(
+    "a tracked LFS note modified on disk merges with a moved origin",
+    () => {
+      const w = world();
+      lfs(w.checkout);
+      pushFrom(w, w.checkout, "lfs attributes");
+      write(w.checkout, "assets/c.md", "# C\nline one\nline two\nline three\n");
+      pushFrom(w, w.checkout, "an LFS note");
+      const other = session(w, "session-other");
+      lfs(other);
+      write(
+        other,
+        "assets/c.md",
+        "# C, upstream\nline one\nline two\nline three\n",
+      );
+      pushFrom(w, other, "upstream moves the first line");
+      write(
+        w.checkout,
+        "assets/c.md",
+        "# C\nline one\nline two\nline three, local\n",
+      );
+      writeOps(w, { version: 1, ops: [] });
+      const result = landIt(w);
+      expect(result.status).toBe("landed");
+      const smudged = git(
+        w.checkout,
+        "cat-file",
+        "--filters",
+        `${result.sha}:assets/c.md`,
+      );
+      expect(smudged).toContain("# C, upstream");
+      expect(smudged).toContain("line three, local");
+      expect(read(w.checkout, "assets/c.md")).toContain("line three, local");
+      expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+    },
+  );
+
+  lfsTest(
+    "a missing LFS object is refused as a conflict, never merged as a pointer",
+    () => {
+      const w = world();
+      lfs(w.checkout);
+      pushFrom(w, w.checkout, "lfs attributes");
+      write(w.checkout, "assets/d.md", "# D\nbody\n");
+      pushFrom(w, w.checkout, "an LFS note");
+      const before = branchHead(w.origin as string, "main");
+      // The object is gone everywhere: the local store is emptied and the
+      // endpoint cannot serve it (a checkout with a reachable remote would
+      // download it again on smudge).
+      fs.rmSync(path.join(w.checkout, ".git", "lfs", "objects"), {
+        recursive: true,
+        force: true,
+      });
+      git(
+        w.checkout,
+        "config",
+        "lfs.url",
+        `file://${path.join(w.root, "no-such-lfs-endpoint")}`,
+      );
+      write(w.checkout, "assets/d.md", "# D\nbody, local\n");
+      writeOps(w, { version: 1, ops: [] });
+      let blocked: LandConflictError | undefined;
+      try {
+        landIt(w);
+      } catch (e) {
+        blocked = e as LandConflictError;
+      }
+      expect(blocked?.conflicts.map((conflict) => conflict.path)).toEqual([
+        "assets/d.md",
+      ]);
+      expect(blocked?.conflicts[0]?.reason).toBe("filter-failed");
+      // Nothing was pushed, and the checkout keeps the session's bytes.
+      expect(branchHead(w.origin as string, "main")).toBe(before);
+      expect(read(w.checkout, "assets/d.md")).toBe("# D\nbody, local\n");
+      // A side the filters could not read is a marker, never a 0-byte file
+      // documented as the real side (#139 LOW).
+      const sides = fs
+        .readdirSync(path.join(w.scratch, "land", "conflicts", "assets"))
+        .sort();
+      expect(sides).toEqual([
+        "d.md.base.unavailable",
+        "d.md.hunks",
+        "d.md.ours.unavailable",
+        "d.md.theirs",
+      ]);
+      const state = readState(options(w), "run-1");
+      expect(state?.conflicts[0]?.sideSha?.base).toBeUndefined();
+      expect(state?.conflicts[0]?.sideSha?.ours).toBeUndefined();
+      expect(state?.conflicts[0]?.sideSha?.theirs).toBeDefined();
+      // The marker says what it is; the hunks carry git's own report.
+      expect(
+        fs.readFileSync(
+          path.join(
+            w.scratch,
+            "land",
+            "conflicts",
+            "assets",
+            "d.md.ours.unavailable",
+          ),
+          "utf-8",
+        ),
+      ).toContain("could not be read through its git filters");
+    },
+  );
+
+  test("a base that adds a clean filter is applied to the carried bytes", () => {
+    const w = world();
+    // The driver exists in this checkout; only the base commit adds the
+    // attribute, and this checkout has not fetched it.
+    git(w.checkout, "config", "filter.wrap.clean", "sed 's/^/clean:/'");
+    git(w.checkout, "config", "filter.wrap.smudge", "sed 's/^clean://'");
+    git(w.checkout, "config", "filter.wrap.required", "true");
+    write(w.checkout, "wrapped/n.md", "# N\nbody\n");
+    pushFrom(w, w.checkout, "a plain note");
+    const other = session(w, "session-filter");
+    git(other, "config", "filter.wrap.clean", "sed 's/^/clean:/'");
+    git(other, "config", "filter.wrap.smudge", "sed 's/^clean://'");
+    git(other, "config", "filter.wrap.required", "true");
+    fs.writeFileSync(
+      path.join(other, ".gitattributes"),
+      "wrapped/** filter=wrap\n",
+    );
+    pushFrom(w, other, "origin adds the filter");
+    write(w.checkout, "wrapped/n.md", "# N\nbody, local\n");
+    writeOps(w, { version: 1, ops: [] });
+    const result = landIt(w);
+    expect(result.status).toBe("landed");
+    expect(result.checkout.state).toBe("fast-forwarded");
+    // Stored through the filter the base declares, not raw.
+    expect(show(w.origin as string, "main", "wrapped/n.md")).toBe(
+      "clean:# N\nclean:body, local",
+    );
+    // The checkout holds the note, never the cleaned bytes, and is clean.
+    expect(read(w.checkout, "wrapped/n.md")).toBe("# N\nbody, local\n");
+    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+    // Nothing is left to carry: the worktree's clean form is the landed blob.
+    expect(landIt(w).status).toBe("nothing-to-land");
+  });
+
+  test("a base that adds text=auto eol=lf stores LF, never CRLF", () => {
+    const w = world();
+    write(w.checkout, "crlf/a.md", "# A\r\n\r\nbody\r\n");
+    pushFrom(w, w.checkout, "a CRLF note, no attributes yet");
+    const other = session(w, "session-eol");
+    fs.writeFileSync(
+      path.join(other, ".gitattributes"),
+      "* text=auto eol=lf\n",
+    );
+    pushFrom(w, other, "origin turns on text=auto");
+    write(w.checkout, "crlf/a.md", "# A\r\n\r\nbody, local\r\n");
+    writeOps(w, { version: 1, ops: [] });
+    const result = landIt(w);
+    expect(result.status).toBe("landed");
+    expect(result.checkout.state).toBe("fast-forwarded");
+    const landed = show(w.origin as string, "main", "crlf/a.md");
+    expect(landed).toBe("# A\n\nbody, local");
+    expect(landed).not.toContain("\r");
+    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+    expect(landIt(w).status).toBe("nothing-to-land");
+  });
+
+  test("a filtered path is synced by clean id, never by smudging the landed blob", () => {
+    const w = world();
+    const log = path.join(w.root, "smudge.log");
+    git(w.checkout, "config", "filter.wrap.clean", "sed 's/^/clean:/'");
+    git(
+      w.checkout,
+      "config",
+      "filter.wrap.smudge",
+      `sh -c 'echo smudge >> ${log}; cat'`,
+    );
+    git(w.checkout, "config", "filter.wrap.required", "true");
+    fs.writeFileSync(
+      path.join(w.checkout, ".gitattributes"),
+      "wrapped/** filter=wrap\n",
+    );
+    pushFrom(w, w.checkout, "filter attributes");
+    write(w.checkout, "wrapped/a.md", "# A\n\nbody\n");
+    writeOps(w, { version: 1, ops: [] });
+    const result = landIt(w);
+    expect(result.status).toBe("landed");
+    expect(result.checkout.state).toBe("fast-forwarded");
+    expect(show(w.origin as string, "main", "wrapped/a.md")).toBe(
+      "clean:# A\nclean:\nclean:body",
+    );
+    expect(read(w.checkout, "wrapped/a.md")).toBe("# A\n\nbody\n");
+    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+    // The landed blob was never read back through its smudge: the sync
+    // compared clean blob ids, so no smudge ran at all. A blob over the
+    // 64 MiB spawn cap would otherwise fail the sync after the push landed.
+    const smudges = fs.existsSync(log) ? fs.readFileSync(log, "utf-8") : "";
+    expect(smudges).toBe("");
+  });
+
+  test("a filter that cannot run is refused, never stored raw", () => {
+    const w = world();
+    git(
+      w.checkout,
+      "config",
+      "filter.lfs.clean",
+      "/nonexistent/git-lfs clean -- %f",
+    );
+    git(
+      w.checkout,
+      "config",
+      "filter.lfs.smudge",
+      "/nonexistent/git-lfs smudge -- %f",
+    );
+    // required=false makes git fall back to the raw bytes and exit 0.
+    git(w.checkout, "config", "filter.lfs.required", "false");
+    fs.writeFileSync(
+      path.join(w.checkout, ".gitattributes"),
+      "assets/** filter=lfs\n",
+    );
+    pushFrom(w, w.checkout, "a filter that cannot run");
+    const before = branchHead(w.origin as string, "main");
+    write(w.checkout, "assets/new.md", "# New\nbody\n");
+    writeOps(w, { version: 1, ops: [] });
+    let blocked: LandConflictError | undefined;
+    try {
+      landIt(w);
+    } catch (e) {
+      blocked = e as LandConflictError;
+    }
+    expect(blocked?.conflicts.map((conflict) => conflict.path)).toEqual([
+      "assets/new.md",
+    ]);
+    expect(blocked?.conflicts[0]?.reason).toBe("filter-failed");
+    expect(blocked?.conflicts[0]?.detail).toContain("lfs");
+    // The raw bytes never reached origin, and the checkout keeps them.
+    expect(branchHead(w.origin as string, "main")).toBe(before);
+    expect(
+      run(w.origin as string, ["cat-file", "-e", "main:assets/new.md"]).status,
+    ).not.toBe(0);
+    expect(read(w.checkout, "assets/new.md")).toBe("# New\nbody\n");
+  });
+
+  test("a filter the base adds is refused when its clean cannot run", () => {
+    const w = world();
+    write(w.checkout, "wrapped/n.md", "# N\nbody\n");
+    pushFrom(w, w.checkout, "a plain note");
+    const other = session(w, "session-broken");
+    // The smudge is an identity, so the read succeeds; the clean is missing
+    // and not required, so git would store the raw bytes and exit 0.
+    git(other, "config", "filter.wrap.clean", "/nonexistent/cleaner -- %f");
+    git(other, "config", "filter.wrap.smudge", "cat");
+    git(other, "config", "filter.wrap.required", "false");
+    fs.writeFileSync(
+      path.join(other, ".gitattributes"),
+      "wrapped/** filter=wrap\n",
+    );
+    pushFrom(w, other, "origin adds a filter that cannot clean");
+    git(
+      w.checkout,
+      "config",
+      "filter.wrap.clean",
+      "/nonexistent/cleaner -- %f",
+    );
+    git(w.checkout, "config", "filter.wrap.smudge", "cat");
+    git(w.checkout, "config", "filter.wrap.required", "false");
+    const before = branchHead(w.origin as string, "main");
+    write(w.checkout, "wrapped/n.md", "# N\nbody, local\n");
+    writeOps(w, { version: 1, ops: [] });
+    let blocked: LandConflictError | undefined;
+    try {
+      landIt(w);
+    } catch (e) {
+      blocked = e as LandConflictError;
+    }
+    expect(blocked?.conflicts.map((conflict) => conflict.path)).toEqual([
+      "wrapped/n.md",
+    ]);
+    expect(blocked?.conflicts[0]?.reason).toBe("filter-failed");
+    expect(blocked?.conflicts[0]?.detail).toContain("cleaner");
+    // No raw blob reached origin.
+    expect(branchHead(w.origin as string, "main")).toBe(before);
+    expect(read(w.checkout, "wrapped/n.md")).toBe("# N\nbody, local\n");
+  });
+
+  describe("the git floor (#139)", () => {
+    afterEach(() => __setGitVersionForTest(undefined));
+
+    test("a git without cat-file --filters refuses a filtered path, naming the version", () => {
+      const w = world();
+      wrap(w.checkout);
+      pushFrom(w, w.checkout, "filter attributes");
+      write(w.checkout, "wrapped/a.md", "# A\n\nbody\n");
+      writeOps(w, { version: 1, ops: [] });
+      __setGitVersionForTest("2.10.0");
+      let blocked: LandConflictError | undefined;
+      try {
+        landIt(w);
+      } catch (e) {
+        blocked = e as LandConflictError;
+      }
+      expect(blocked?.conflicts.map((conflict) => conflict.path)).toEqual([
+        "wrapped/a.md",
+      ]);
+      expect(blocked?.conflicts[0]?.reason).toBe("filter-failed");
+      expect(blocked?.conflicts[0]?.detail).toContain("2.10");
+      expect(blocked?.conflicts[0]?.detail).toContain("2.11");
+      expect(read(w.checkout, "wrapped/a.md")).toBe("# A\n\nbody\n");
+    });
+
+    test("a git without cat-file --filters still lands an unfiltered path byte for byte", () => {
+      const w = world();
+      write(w.checkout, "notes/mine.md", "# Mine\nbody\n");
+      writeOps(w, { version: 1, ops: [] });
+      __setGitVersionForTest("2.10.0");
+      const result = landIt(w);
+      expect(result.status).toBe("landed");
+      expect(result.checkout.state).toBe("fast-forwarded");
+      expect(show(w.origin as string, "main", "notes/mine.md")).toBe(
+        "# Mine\nbody",
+      );
+      expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+    });
+
+    // git 2.39 is Apple Git on macOS and Debian 12; the string form proves
+    // the probe parses a vendor suffix, not only a bare number.
+    const oldGits = ["2.40.0", "git version 2.39.5 (Apple Git-154)"];
+
+    test.each(oldGits)(
+      "below the attribute floor, %s lands a behind checkout with no .gitattributes",
+      (version) => {
+        const w = world();
+        const other = session(w, "session-no-attrs");
+        write(other, "notes/b.md", "# B\nsecond note, origin\n");
+        pushFrom(w, other, "origin moves ahead");
+        write(w.checkout, "notes/a.md", "# A\nalpha line\nbeta line, local\n");
+        writeOps(w, { version: 1, ops: [] });
+        __setGitVersionForTest(version);
+        const status = landStatus(options(w));
+        expect(status.carry.map((file) => file.path)).toEqual(["notes/a.md"]);
+        const result = landIt(w);
+        expect(result.status).toBe("landed");
+        expect(result.checkout.state).toBe("fast-forwarded");
+        expect(show(w.origin as string, "main", "notes/a.md")).toContain(
+          "beta line, local",
+        );
+        expect(show(w.origin as string, "main", "notes/b.md")).toContain(
+          "second note, origin",
+        );
+        expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+      },
+    );
+
+    test.each(oldGits)(
+      "below the attribute floor, %s lands an .md change when .gitattributes are identical",
+      (version) => {
+        const w = world();
+        wrap(w.checkout);
+        pushFrom(w, w.checkout, "filter attributes");
+        write(w.checkout, "wrapped/n.md", "# N\nbody\n");
+        pushFrom(w, w.checkout, "a wrapped note");
+        const other = session(w, "session-same-attrs");
+        write(other, "notes/b.md", "# B\nsecond note, origin\n");
+        pushFrom(w, other, "origin moves ahead");
+        write(w.checkout, "wrapped/n.md", "# N\nbody, local\n");
+        writeOps(w, { version: 1, ops: [] });
+        __setGitVersionForTest(version);
+        const result = landIt(w);
+        expect(result.status).toBe("landed");
+        expect(result.checkout.state).toBe("fast-forwarded");
+        // The stale-attribute read would merge origin's pointer as note text;
+        // the worktree's identical attributes smudge it back to the note.
+        expect(show(w.origin as string, "main", "wrapped/n.md")).toBe(
+          "clean:# N\nclean:body, local",
+        );
+        expect(read(w.checkout, "wrapped/n.md")).toBe("# N\nbody, local\n");
+        expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+      },
+    );
+
+    test.each(oldGits)(
+      "below the attribute floor, %s refuses a base that changes .gitattributes in land and --status",
+      (version) => {
+        const w = world();
+        write(w.checkout, "wrapped/n.md", "# N\nbody\n");
+        pushFrom(w, w.checkout, "a plain note");
+        const other = session(w, "session-eol-floor");
+        fs.writeFileSync(
+          path.join(other, ".gitattributes"),
+          "wrapped/** text eol=lf\n",
+        );
+        pushFrom(w, other, "origin adds an attribute");
+        writeOps(w, { version: 1, ops: [] });
+        const before = branchHead(w.origin as string, "main");
+        __setGitVersionForTest(version);
+        // Both the land and the preview are LandError (user exit), with the
+        // one remedy that works, never a bare Error before planning.
+        let landFailure: LandError | undefined;
+        try {
+          landIt(w);
+        } catch (error) {
+          landFailure = error as LandError;
+        }
+        expect(landFailure).toBeInstanceOf(LandError);
+        expect(landFailure?.message).toMatch(/fast-forward/);
+        let statusFailure: LandError | undefined;
+        try {
+          landStatus(options(w));
+        } catch (error) {
+          statusFailure = error as LandError;
+        }
+        expect(statusFailure).toBeInstanceOf(LandError);
+        expect(statusFailure?.message).toMatch(/fast-forward/);
+        expect(branchHead(w.origin as string, "main")).toBe(before);
+      },
+    );
+
+    test("an attribute-source read below the floor is a LandError with the remedy", () => {
+      const w = world();
+      __setGitVersionForTest("2.40.0");
+      expect(() =>
+        readAttributes(w.checkout, ["notes/a.md"], { source: "HEAD" }),
+      ).toThrow(LandError);
+      expect(() =>
+        readAttributes(w.checkout, ["notes/a.md"], { source: "HEAD" }),
+      ).toThrow(/Fast-forward the checkout/);
+    });
+
+    test("a filter attribute whose driver is unconfigured is refused, never stored raw", () => {
+      const w = world();
+      // The .gitattributes of a git-lfs vault, on a machine that never ran
+      // `git lfs install`: git silently ignores the undefined driver, so
+      // hash-object would store the raw bytes (#139 itself).
+      fs.writeFileSync(
+        path.join(w.checkout, ".gitattributes"),
+        "assets/** filter=lfs diff=lfs merge=lfs -text\n",
+      );
+      pushFrom(w, w.checkout, "lfs attributes without the driver");
+      write(w.checkout, "assets/new.bin", "raw payload one\n");
+      writeOps(w, { version: 1, ops: [] });
+      const before = branchHead(w.origin as string, "main");
+      let blocked: LandConflictError | undefined;
+      try {
+        landIt(w);
+      } catch (error) {
+        blocked = error as LandConflictError;
+      }
+      expect(blocked?.conflicts.map((conflict) => conflict.path)).toEqual([
+        "assets/new.bin",
+      ]);
+      expect(blocked?.conflicts[0]?.reason).toBe("filter-failed");
+      expect(blocked?.conflicts[0]?.detail).toContain('"lfs"');
+      expect(blocked?.conflicts[0]?.detail).toContain("git lfs install");
+      expect(branchHead(w.origin as string, "main")).toBe(before);
+      expect(read(w.checkout, "assets/new.bin")).toBe("raw payload one\n");
+      // The same vault, .md only: the attribute names nothing on that path,
+      // so the unconfigured driver must not block every land.
+      fs.rmSync(path.join(w.checkout, "assets/new.bin"));
+      write(w.checkout, "notes/a.md", "# A\nalpha line\nbeta line, local\n");
+      writeOps(w, { version: 1, ops: [] });
+      const result = landIt(w, { run: "run-2" });
+      expect(result.status).toBe("landed");
+      expect(show(w.origin as string, "main", "notes/a.md")).toContain(
+        "beta line, local",
+      );
+    });
+
+    test("git status failing on a missing filter program is a LandError naming it", () => {
+      const w = world();
+      // The driver is configured, its program is gone: the first spawn
+      // (status) dies before any path is planned.
+      addFilter(w.checkout, "wrap", "wrapped/** filter=wrap\n", "cat", "cat");
+      write(w.checkout, "wrapped/a.md", "# A\nbody\n");
+      pushFrom(w, w.checkout, "a wrapped note");
+      git(
+        w.checkout,
+        "config",
+        "filter.wrap.clean",
+        "/nonexistent/clean -- %f",
+      );
+      // Clear the index stat cache: status must hash the worktree file and
+      // therefore run the (missing) clean program.
+      git(w.checkout, "read-tree", "HEAD");
+      writeOps(w, { version: 1, ops: [] });
+      const before = branchHead(w.origin as string, "main");
+      let failure: LandError | undefined;
+      try {
+        landIt(w);
+      } catch (error) {
+        failure = error as LandError;
+      }
+      expect(failure).toBeInstanceOf(LandError);
+      expect(failure?.message).toContain('"wrap"');
+      expect(failure?.message).toMatch(/install/i);
+      expect(branchHead(w.origin as string, "main")).toBe(before);
+    });
+
+    test("core.autocrlf with no attributes stores and keeps the bytes base did", () => {
+      const w = world();
+      git(w.checkout, "config", "core.autocrlf", "true");
+      write(w.checkout, "notes/crlf.md", "line one\r\nline two\r\n");
+      writeOps(w, { version: 1, ops: [] });
+      const result = landIt(w);
+      expect(result.status).toBe("landed");
+      // #139 R4: --path would normalize the blob to LF; an attribute-less
+      // path stays byte-for-byte, as on base 3956db0.
+      expect(show(w.origin as string, "main", "notes/crlf.md")).toContain(
+        "\r\n",
+      );
+      expect(read(w.checkout, "notes/crlf.md")).toContain("\r\n");
+    });
   });
 });
 
