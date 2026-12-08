@@ -8,7 +8,7 @@
  *
  * ## Conversion
  *
- * One note per corpus document, `<slug(title)>--<id>.md`, body
+ * One note per corpus document, `<slug(title)>--<sanitiseDocId(id)>.md`, body
  * `# <title>\n\n<text>`. The basename carries the title so the title signal
  * (basename BM25 today, the FTS5 `title` column after step 2) sees what
  * BEIR's `title` field indexes, and the body carries the abstract. Note-level
@@ -80,6 +80,84 @@ export interface BeirReport {
 
 const MARKER = "beir.json";
 
+/**
+ * The BEIR datasets this converter accepts, by directory name.
+ *
+ * The name is not decoration: `.github/workflows/search-eval-beir.yml` builds
+ * a download URL and a vault path out of it, so an unvalidated name is a
+ * path-injection channel. Only the official single-archive datasets that the
+ * mirror serves as `<name>.zip` are listed; the workflow pins a sha256 per
+ * name it downloads, so adding one here also means pinning its archive.
+ */
+export const BEIR_DATASETS = [
+  "arguana",
+  "bioasq",
+  "climate-fever",
+  "dbpedia-entity",
+  "fever",
+  "fiqa",
+  "hotpotqa",
+  "nfcorpus",
+  "nq",
+  "quora",
+  "robust04",
+  "scidocs",
+  "scifact",
+  "signal1m",
+  "trec-covid",
+  "trec-news",
+  "webis-touche2020",
+] as const;
+
+export function isBeirDatasetName(name: string): boolean {
+  return (BEIR_DATASETS as readonly string[]).includes(name);
+}
+
+/**
+ * The dataset name of a directory, which must be one of `BEIR_DATASETS`.
+ *
+ * The converter writes notes into a vault chosen by the caller, so the name
+ * only has to be trustworthy where it is also used to build a URL or a path;
+ * refusing anything else here keeps a mistyped or hostile directory name
+ * from becoming a report line people read as a benchmark.
+ */
+export function beirDatasetName(datasetDir: string): string {
+  const name = path.basename(path.resolve(datasetDir));
+  if (!isBeirDatasetName(name)) {
+    throw new Error(
+      `${datasetDir}: "${name}" is not a BEIR dataset name. Unzip the dataset into a directory named after it (${BEIR_DATASETS.slice(0, 5).join(", ")}, …).`,
+    );
+  }
+  return name;
+}
+
+/**
+ * Make a BEIR document id safe to use as a note name.
+ *
+ * Ids come from the dataset and end up inside `<slug(title)>--<id>.md`, so a
+ * id with `/`, `\\`, `..` or a leading dot could climb out of the vault or
+ * hide the note. Everything outside `[A-Za-z0-9._-]` is percent-encoded
+ * instead (so `a/b` stays distinct from `a-b`), runs of dots collapse and
+ * leading dots are dropped.
+ */
+export function sanitiseDocId(id: string, maxLength = 64): string {
+  let out = "";
+  for (const char of id) {
+    if (/[A-Za-z0-9._-]/.test(char)) {
+      out += char;
+      continue;
+    }
+    try {
+      out += encodeURIComponent(char);
+    } catch {
+      // A lone surrogate cannot be encoded; it cannot be a path either.
+      out += "_";
+    }
+  }
+  out = out.replace(/\.{2,}/g, ".").replace(/^\.+/, "");
+  return out.length > 0 ? out.slice(0, maxLength) : "doc";
+}
+
 /** Parse a JSONL file, skipping blank lines. */
 export function readJsonl<T>(file: string): T[] {
   const raw = fs.readFileSync(file, "utf-8");
@@ -133,7 +211,13 @@ export function loadQrels(datasetDir: string): BeirQrels {
   return { qrels, split: path.basename(file, ".tsv"), graded };
 }
 
-/** Byte-for-byte stable slug: lowercase, non-alphanumerics collapsed. */
+/**
+ * Byte-for-byte stable slug: lowercase, non-alphanumerics collapsed.
+ *
+ * `id` is expected to have gone through `sanitiseDocId`; `convertBeir` does
+ * that, so a caller building a name by hand is the only way to get here with
+ * an unsafe one.
+ */
 export function slug(text: string, id: string, maxLength = 80): string {
   const base = (text ?? "")
     .toLowerCase()
@@ -154,6 +238,10 @@ export function convertBeir(
   datasetDir: string,
   vaultDir: string,
 ): BeirConversion {
+  // The name is checked before anything is written, because it is also what
+  // the workflow turns into a URL: an unknown one is a typo or an attack, and
+  // either way nothing should be created for it.
+  const dataset = beirDatasetName(datasetDir);
   const corpusFile = path.join(datasetDir, "corpus.jsonl");
   const queriesFile = path.join(datasetDir, "queries.jsonl");
   if (!fs.existsSync(corpusFile)) {
@@ -178,16 +266,23 @@ export function convertBeir(
   const queries = fs.existsSync(queriesFile)
     ? readJsonl<BeirQuery>(queriesFile)
     : [];
-  const dataset = path.basename(datasetDir);
+  const root = path.resolve(vaultDir);
   const map: Record<string, string> = {};
   for (const doc of corpus) {
     const title = doc.title ?? "";
     const text = doc.text ?? "";
-    const file = slug(title, doc._id);
+    const file = slug(title, sanitiseDocId(doc._id));
     // One flat directory: a nested path would make the folder segment of the
-    // FTS5 index (step 2) depend on the dataset's id numbering.
+    // FTS5 index (step 2) depend on the dataset's id numbering. The id is
+    // sanitised and the resolved path re-checked, so no id can write outside.
+    const target = path.resolve(root, `${file}.md`);
+    if (!target.startsWith(`${root}${path.sep}`)) {
+      throw new Error(
+        `refusing to write document "${doc._id}" outside ${root}: ${target}`,
+      );
+    }
     fs.writeFileSync(
-      path.join(vaultDir, `${file}.md`),
+      target,
       `# ${title.length > 0 ? title : doc._id}\n\n${text}\n`,
     );
     map[doc._id] = file;

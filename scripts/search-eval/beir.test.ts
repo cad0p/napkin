@@ -3,6 +3,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import {
+  BEIR_DATASETS,
+  beirDatasetName,
   convertBeir,
   evaluateBeir,
   loadQrels,
@@ -10,6 +12,7 @@ import {
   ndcgAtK,
   recallAtK,
   roundReport,
+  sanitiseDocId,
 } from "./beir.js";
 
 let dir: string;
@@ -32,9 +35,14 @@ afterEach(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-/** A three-document dataset with binary qrels, small enough to run in ms. */
+/**
+ * A three-document dataset with binary qrels, small enough to run in ms.
+ *
+ * Named after a real BEIR dataset because the converter only converts
+ * allowlisted names (the name is what the workflow turns into a URL).
+ */
 function writeDataset(): string {
-  const dataset = path.join(dir, "tiny");
+  const dataset = path.join(dir, "scifact");
   fs.mkdirSync(path.join(dataset, "qrels"), { recursive: true });
   fs.writeFileSync(
     path.join(dataset, "corpus.jsonl"),
@@ -103,7 +111,7 @@ describe("BEIR metrics (trec_eval conventions)", () => {
     );
     // NFCorpus ships graded labels; the header order differs between
     // releases, so the columns are read by name rather than by position.
-    const gradedDir = path.join(dir, "graded");
+    const gradedDir = path.join(dir, "nfcorpus");
     fs.mkdirSync(path.join(gradedDir, "qrels"), { recursive: true });
     fs.writeFileSync(
       path.join(gradedDir, "qrels", "test.tsv"),
@@ -126,7 +134,7 @@ describe("BEIR conversion and evaluation", () => {
     const vault = path.join(dir, "vault");
     const conversion = convertBeir(dataset, vault);
     expect(conversion).toMatchObject({
-      dataset: "tiny",
+      dataset: "scifact",
       documents: 3,
       queries: 3,
     });
@@ -164,6 +172,67 @@ describe("BEIR conversion and evaluation", () => {
       recallAt100: 0,
       mrrAt10: 0,
     });
+  });
+
+  test("refuses a dataset directory that is not in the allowlist", () => {
+    const dataset = writeDataset();
+    const renamed = path.join(dir, "my-own-dataset");
+    fs.renameSync(dataset, renamed);
+    expect(() => beirDatasetName(renamed)).toThrow(/not a BEIR dataset/);
+    const vault = path.join(dir, "vault");
+    expect(() => convertBeir(renamed, vault)).toThrow(
+      /not a BEIR dataset name/,
+    );
+    expect(fs.existsSync(vault)).toBe(false);
+    expect(BEIR_DATASETS).toContain("scifact");
+    expect(BEIR_DATASETS).toContain("nfcorpus");
+  });
+
+  test("a hostile document id cannot escape the vault", () => {
+    const dataset = path.join(dir, "scifact");
+    fs.mkdirSync(path.join(dataset, "qrels"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dataset, "corpus.jsonl"),
+      jsonl([
+        { _id: "../../escape", title: "Escape", text: "up and out" },
+        { _id: "..", title: "Dots", text: "two dots" },
+        { _id: ".hidden", title: "Hidden", text: "leading dot" },
+        { _id: "a/b\\c", title: "Slashes", text: "both separators" },
+      ]),
+    );
+    fs.writeFileSync(path.join(dataset, "queries.jsonl"), jsonl([]));
+    fs.writeFileSync(
+      path.join(dataset, "qrels", "test.tsv"),
+      tsv(["query-id\tcorpus-id\tscore"]),
+    );
+    const vault = path.join(dir, "vault");
+    const conversion = convertBeir(dataset, vault);
+    expect(conversion.documents).toBe(4);
+    const written = fs
+      .readdirSync(vault)
+      .filter((name) => name.endsWith(".md"));
+    expect(written).toHaveLength(4);
+    for (const name of written) {
+      expect(name).not.toContain("/");
+      expect(name).not.toContain("\\");
+      expect(name.startsWith(".")).toBe(false);
+      expect(name).not.toContain("..");
+    }
+    // Nothing was written beside the vault.
+    expect(fs.existsSync(path.join(dir, "escape.md"))).toBe(false);
+  });
+
+  test("sanitiseDocId encodes separators and dots", () => {
+    expect(sanitiseDocId("D1")).toBe("D1");
+    expect(sanitiseDocId("../x")).toBe("%2Fx");
+    expect(sanitiseDocId("a/b")).toBe("a%2Fb");
+    expect(sanitiseDocId("a\\b")).toBe("a%5Cb");
+    expect(sanitiseDocId("a..b")).toBe("a.b");
+    expect(sanitiseDocId(".hidden")).toBe("hidden");
+    expect(sanitiseDocId("")).toBe("doc");
+    expect(sanitiseDocId("caf\u00e9")).toBe("caf%C3%A9");
+    // Encoded, so two ids that differ only in the separator stay distinct.
+    expect(sanitiseDocId("a/b")).not.toBe(sanitiseDocId("a-b"));
   });
 
   test("refuses to overwrite a directory that is not a BEIR vault", () => {
