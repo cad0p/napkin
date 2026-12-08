@@ -41,6 +41,17 @@ export interface NapkinConfig {
     contextLines: number;
     resultsPerPage: number;
     /**
+     * Which engine answers a search (#142, part of #96 step 2).
+     *
+     * - "scan" (the default): the metadata store plus the per-query content
+     *   scan — today's results, today's latency;
+     * - "fts": the SQLite FTS5 index, which napkin builds in a child process
+     *   and keeps fresh incrementally. It needs FTS5 in the host's SQLite
+     *   (Node >= 22.16); a host without it keeps the scan engine and prints
+     *   one warning naming the floor.
+     */
+    engine: "scan" | "fts";
+    /**
      * Freshness window (ms) for the search index walk (#93). Inside the
      * window a search reuses the index this process already built instead of
      * listing and statting every note; writes made through napkin are still
@@ -84,6 +95,9 @@ export const DEFAULT_CONFIG: NapkinConfig = {
     limit: 30,
     contextLines: 5,
     resultsPerPage: DEFAULT_SEARCH_RESULTS_PER_PAGE,
+    // No default change (#142): FTS5 has no ranking or snippet work behind
+    // it yet, so a vault keeps the engine whose results it already trusts.
+    engine: "scan",
     // Never skip the walk by default: the CLI and a plain SDK instance keep
     // the pre-#93 behaviour (a search always reflects disk).
     freshnessMs: 0,
@@ -103,6 +117,15 @@ export const DEFAULT_CONFIG: NapkinConfig = {
     dotfiles: true,
   },
 };
+
+/**
+ * Normalize the configured search engine (#142): only the exact string "fts"
+ * selects the FTS5 index, so a typo or an older config keeps today's engine
+ * instead of silently changing results.
+ */
+export function resolveSearchEngine(value: unknown): "scan" | "fts" {
+  return value === "fts" ? "fts" : "scan";
+}
 
 /**
  * Load napkin config from config.json in the .napkin/ directory.

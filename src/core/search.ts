@@ -1,8 +1,11 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import MiniSearch from "minisearch";
-import { loadConfig } from "../utils/config.js";
+import { loadConfig, resolveSearchEngine } from "../utils/config.js";
 import { listFiles, SKIP_DIRS } from "../utils/files.js";
+import { buildSearchGeneration } from "../utils/fts-build.js";
+import { acquireBuildLock, hasFts5, warnOnce } from "../utils/fts-index.js";
+import { ftsQuery, roundFtsScore } from "../utils/fts-search.js";
 import { type Ignorer, loadIgnorer } from "../utils/ignore.js";
 import {
   acquireQueryStore,
@@ -34,6 +37,7 @@ import {
   resetSearchFreshnessForTests,
   takeSearchFreshness,
 } from "../utils/search-freshness.js";
+import { setBusyTimeoutProfile } from "../utils/sqlite-store.js";
 
 /**
  * Maximum snippet lines returned per file. Prevents broad queries from
@@ -363,7 +367,11 @@ export function ownString(value: string): string {
  * dropped: the memory cache and the disk cache hold metadata only (#85).
  * Content is read again, per query, by `contentScan` and snippet extraction.
  */
-function readDoc(vaultPath: string, file: string): DocRecord {
+function readDoc(
+  vaultPath: string,
+  file: string,
+  withContent = false,
+): DocRecord {
   const fullPath = path.join(vaultPath, file);
   const content = fs.readFileSync(fullPath, "utf-8");
   const stat = fs.statSync(fullPath);
@@ -376,6 +384,9 @@ function readDoc(vaultPath: string, file: string): DocRecord {
     size: stat.size,
     // Own the targets: see ownString — sliced strings would retain content.
     outgoingLinks: wikilinks.map(ownString),
+    // Only the FTS write path keeps the text, and only as far as the
+    // transaction that indexes it (#142).
+    ...(withContent ? { content } : {}),
   };
 }
 
@@ -1492,6 +1503,10 @@ export function searchVault(
   query: string,
   opts?: SearchOptions,
 ): SearchResult[] {
+  // The sync API is the CLI's: a one-shot process with no event loop to
+  // protect, so a blocking busy timeout is the simplest correct thing
+  // (#142). The async API selects the non-blocking profile.
+  setBusyTimeoutProfile("cli");
   const config = loadConfig(configPath);
   // Single fingerprint computation: loadIgnorer computes it for its memo key
   // and returns it, so the disk-cache validity check, memoryCacheKey, and
@@ -1521,6 +1536,7 @@ export function searchVault(
       return searchViaStore(
         store,
         contentPath,
+        configPath,
         config,
         ignorer,
         ignoreFp,
@@ -1791,6 +1807,89 @@ function rankAndRender(
   );
 }
 
+// ── FTS5 search (#142, #96 step 2) ───────────────────────────────
+
+/**
+ * Rank one FTS candidate list into hits.
+ *
+ * The score is the negated bm25 with the column weights the design measured
+ * (title 10, path 3, meta 1, body 1, parts 0.5); the tie-break — mtime, then
+ * path — is decided in SQL, so the same query on the same index is
+ * deterministic. `links` and `modified` are still reported, from the same
+ * per-hit facts the scan path uses.
+ *
+ * Returns null when FTS5 cannot express the query, which is the caller's
+ * signal to answer this search from the scan engine.
+ */
+function ftsRankHits(
+  store: QueryableIndexStore,
+  config: ReturnType<typeof loadConfig>,
+  opts: SearchOptions | undefined,
+  query: string,
+  folderScope: string | null,
+): RankedHit[] | null {
+  const limit = opts?.limit ?? config.search.limit;
+  const rows = ftsQuery(store, query, folderScope, Math.max(1, limit));
+  if (rows === null) return null;
+  const info = store.hitInfo(rows.map((row) => row.file));
+  return rows.map((row) => ({
+    file: row.file,
+    score: roundFtsScore(row.score),
+    links: info.get(row.file)?.links ?? 0,
+    mtime: row.mtime,
+  }));
+}
+
+/** Render ranked hits by reading the notes from disk (top-N, never the vault). */
+function renderRankedHits(
+  contentPath: string,
+  config: ReturnType<typeof loadConfig>,
+  query: string,
+  opts: SearchOptions | undefined,
+  hits: RankedHit[],
+): SearchResult[] {
+  const contextLines = opts?.contextLines ?? config.search.contextLines;
+  return hits.map((hit) =>
+    renderHit(
+      hit,
+      readNoteContent(contentPath, hit.file) ?? "",
+      query,
+      opts,
+      contextLines,
+    ),
+  );
+}
+
+/**
+ * Build the FTS index in THIS process (the CLI's path, #142's design: the
+ * sync API builds in process, the async one spawns a child).
+ *
+ * The lock makes it a no-op when another process is already building: the
+ * caller then serves whatever CURRENT holds. A failed build keeps the
+ * previous generation — the scan engine answers this search either way.
+ */
+function buildFtsInProcess(
+  store: QueryableIndexStore,
+  contentPath: string,
+  configPath: string,
+): void {
+  const lock = acquireBuildLock(configPath);
+  if (lock !== null) {
+    try {
+      buildSearchGeneration({ configPath, vaultPath: contentPath });
+    } catch {
+      // Keep the previous generation; the caller falls back per search.
+    } finally {
+      lock.release();
+    }
+  }
+  try {
+    store.refreshGeneration();
+  } catch {
+    // The old handle keeps working; the next search retries the reopen.
+  }
+}
+
 // ── Store-backed search (#109) ───────────────────────────────────
 
 /**
@@ -1802,6 +1901,7 @@ function rankAndRender(
 function searchViaStore(
   store: QueryableIndexStore,
   contentPath: string,
+  configPath: string,
   config: ReturnType<typeof loadConfig>,
   ignorer: Ignorer,
   ignoreFp: string,
@@ -1810,7 +1910,35 @@ function searchViaStore(
   query: string,
   opts: SearchOptions | undefined,
 ): SearchResult[] {
+  // #142: the engine switch. "fts" answers from the FTS5 index; the CLI is a
+  // one-shot process with no event loop to protect, so it builds the index in
+  // process when this generation does not have a complete one yet.
+  const engine = resolveSearchEngine(config.search.engine);
+  const ftsUsable = engine === "fts" && hasFts5();
+  if (engine === "fts" && !hasFts5()) {
+    warnOnce(
+      "fts-unavailable",
+      'the SQLite in this Node build has no FTS5 module, so search.engine "fts" ' +
+        "cannot be served; using the scan engine instead. Napkin needs " +
+        "Node >= 22.16 for the FTS5 index (the engines floor).",
+    );
+  }
+  if (ftsUsable && (!store.isReady(ignoreFp) || !store.ftsPopulated())) {
+    buildFtsInProcess(store, contentPath, configPath);
+  }
+
   refreshStore(store, contentPath, ignorer, ignoreFp, freshnessMs);
+
+  if (ftsUsable && store.ftsPopulated()) {
+    const hits = store.readSnapshot(() =>
+      ftsRankHits(store, config, opts, query, folderScope),
+    );
+    // A query FTS5 cannot express (no token at all, or a rejected MATCH)
+    // falls through to the scan engine below, never to an error.
+    if (hits !== null) {
+      return renderRankedHits(contentPath, config, query, opts, hits);
+    }
+  }
 
   return store.readSnapshot(() => {
     // Basename BM25 over the SQL postings. Statistics (document count, mean
@@ -1843,9 +1971,13 @@ function searchViaStore(
 }
 
 /** Read one note's index record; null when it vanished or is unreadable. */
-function tryReadDoc(vaultPath: string, file: string): IndexDiffDoc | null {
+function tryReadDoc(
+  vaultPath: string,
+  file: string,
+  withContent = false,
+): IndexDiffDoc | null {
   try {
-    return readDoc(vaultPath, file);
+    return readDoc(vaultPath, file, withContent);
   } catch {
     return null;
   }
@@ -1935,8 +2067,12 @@ function applyStoreDiff(
   if (diff.unchanged) return;
   const upsert: IndexDiffDoc[] = [];
   const vanished: string[] = [];
+  // The FTS columns are derived from the note's text, and a note's metadata
+  // and FTS rows must land in one transaction (#142). The text is held only
+  // until the saveDiff transaction commits.
+  const withContent = store.ftsPopulated();
   for (const entry of diff.toAdd) {
-    const doc = tryReadDoc(contentPath, entry.file);
+    const doc = tryReadDoc(contentPath, entry.file, withContent);
     if (doc) upsert.push(doc);
     else if (store.hasFile(entry.file)) vanished.push(entry.file);
   }

@@ -117,6 +117,31 @@ export interface QueryableIndexStore extends IncrementalIndexStore, NameSource {
   release(): void;
   /** Park an unusable database aside so the next open rebuilds it. */
   discard(): void;
+
+  // ── FTS5 (#142, #96 step 2) ──
+  /** The database has an FTS5 table (it was created on an FTS5 host). */
+  hasNoteFts(): boolean;
+  /**
+   * The FTS columns are complete AND fresh for this generation. False means
+   * the next `search.engine: "fts"` search must rebuild, never query.
+   */
+  ftsPopulated(): boolean;
+  /** The top hits of one MATCH expression, by bm25. */
+  ftsSearch(
+    match: string,
+    folderScope: string | null,
+    limit: number,
+  ): { file: string; score: number; mtime: number }[];
+  /** Rows in the FTS table. */
+  ftsDocCount(): number;
+  /** Record (and verify) that every note has its FTS row. */
+  markFtsComplete(tokenizer?: string): number;
+  /** Finish a build: optimize, verify, switch to WAL. */
+  finalizeBuild(): { notes: number; fts: boolean };
+  /** Notes in the metadata table. */
+  fileCount(): number;
+  /** Move to the generation CURRENT names now (after a publish). */
+  refreshGeneration(): void;
 }
 
 export function isQueryableIndexStore(

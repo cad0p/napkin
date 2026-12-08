@@ -61,7 +61,8 @@ export function createTempVault(files?: Record<string, string>): {
 /**
  * Pin the vault's search index store to JSON (#106): for tests that assert
  * on `search-cache.json` itself — its bytes, its mtime, its throttle — now
- * that the store is SQLite (`.napkin/cache/index-v2.db`). Test-only seam:
+ * that the store is SQLite (`.napkin/cache/search-v3`, since #142). Test-only
+ * seam:
  * there is no user-facing store selection, the pin lives in index-store
  * module state keyed by this vault's config dir.
  */
@@ -70,15 +71,22 @@ export function useJsonIndexStore(vaultPath: string): void {
 }
 
 /**
- * Drop every on-disk search index — `search-cache.json` AND the SQLite
- * store's `cache/index-v2.db` (+ WAL/SHM sidecars) — so the next search
- * cold-builds regardless of the configured store (#106).
+ * Drop every on-disk search index — `search-cache.json`, the generation
+ * store (`cache/search-v3`: CURRENT, leases and every `<gen>.db`) and the
+ * legacy `index-v1/v2.db` files — so the next search cold-builds regardless
+ * of the configured store (#106, #142).
  */
 export function dropSearchStoreFiles(vaultPath: string): void {
   fs.rmSync(path.join(vaultPath, "search-cache.json"), { force: true });
-  const db = path.join(vaultPath, "cache", "index-v2.db");
-  for (const suffix of ["", "-wal", "-shm"]) {
-    fs.rmSync(`${db}${suffix}`, { force: true });
+  fs.rmSync(path.join(vaultPath, "cache", "search-v3"), {
+    recursive: true,
+    force: true,
+  });
+  for (const name of ["index-v2.db", "index-v1.db"]) {
+    const db = path.join(vaultPath, "cache", name);
+    for (const suffix of ["", "-wal", "-shm"]) {
+      fs.rmSync(`${db}${suffix}`, { force: true });
+    }
   }
 }
 

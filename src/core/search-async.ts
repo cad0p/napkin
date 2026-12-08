@@ -86,12 +86,18 @@ import {
   mapBounded,
   readFileWithBudget,
   readFileWithIndexedSize,
+  retryOnBusy,
   SliceMeter,
   SNIPPET_SLICE_CHARS,
   SNIPPET_SLICE_FILES,
+  sleep,
+  yieldToEventLoop,
 } from "../utils/async-io.js";
-import { loadConfig } from "../utils/config.js";
+import { loadConfig, resolveSearchEngine } from "../utils/config.js";
 import { listFilesAsync } from "../utils/files.js";
+import { spawnFtsBuild, spawnFtsBuildDetached } from "../utils/fts-build.js";
+import { hasFts5, readBuildLock, warnOnce } from "../utils/fts-index.js";
+import { ftsQuery, roundFtsScore } from "../utils/fts-search.js";
 import { type Ignorer, loadIgnorer } from "../utils/ignore.js";
 import {
   acquireQueryStore,
@@ -112,11 +118,13 @@ import {
   recordSearchWalk,
   takeSearchFreshness,
 } from "../utils/search-freshness.js";
+import { setBusyTimeoutProfile } from "../utils/sqlite-store.js";
 import {
   contentTerms,
   countTermHits,
   docHitInfo,
   forgetInMemoryIndex,
+  type HitInfo,
   isEnumeratedPath,
   memoryCacheKey,
   normalizeFolderScope,
@@ -164,11 +172,14 @@ async function readRawDoc(
 async function readDocs(
   vaultPath: string,
   files: readonly string[],
+  withContent = false,
 ): Promise<IndexDiffDoc[]> {
   const slices = new SliceMeter(CPU_SLICE_CHARS, CPU_SLICE_FILES);
   const rows = await mapBounded(files, DEFAULT_CONCURRENCY, async (file) => {
     try {
-      const doc = await readRawDoc(vaultPath, file);
+      const doc = withContent
+        ? await readRawDocWithContent(vaultPath, file)
+        : await readRawDoc(vaultPath, file);
       await slices.charge(doc.size);
       return doc;
     } catch {
@@ -176,6 +187,30 @@ async function readDocs(
     }
   });
   return rows.filter((doc): doc is IndexDiffDoc => doc !== null);
+}
+
+/**
+ * Read one note WITH its text, for the FTS write path (#142).
+ *
+ * The text is held only until the caller's transaction commits, which is why
+ * the FTS path writes in bounded batches (see applyFtsDiffAsync) instead of
+ * reading a whole diff into memory at once.
+ */
+async function readRawDocWithContent(
+  vaultPath: string,
+  file: string,
+): Promise<IndexDiffDoc> {
+  return readFileWithBudget(
+    path.join(vaultPath, file),
+    ({ content, mtime, size }) => ({
+      file,
+      basename: path.basename(file, ".md"),
+      mtime,
+      size,
+      outgoingLinks: extractLinks(content).wikilinks.map(ownString),
+      content,
+    }),
+  );
 }
 
 /**
@@ -324,6 +359,85 @@ export function setStoreDiffHookForTests(
   beforeStoreDiff = hook;
 }
 
+/** Notes written per transaction when the FTS columns are maintained. */
+export const FTS_DIFF_CHUNK = 200;
+
+/** A diff at or above this many notes goes to the builder (#142). */
+export const BIG_DIFF_NOTES = 1_000;
+
+/** A diff touching this share of the vault goes to the builder (#142). */
+export const BIG_DIFF_FRACTION = 0.05;
+
+/** How long an async search waits for another process's build (#142). */
+export const COLD_BUILD_WAIT_MS = 20_000;
+
+/** Poll interval while waiting for CURRENT to move. */
+const BUILD_WAIT_POLL_MS = 100;
+
+/**
+ * True when this diff is cheaper to rebuild than to apply (#142): over 1,000
+ * notes, or more than 5% of the vault. The old generation keeps serving
+ * while the child rebuilds.
+ */
+export function isBigDiff(diff: FileDiff, indexed: number): boolean {
+  const changed = diff.toAdd.length + diff.toRemove.length;
+  if (changed === 0) return false;
+  if (changed > BIG_DIFF_NOTES) return true;
+  return indexed > 0 && changed / indexed > BIG_DIFF_FRACTION;
+}
+
+/**
+ * Apply a diff while the FTS columns are maintained (#142).
+ *
+ * A note's metadata row and its FTS row commit together, so the notes are
+ * read and written in batches of {@link FTS_DIFF_CHUNK}: the transaction
+ * stays small, the note text of one batch is freed before the next is read,
+ * and a yield between batches keeps the loop moving. Removals go in one
+ * final transaction.
+ */
+async function applyFtsDiffAsync(
+  store: QueryableIndexStore,
+  contentPath: string,
+  ignoreFp: string,
+  diff: FileDiff,
+): Promise<void> {
+  const files = diff.toAdd.map((entry) => entry.file);
+  const read = new Set<string>();
+  for (let start = 0; start < files.length; start += FTS_DIFF_CHUNK) {
+    const batch = files.slice(start, start + FTS_DIFF_CHUNK);
+    const docs = await readDocs(contentPath, batch, true);
+    for (const doc of docs) read.add(doc.file);
+    if (docs.length > 0) {
+      await retryOnBusy(() =>
+        store.saveDiff({
+          upsert: docs,
+          remove: [],
+          ignoreFingerprint: ignoreFp,
+        }),
+      );
+    }
+    await yieldToEventLoop();
+  }
+  const vanished = files.filter(
+    (file) => !read.has(file) && store.hasFile(file),
+  );
+  const removes = [
+    ...(await vanishedPathsAsync(contentPath, diff.toRemove)),
+    ...vanished,
+  ];
+  if (removes.length === 0) return;
+  await retryOnBusy(() =>
+    store.saveDiff({
+      upsert: [],
+      remove: removes.map((file) => ({
+        file,
+        basename: path.basename(file, ".md"),
+      })),
+      ignoreFingerprint: ignoreFp,
+    }),
+  );
+}
+
 /** `applyStoreDiff` with the notes read off the event loop. */
 async function applyStoreDiffAsync(
   store: QueryableIndexStore,
@@ -332,6 +446,10 @@ async function applyStoreDiffAsync(
   diff: FileDiff,
 ): Promise<void> {
   if (diff.unchanged) return;
+  if (store.ftsPopulated()) {
+    await applyFtsDiffAsync(store, contentPath, ignoreFp, diff);
+    return;
+  }
   const upsert = await readDocs(
     contentPath,
     diff.toAdd.map((entry) => entry.file),
@@ -402,6 +520,7 @@ async function withVaultRefreshLock<T>(
 async function refreshStoreAsync(
   store: QueryableIndexStore,
   contentPath: string,
+  configPath: string,
   ignorer: Ignorer,
   ignoreFp: string,
   freshnessMs: number,
@@ -425,9 +544,10 @@ async function refreshStoreAsync(
     isFreshnessWindowOpen(contentPath, memKey, freshnessMs)
   ) {
     if (pending.dirty.length === 0) return;
-    await applyStoreDiffAsync(
+    await applyDiffOrRebuildAsync(
       store,
       contentPath,
+      configPath,
       ignoreFp,
       await diffFromDirtyPathsAsync(
         contentPath,
@@ -441,14 +561,41 @@ async function refreshStoreAsync(
 
   const current = await statAllFilesAsync(contentPath, undefined, ignorer);
   if (beforeStoreDiff !== null) await beforeStoreDiff();
-  await applyStoreDiffAsync(
+  await applyDiffOrRebuildAsync(
     store,
     contentPath,
+    configPath,
     ignoreFp,
     store.diffAgainst(current),
   );
   // Recorded after the apply, so the window opens on a completed walk.
   recordSearchWalk(contentPath, memKey);
+}
+
+/**
+ * Apply a diff, or hand a big one to the builder (#142).
+ *
+ * A diff over 1,000 notes or 5% of the vault is cheaper to rebuild than to
+ * apply note by note, and the rebuild happens in a CHILD process: this
+ * process keeps serving the generation it has until the child publishes
+ * CURRENT.
+ */
+async function applyDiffOrRebuildAsync(
+  store: QueryableIndexStore,
+  contentPath: string,
+  configPath: string,
+  ignoreFp: string,
+  diff: FileDiff,
+): Promise<void> {
+  if (
+    diff.unchanged === false &&
+    store.ftsPopulated() &&
+    isBigDiff(diff, store.fileCount())
+  ) {
+    spawnFtsBuildDetached({ configPath, vaultPath: contentPath });
+    return;
+  }
+  await applyStoreDiffAsync(store, contentPath, ignoreFp, diff);
 }
 
 /**
@@ -505,6 +652,7 @@ async function renderHitsAsync(
 async function searchViaStoreAsync(
   store: QueryableIndexStore,
   contentPath: string,
+  configPath: string,
   config: ReturnType<typeof loadConfig>,
   ignorer: Ignorer,
   ignoreFp: string,
@@ -514,7 +662,14 @@ async function searchViaStoreAsync(
   opts: SearchOptions | undefined,
 ): Promise<SearchResult[]> {
   await withVaultRefreshLock(contentPath, () =>
-    refreshStoreAsync(store, contentPath, ignorer, ignoreFp, freshnessMs),
+    refreshStoreAsync(
+      store,
+      contentPath,
+      configPath,
+      ignorer,
+      ignoreFp,
+      freshnessMs,
+    ),
   );
 
   const { basenameScores, scanTargets } = store.readSnapshot(() => {
@@ -546,6 +701,113 @@ async function searchViaStoreAsync(
       store.hitInfo(files),
     ),
   );
+  return renderHitsAsync(contentPath, query, opts, config, hits);
+}
+
+/**
+ * Bring the FTS index up to date for one search (#142), returning false when
+ * it cannot be served and the scan engine has to answer.
+ *
+ * Three states:
+ *  - the generation has a complete FTS index: an incremental refresh;
+ *  - nothing usable, and another process is building: WAIT for CURRENT (up
+ *    to {@link COLD_BUILD_WAIT_MS}) instead of starting a second build;
+ *  - nothing usable and nobody building: spawn the builder and wait for it.
+ *
+ * The whole function runs under the caller's per-vault refresh mutex, so two
+ * overlapping searches cannot spawn two builds of the same vault.
+ */
+async function ensureFtsReadyAsync(
+  store: QueryableIndexStore,
+  contentPath: string,
+  configPath: string,
+  ignorer: Ignorer,
+  ignoreFp: string,
+  freshnessMs: number,
+): Promise<boolean> {
+  const ready = () => store.isReady(ignoreFp) && store.ftsPopulated();
+  const deadline = Date.now() + COLD_BUILD_WAIT_MS;
+  while (!ready() && Date.now() < deadline) {
+    const lock = readBuildLock(configPath);
+    if (lock === null || lock.stale) break;
+    await sleep(BUILD_WAIT_POLL_MS);
+    store.refreshGeneration();
+  }
+  if (!ready()) {
+    const result = await spawnFtsBuild({
+      configPath,
+      vaultPath: contentPath,
+    });
+    store.refreshGeneration();
+    if (!result.built && !result.skipped) {
+      warnOnce(
+        "fts-build-failed",
+        "the FTS index build failed, so this search used the scan engine: " +
+          (result.output.trim() ||
+            "the builder exited with code " + result.code),
+      );
+      return false;
+    }
+  }
+  if (!ready()) return false;
+  await refreshStoreAsync(
+    store,
+    contentPath,
+    configPath,
+    ignorer,
+    ignoreFp,
+    freshnessMs,
+  );
+  return store.ftsPopulated();
+}
+
+/**
+ * One search answered by the FTS5 index (#142), or null when it cannot be.
+ *
+ * The query is translated to a MATCH expression, ranked by bm25 in SQL, and
+ * only the top notes are read back — for their snippets, never for their
+ * content score. That is what removes the per-query whole-vault read: this
+ * path reads `limit` notes, not 36,000.
+ */
+async function searchViaFtsAsync(
+  store: QueryableIndexStore,
+  contentPath: string,
+  configPath: string,
+  config: ReturnType<typeof loadConfig>,
+  ignorer: Ignorer,
+  ignoreFp: string,
+  freshnessMs: number,
+  folderScope: string | null,
+  query: string,
+  opts: SearchOptions | undefined,
+): Promise<SearchResult[] | null> {
+  const ready = await withVaultRefreshLock(contentPath, () =>
+    ensureFtsReadyAsync(
+      store,
+      contentPath,
+      configPath,
+      ignorer,
+      ignoreFp,
+      freshnessMs,
+    ),
+  );
+  if (!ready) return null;
+
+  const limit = Math.max(1, opts?.limit ?? config.search.limit);
+  const view = store.readSnapshot(() => {
+    const rows = ftsQuery(store, query, folderScope, limit);
+    const info =
+      rows === null ? null : store.hitInfo(rows.map((row) => row.file));
+    return { rows, info };
+  });
+  if (view.rows === null) return null;
+  const hits: RankedHit[] = view.rows.map((row) => ({
+    file: row.file,
+    score: roundFtsScore(row.score),
+    links:
+      (view.info as Map<string, HitInfo> | null)?.get(row.file)?.links ?? 0,
+    mtime: row.mtime,
+  }));
   return renderHitsAsync(contentPath, query, opts, config, hits);
 }
 
@@ -621,6 +883,9 @@ export async function searchVaultAsync(
   query: string,
   opts?: SearchOptions,
 ): Promise<SearchResult[]> {
+  // #142: a long-lived host must never busy-wait inside the loop, so its
+  // connections keep busy_timeout = 0 and retry on a timer instead.
+  setBusyTimeoutProfile("in-process");
   const config = loadConfig(configPath);
   const { ignorer, fingerprint: ignoreFp } = loadIgnorer(
     contentPath,
@@ -637,9 +902,37 @@ export async function searchVaultAsync(
   const store = acquireQueryStore(configPath);
   if (store !== null) {
     try {
+      // #142: the engine switch. "fts" answers from the FTS5 index; a host
+      // without FTS5, a failed build or a query FTS5 cannot express all
+      // fall through to the same scan engine below.
+      if (resolveSearchEngine(config.search.engine) === "fts") {
+        if (!hasFts5()) {
+          warnOnce(
+            "fts-unavailable",
+            'the SQLite in this Node build has no FTS5 module, so search.engine "fts" ' +
+              "cannot be served; using the scan engine instead. Napkin needs " +
+              "Node >= 22.16 for the FTS5 index (the engines floor).",
+          );
+        } else {
+          const fts = await searchViaFtsAsync(
+            store,
+            contentPath,
+            configPath,
+            config,
+            ignorer,
+            ignoreFp,
+            freshnessMs,
+            folderScope,
+            query,
+            opts,
+          );
+          if (fts !== null) return fts;
+        }
+      }
       return await searchViaStoreAsync(
         store,
         contentPath,
+        configPath,
         config,
         ignorer,
         ignoreFp,

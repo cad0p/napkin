@@ -4,6 +4,7 @@ import {
   cacheDir,
   createLease,
   currentGeneration,
+  ensureSearchDir,
   FTS_TOKENIZER,
   ftsColumns,
   generationDbPath,
@@ -12,7 +13,6 @@ import {
   publishGeneration,
   releaseLease,
   SEARCH_DIR,
-  ensureSearchDir,
 } from "./fts-index.js";
 import type {
   IndexDiff,
@@ -137,8 +137,7 @@ export function setBusyTimeoutForTests(ms: number): void {
  * "in-process" is 0 plus timer backoff in the caller. Idempotent.
  */
 export function setBusyTimeoutProfile(profile: "cli" | "in-process"): void {
-  const next =
-    profile === "cli" ? CLI_BUSY_TIMEOUT_MS : 0;
+  const next = profile === "cli" ? CLI_BUSY_TIMEOUT_MS : 0;
   if (next === busyTimeoutMs) return;
   busyTimeoutMs = next;
   for (const store of openStores) store.applyBusyTimeout();
@@ -678,7 +677,14 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     }
     const db = tryOpen(sqlite, dbPath, journal);
     if (db === null) return null;
-    const store = new SqliteStore(configPath, dbPath, null, db, prepareAll(db), false);
+    const store = new SqliteStore(
+      configPath,
+      dbPath,
+      null,
+      db,
+      prepareAll(db),
+      false,
+    );
     store.afterOpen();
     return store;
   }
@@ -1017,13 +1023,40 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     return docs;
   }
 
+  /**
+   * Finish a build on a `.partial` database (#142): merge the FTS b-tree,
+   * verify every note has its row, and switch the file to WAL.
+   *
+   * Optimize first: the published generation is read thousands of times and
+   * written once, so the merge is paid here rather than on every query. A
+   * build whose FTS row count does not match its file count throws instead of
+   * publishing a partial index.
+   */
+  finalizeBuild(): { notes: number; fts: boolean } {
+    this.ensureOpen();
+    try {
+      if (this.ftsPresent) {
+        this.db.exec("INSERT INTO note_fts(note_fts) VALUES('optimize')");
+      }
+      this.db.exec("PRAGMA optimize");
+    } catch {
+      // Optimization is an optimization: the counts below still gate the
+      // publish.
+    }
+    const notes = this.ftsPresent ? this.markFtsComplete() : this.fileCount();
+    // The journal mode is a property of the FILE, so this is the last
+    // structural step before the caller renames it into place.
+    this.db.exec("PRAGMA journal_mode = WAL");
+    return { notes, fts: this.ftsPresent };
+  }
+
   /** Rows in the FTS table (one per indexed note). */
   ftsDocCount(): number {
     this.ensureOpen();
     if (!this.ftsPresent) return 0;
-    const row = this.db
-      .prepare("SELECT COUNT(*) AS n FROM note_fts")
-      .get() as { n: number } | undefined;
+    const row = this.db.prepare("SELECT COUNT(*) AS n FROM note_fts").get() as
+      | { n: number }
+      | undefined;
     return row?.n ?? 0;
   }
 
@@ -1051,8 +1084,7 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
   ): { file: string; score: number; mtime: number }[] {
     this.ensureOpen();
     if (!this.ftsPresent) return [];
-    const scope =
-      folderScope === null ? "" : "AND f.path >= ? AND f.path < ? ";
+    const scope = folderScope === null ? "" : "AND f.path >= ? AND f.path < ? ";
     const sql =
       "SELECT f.path AS path, f.mtime AS mtime, " +
       "-bm25(note_fts, 10, 3, 1, 1, 0.5) AS score " +
