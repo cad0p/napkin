@@ -555,6 +555,24 @@ pnpm eval:search --vault /path/to/vault --compare /data/eval/baseline.json \
   go to whatever model `--judge-model` names. Run judge mode locally on
   private vaults only — never in CI. CI exercises it with a fake judge
   command on the synthetic fixture vault.
+- **signal modes** (#141) measure the engine itself rather than compare two
+  runs. `--clicks <sessions-dir>` mines pi session logs for `kb_search` calls
+  followed by a `kb_read` of a note (native calls and calls nested in
+  `codemode`), re-runs the clicked queries and reports MRR@30, R@10 and R@30;
+  `--share` reports the largest single-file share of top-10 lists over
+  `--queries`; `--rss N` runs N sequential searches in one process and
+  samples RSS, anonymous (`RssAnon`), heapUsed and external after each one and
+  after a forced GC (the CLI re-executes itself with `--expose-gc`, and
+  reuses the on-disk index because a probe measures steady state). Each mode
+  writes its machine-readable report with `--json`, and
+  `scripts/search-eval/README.md` records today's numbers with the commands
+  that produce them.
+- `--beir <dataset-dir> --beir-vault <dir>` converts a downloaded BEIR
+  dataset to a vault and scores nDCG@10, R@100, MRR@10 and empty results with
+  trec_eval conventions. It needs the dataset on disk, so
+  `.github/workflows/search-eval-beir.yml` runs it on `workflow_dispatch`
+  only, while `ci.yml` runs the three signal modes on the fixture vault with
+  no network.
 - CI runs the harness tests on a synthetic fixture vault in
   `scripts/fixtures/search-eval`; real query sets and real vaults stay
   outside the repo, and judge tests always inject a fake judge command — no

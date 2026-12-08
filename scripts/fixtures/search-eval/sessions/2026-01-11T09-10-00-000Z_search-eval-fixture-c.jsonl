@@ -1,0 +1,4 @@
+{"type":"session","version":3,"id":"fixture-c","timestamp":"2026-01-11T09:00:00.000Z","cwd":"/fixture"}
+{"type":"message","id":"f000033","parentId":"f000032","timestamp":"2026-01-11T09:00:00.000Z","message":{"role":"user","content":[{"type":"text","text":"no knowledge-base calls in this session"}]}}
+{"type":"message","id":"f000034","parentId":"f000033","timestamp":"2026-01-11T09:00:00.000Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"tc-c1","name":"read","arguments":{"path":"README.md"}}]}}
+{"type":"message","id":"f000035","parentId":"f000034","timestamp":"2026-01-11T09:00:00.000Z","message":{"role":"toolResult","toolCallId":"tc-c1","toolName":"read","content":[{"type":"text","text":"# fixture"}]}}
