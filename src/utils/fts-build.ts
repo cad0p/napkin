@@ -41,7 +41,7 @@ import {
   resolveGenerationDb,
 } from "./fts-index.js";
 import { loadIgnorer } from "./ignore.js";
-import { extractLinks } from "./markdown.js";
+import { wikilinksFromText } from "./markdown.js";
 import { loadSqlite } from "./sqlite-loader.js";
 import { SqliteStore } from "./sqlite-store.js";
 
@@ -49,11 +49,15 @@ import { SqliteStore } from "./sqlite-store.js";
 export const BUILD_CHUNK = 500;
 
 /**
- * Note text held by one transaction, in UTF-16 units (~2 bytes/char).
+ * Note text held by one transaction, in UTF-8 bytes.
  *
  * The note cap alone does not bound a batch: 500 notes of a few MB are a GB.
  * A batch closes on whichever bound is hit first, so the build's peak is one
  * batch plus the note being read (#149 A4).
+ *
+ * Measured with `Buffer.byteLength`, not with `String.length`: the latter
+ * counts UTF-16 code units, so this "byte" budget was really 8-16 MB of text
+ * depending on the note (#149 r2 N6).
  */
 export const BUILD_CHUNK_BYTES = 8 * 1024 * 1024;
 
@@ -325,7 +329,7 @@ function* noteBatches(
     const doc = readNote(vaultPath, file);
     if (doc === null) continue;
     docs.push(doc);
-    bytes += doc.content.length;
+    bytes += Buffer.byteLength(doc.content, "utf-8");
     if (doc.truncated) truncated += 1;
     if (docs.length >= maxNotes || bytes >= BUILD_CHUNK_BYTES) {
       yield { docs, truncated };
@@ -343,15 +347,15 @@ function readNote(vaultPath: string, file: string): BatchDoc | null {
   try {
     const stat = fs.statSync(full);
     if (!stat.isFile()) return null;
-    const { content, truncated } = readNoteText(full, stat.size);
+    const { content, truncated, wikilinks } = readNoteText(full, stat.size);
     return {
       file,
       basename: path.basename(file, ".md"),
       mtime: stat.mtimeMs,
       size: stat.size,
-      // Own the strings: extractLinks returns slices of the note text, and a
+      // Own the strings: the parser returns slices of the note text, and a
       // slice keeps the whole note alive (see ownString in search.ts).
-      outgoingLinks: extractLinks(content).wikilinks.map(detach),
+      outgoingLinks: wikilinks.map(detach),
       content,
       truncated,
     };
@@ -360,35 +364,120 @@ function readNote(vaultPath: string, file: string): BatchDoc | null {
   }
 }
 
+/** Bytes per read in the streaming pass over an oversized note. */
+const LINK_STREAM_CHUNK_BYTES = 1024 * 1024;
 /**
- * The note's text, capped at {@link FTS_MAX_NOTE_BYTES}.
+ * Longest `[[…` fragment carried from one chunk to the next, in bytes.
  *
- * An oversized note is read from the head only — never whole — and marked, so
- * the indexed text says why it stops. The marker is also what a search for
- * "truncated" would find; it is not a user-visible value.
+ * A wikilink target that does not fit here is not a link any reader can
+ * follow; the bound is what keeps the carry buffer from growing with a note
+ * that opens a bracket and never closes it.
  */
-function readNoteText(
-  fullPath: string,
-  size: number,
-): { content: string; truncated: boolean } {
+const LINK_CARRY_BYTES = 4096;
+
+/** The two bytes that open a wikilink. */
+const WIKI_OPEN = Buffer.from("[[");
+/** The two bytes that close one. */
+const WIKI_CLOSE = Buffer.from("]]");
+
+/** One note's indexed text, its truncation flag, and every wikilink in it. */
+interface NoteText {
+  content: string;
+  truncated: boolean;
+  wikilinks: string[];
+}
+
+/**
+ * The note's text, capped at {@link FTS_MAX_NOTE_BYTES}, plus its wikilinks.
+ *
+ * The cap applies to the INDEXED BODY only. Links are metadata, and a link
+ * past the cap still belongs in the graph: dropping it made a cold build and
+ * the scan path disagree about a big note's backlinks (#149 r2 N4). So an
+ * oversized note is walked once, in chunks: the first 4 MiB become the body
+ * (head plus a marker, so the indexed text says why it stops) and the whole
+ * file is scanned for link BRACKETS as bytes — ASCII never occurs inside a
+ * UTF-8 multi-byte sequence, so a byte scan cannot split a code point — with
+ * only the `[[…]]` slices decoded. No whole-note string and no whole-note
+ * decoding: decoding 400 MB of text just to find links cost 85 MB of young
+ * garbage on the reviewer's probe (#149 r2 N4).
+ */
+function readNoteText(fullPath: string, size: number): NoteText {
   if (size <= FTS_MAX_NOTE_BYTES) {
-    return {
-      content: fs.readFileSync(fullPath, { encoding: "utf-8" }),
-      truncated: false,
-    };
+    const content = fs.readFileSync(fullPath, { encoding: "utf-8" });
+    return { content, truncated: false, wikilinks: wikilinksFromText(content) };
   }
   const fd = fs.openSync(fullPath, "r");
   try {
-    const buffer = Buffer.allocUnsafe(FTS_MAX_NOTE_BYTES);
-    const read = fs.readSync(fd, buffer, 0, FTS_MAX_NOTE_BYTES, 0);
+    const headBuffer = Buffer.allocUnsafe(FTS_MAX_NOTE_BYTES);
+    const buffer = Buffer.allocUnsafe(LINK_STREAM_CHUNK_BYTES);
+    const wikilinks: string[] = [];
+    let headRead = 0;
+    let carry: Buffer | null = null;
+    let position = 0;
+    while (position < size) {
+      const read = fs.readSync(
+        fd,
+        buffer,
+        0,
+        LINK_STREAM_CHUNK_BYTES,
+        position,
+      );
+      if (read <= 0) break;
+      position += read;
+      if (headRead < FTS_MAX_NOTE_BYTES) {
+        const take = Math.min(read, FTS_MAX_NOTE_BYTES - headRead);
+        buffer.copy(headBuffer, headRead, 0, take);
+        headRead += take;
+      }
+      const window =
+        carry === null
+          ? buffer.subarray(0, read)
+          : Buffer.concat([carry, buffer.subarray(0, read)]);
+      // The carried fragment belongs to the front of this chunk: a link split
+      // across two reads is parsed once, whole.
+      carry = scanWikilinkBytes(window, wikilinks);
+    }
     return {
       content:
-        buffer.subarray(0, read).toString("utf-8") +
+        headBuffer.subarray(0, headRead).toString("utf-8") +
         "\n[note truncated for the search index]\n",
       truncated: true,
+      wikilinks,
     };
   } finally {
     fs.closeSync(fd);
+  }
+}
+
+/**
+ * Push every complete wikilink in `window` onto `out` and return the tail
+ * that may continue in the next chunk (an unterminated `[[…`, or a lone
+ * trailing `[`), or null when nothing dangles.
+ *
+ * The candidate slices go through the same parser as a whole note, so an
+ * alias, a heading ref and the trimming rules are not duplicated here.
+ */
+function scanWikilinkBytes(window: Buffer, out: string[]): Buffer | null {
+  let pos = 0;
+  for (;;) {
+    const open = window.indexOf(WIKI_OPEN, pos);
+    if (open === -1) {
+      // A trailing `[` is half of a `[[` in the next read. Copied, not a
+      // view: the caller reuses the read buffer, and a subarray would see the
+      // next chunk's bytes before they are concatenated.
+      return window[window.length - 1] === 0x5b
+        ? Buffer.from(window.subarray(window.length - 1))
+        : null;
+    }
+    const close = window.indexOf(WIKI_CLOSE, open + 2);
+    if (close === -1) {
+      return Buffer.from(
+        window.subarray(open, Math.min(open + LINK_CARRY_BYTES, window.length)),
+      );
+    }
+    const candidate = window.subarray(open, close + 2).toString("utf-8");
+    for (const link of wikilinksFromText(candidate)) out.push(link);
+    pos = close + 2;
   }
 }
 

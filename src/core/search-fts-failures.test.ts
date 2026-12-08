@@ -527,6 +527,51 @@ describe("oversized notes (#149 A4)", () => {
       if (store !== null) releaseQueryStore(store);
     }
   }, 40_000);
+
+  test("links past the cap still reach the metadata (N4)", () => {
+    // The cap bounds the INDEXED BODY. Links are metadata: a cold build and
+    // the scan path must agree about a big note's outgoing links, or a
+    // rebuild silently drops backlinks.
+    const chunk = 1024 * 1024;
+    // "[[straddle]]" starts 3 chars into the stream's first 1 MiB read, so it
+    // is split across two chunks and must still be found once.
+    const head = "# Big\n\n" + "x".repeat(chunk - 10);
+    const big =
+      head +
+      "[[straddle]]" +
+      "y".repeat(FTS_MAX_NOTE_BYTES) +
+      "\n\n[[targetpastcap]]\n";
+    expect(big.length).toBeGreaterThan(FTS_MAX_NOTE_BYTES);
+    const v = vault({
+      "notes/big.md": big,
+      "notes/small.md": "# Small\n\n[[targetpastcap]]\n",
+    });
+
+    const lock = acquireBuildLock(v.vaultPath);
+    expect(lock).not.toBeNull();
+    let result: ReturnType<typeof buildSearchGeneration> | null = null;
+    try {
+      result = buildSearchGeneration({
+        configPath: v.vaultPath,
+        vaultPath: v.vaultPath,
+        isLockOwner: () => true,
+      });
+    } finally {
+      lock?.release();
+    }
+    expect(result?.truncated).toBe(1);
+
+    const store = acquireQueryStore(v.vaultPath);
+    expect(store).not.toBeNull();
+    try {
+      // Both notes name the target past the cap; the split link is found once.
+      const counts = store?.linkCountsForTests() ?? {};
+      expect(counts.targetpastcap).toBe(2);
+      expect(counts.straddle).toBe(1);
+    } finally {
+      if (store !== null) releaseQueryStore(store);
+    }
+  }, 40_000);
 });
 
 describe("napkin index build (#149 F7, F10)", () => {
