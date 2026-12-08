@@ -18,6 +18,7 @@ All notable changes to this project will be documented in this file.
 - *(search)* SQLite index store with per-file writes (closes #106) ([#111](https://github.com/cad0p/napkin/pull/111))
 - *(exports)* @cad0p/napkin/vault subpath and a default condition for require(esm) (closes #121) ([#122](https://github.com/cad0p/napkin/pull/122))
 - *(land)* A distill run lands its ops through napkin land (closes #175, closes cad0p/pi-napkin#175)
+- *(sdk)* Async search — searchAsync / searchPaginatedAsync (closes #102) ([#140](https://github.com/cad0p/napkin/pull/140))
 
 ### 🐛 Bug Fixes
 
