@@ -558,14 +558,19 @@ function forgetRunState(
   const existing = readState(options, run);
   // The same guard writeState applies, resolved the same way: a state that
   // records the scratch through a symlink spelling is this run's to remove.
-  if (
-    existing !== undefined &&
-    (canonicalPath(existing.repoRoot) !== canonicalPath(options.repoRoot) ||
-      canonicalPath(existing.scratch) !== canonicalPath(options.scratchDir) ||
-      existing.prefix !== options.prefix)
-  ) {
+  // canonicalPath throws on an unresolvable path; the push already landed,
+  // so that keeps the state (reclaimed by age) instead of failing the run.
+  let ours: boolean;
+  try {
+    ours =
+      existing === undefined ||
+      (canonicalPath(existing.repoRoot) === canonicalPath(options.repoRoot) &&
+        canonicalPath(existing.scratch) === canonicalPath(options.scratchDir) &&
+        existing.prefix === options.prefix);
+  } catch {
     return;
   }
+  if (!ours) return;
   try {
     fs.rmSync(landStateDir(options, run), { recursive: true, force: true });
   } catch {
