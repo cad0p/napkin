@@ -1,0 +1,123 @@
+# BEIR retrieval benchmark for the search eval harness (#141, #96 step 1).
+#
+# Why this is workflow_dispatch only: it downloads SciFact and NFCorpus
+# (~5 MB, CC-BY-SA-4.0) from the BEIR mirrors. The push/PR path (ci.yml) must
+# stay offline and reproducible, so it runs the fixture-vault signal modes
+# instead; these numbers are the external sanity band that a private vault
+# cannot give (BM25 reference: SciFact nDCG@10 ~0.66, NFCorpus ~0.32).
+#
+# Data is fetched at run time and never vendored: BEIR's own README disclaims
+# upstream provenance, and two of the five datasets it recommends come from
+# non-commercial sources. Nothing here stores corpus text as an artifact, only
+# the scores.
+#
+# The `datasets` input is turned into a download URL and a vault path, so it
+# is checked against an allowlist before use, and each archive is verified
+# against a pinned sha256: the mirror is not content-addressed, and a benchmark
+# number is only worth recording if the corpus it came from is the one the
+# pin names.
+name: Search eval — BEIR
+
+on:
+  workflow_dispatch:
+    inputs:
+      datasets:
+        description: Comma-separated BEIR datasets to score
+        required: false
+        default: scifact,nfcorpus
+      node-version:
+        description: Node version (engine floor is 22.13; FTS5 needs 22.16 from step 2)
+        required: false
+        default: "22.13"
+
+permissions:
+  contents: read
+
+jobs:
+  beir:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      DATASETS: ${{ inputs.datasets }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      - name: Download BEIR datasets
+        run: |
+          set -euo pipefail
+          # Same list as BEIR_DATASETS in scripts/search-eval/beir.ts (the
+          # converter refuses anything else, so the two must agree).
+          allowed="arguana bioasq climate-fever dbpedia-entity fever fiqa
+            hotpotqa nfcorpus nq quora robust04 scidocs scifact signal1m
+            trec-covid trec-news webis-touche2020"
+          allowed="$(echo $allowed)"
+          # Pinned archive digests: add a name above only together with its
+          # sha256 here, and re-record the numbers it feeds.
+          sha_for() {
+            case "$1" in
+              scifact) echo 536e14446a0ba56ed1398ab1055f39fe852686ecad24a6306c80c490fa8e0165 ;;
+              nfcorpus) echo efe5be03f8c5b86a5870102d0599d227c8c6e2484328e68c6522560385671b0b ;;
+              *) return 1 ;;
+            esac
+          }
+          mkdir -p "$RUNNER_TEMP/beir"
+          for name in ${DATASETS//,/ }; do
+            case " $allowed " in
+              *" $name "*) ;;
+              *) echo "::error::dataset '$name' is not allowlisted"; exit 1 ;;
+            esac
+            if ! sha="$(sha_for "$name")"; then
+              echo "::error::no pinned sha256 for '$name'"
+              exit 1
+            fi
+            echo "fetching $name"
+            curl -fsSL --proto '=https' --retry 3 --retry-delay 2 \
+              -o "$RUNNER_TEMP/beir/$name.zip" \
+              "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/$name.zip"
+            echo "$sha  $RUNNER_TEMP/beir/$name.zip" | sha256sum -c -
+            unzip -q -o "$RUNNER_TEMP/beir/$name.zip" -d "$RUNNER_TEMP/beir"
+            test -f "$RUNNER_TEMP/beir/$name/corpus.jsonl"
+          done
+          du -sh "$RUNNER_TEMP/beir"
+
+      - name: Score
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          {
+            echo "## BEIR retrieval — napkin search"
+            echo
+            echo "node $(node --version) at $(git rev-parse --short HEAD)"
+            echo
+            echo "| dataset | nDCG@10 | R@100 | MRR@10 | empty | p50 ms |"
+            echo "| --- | ---: | ---: | ---: | ---: | ---: |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for name in ${DATASETS//,/ }; do
+            pnpm eval:search --beir "$RUNNER_TEMP/beir/$name" \
+              --beir-vault "$RUNNER_TEMP/vault-$name" \
+              --json "$RUNNER_TEMP/out/$name.json" \
+              | tee "$RUNNER_TEMP/out/$name.md"
+            node -e '
+              const fs = require("fs");
+              const report = JSON.parse(fs.readFileSync(process.argv[1], "utf8")).report;
+              const m = report.metrics;
+              const line = `| ${report.dataset} | ${m.ndcgAt10.toFixed(4)} | ${m.recallAt100.toFixed(4)} | ${m.mrrAt10.toFixed(4)} | ${report.emptyResults} | ${report.latencyMs.p50.toFixed(1)} |`;
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, line + "\n");
+            ' "$RUNNER_TEMP/out/$name.json"
+          done
+
+      - name: Upload scores
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: search-eval-beir
+          path: ${{ runner.temp }}/out
+          if-no-files-found: warn
