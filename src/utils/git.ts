@@ -11,6 +11,25 @@ import { spawnSync } from "node:child_process";
 /** The stdout cap, named so a blob's overrun is diagnosable. */
 const MAX_BUFFER = 64 * 1024 * 1024;
 
+/**
+ * The oldest git land can read a path through its filters with:
+ * `cat-file --filters` appears in the 2.11 documentation (v2.10.0's
+ * git-cat-file.txt has no such option, v2.11.0's does), and
+ * `hash-object --path` is older. Below it an unfiltered path is still read
+ * byte-for-byte and a filtered one is refused, never read raw.
+ */
+export const FILTERED_GIT_FLOOR = "2.11";
+
+/**
+ * The oldest git whose attributes can come from a tree instead of the
+ * checkout: `git --attr-source=<tree>` shipped in 2.41 ("a new way to have
+ * any command read attributes not from the working tree but from the given
+ * tree object", Documentation/RelNotes/2.41.0.txt; the equivalent
+ * GIT_ATTR_SOURCE variable is in git(1) from 2.41). Below it, land refuses a
+ * base whose .gitattributes differ from the checkout's.
+ */
+export const ATTR_SOURCE_GIT_FLOOR = "2.41";
+
 export interface GitResult {
   status: number;
   stdout: Buffer;
@@ -74,6 +93,74 @@ export function gitOrThrow(
   const result = git(args, options);
   if (result.status !== 0) throw new GitError(args, result);
   return result;
+}
+
+export interface GitVersion {
+  major: number;
+  minor: number;
+  /** `MAJOR.MINOR`, or the raw line when it cannot be parsed. */
+  text: string;
+}
+
+let probedVersion: GitVersion | undefined;
+
+function parseVersion(raw: string): GitVersion {
+  const match = /(\d+)\.(\d+)/.exec(raw);
+  return {
+    major: match === null ? 0 : Number.parseInt(match[1], 10),
+    minor: match === null ? 0 : Number.parseInt(match[2], 10),
+    text: match === null ? raw.trim() || "unknown" : `${match[1]}.${match[2]}`,
+  };
+}
+
+/**
+ * The git binary's version, probed once per process: it does not change
+ * under a run, and land asks more than once (the filter floor, the
+ * attribute source, and every refusal message).
+ */
+export function gitVersion(cwd: string): GitVersion {
+  if (probedVersion !== undefined) return probedVersion;
+  probedVersion = parseVersion(
+    git(["version"], { cwd }).stdout.toString("utf-8"),
+  );
+  return probedVersion;
+}
+
+/**
+ * Test seam: pretend the git binary is this version, so the floors this
+ * host's git is far above (2.11, 2.41) are exercised. Call with undefined to
+ * probe again.
+ */
+export function setGitVersionForTest(version: string | undefined): void {
+  probedVersion = version === undefined ? undefined : parseVersion(version);
+}
+
+function atLeast(version: GitVersion, floor: string): boolean {
+  const [major, minor] = floor
+    .split(".")
+    .map((part) => Number.parseInt(part, 10));
+  return (
+    version.major > major || (version.major === major && version.minor >= minor)
+  );
+}
+
+/** True when `cat-file --filters` and `hash-object --path` exist. */
+export function filtersAvailable(cwd: string): boolean {
+  return atLeast(gitVersion(cwd), FILTERED_GIT_FLOOR);
+}
+
+/** True when attributes can be read from a tree (GIT_ATTR_SOURCE). */
+export function attrSourceAvailable(cwd: string): boolean {
+  return atLeast(gitVersion(cwd), ATTR_SOURCE_GIT_FLOOR);
+}
+
+/** The GIT_ATTR_SOURCE env for a rev, when this git supports it. */
+function attrEnv(
+  cwd: string,
+  source: string | undefined,
+): NodeJS.ProcessEnv | undefined {
+  if (source === undefined || !attrSourceAvailable(cwd)) return undefined;
+  return { GIT_ATTR_SOURCE: source };
 }
 
 /** The repository that contains `dir`: its worktree root and the prefix. */
@@ -172,25 +259,240 @@ export function readTree(cwd: string, treeish: string): Map<string, TreeEntry> {
   return entries;
 }
 
-/**
- * Read a blob the way the worktree would hold it: smudged and text-converted
- * through the path's git attributes. Undefined when the path is missing, or
- * when a filter cannot produce the content — git-lfs with a missing object
- * makes the command exit non-zero, which is how land refuses a path instead
- * of merging or writing pointer text. (git falls back to the raw bytes and
- * exits 0 when an external filter merely exits non-zero, so this catches the
- * filter-process failure git-lfs reports, not every broken filter.)
- */
+/** Read a blob's bytes verbatim; undefined when the path is missing. */
 export function readBlob(
   cwd: string,
   treeish: string,
   path: string,
 ): Buffer | undefined {
-  const result = git(["cat-file", "--filters", `${treeish}:${path}`], {
-    cwd,
-  });
+  const result = git(["cat-file", "blob", `${treeish}:${path}`], { cwd });
   if (result.status !== 0) return undefined;
   return result.stdout;
+}
+
+/** What one path's attributes say about its bytes. */
+export interface PathAttributes {
+  /** The `filter` driver name, or git's "set"/"unset"/"unspecified". */
+  filter?: string;
+  /** The `text` attribute: "auto", "set", "unset" or a value. */
+  text?: string;
+  /** The `eol` attribute: "lf", "crlf" or a value. */
+  eol?: string;
+}
+
+/**
+ * True when git converts or filters this path's bytes at all. A path with no
+ * such attribute is read and hashed byte-for-byte, exactly as before #139:
+ * no filter process, no end-of-line conversion, no extra spawn.
+ */
+export function usesFilters(attributes: PathAttributes | undefined): boolean {
+  if (attributes === undefined) return false;
+  return [attributes.filter, attributes.text, attributes.eol].some(
+    (value) => value !== undefined && value !== "unspecified",
+  );
+}
+
+/** The filter driver the path names, when it names one. */
+export function filterName(
+  attributes: PathAttributes | undefined,
+): string | undefined {
+  const value = attributes?.filter;
+  if (value === undefined || value === "unspecified" || value === "unset") {
+    return undefined;
+  }
+  return value;
+}
+
+/**
+ * Read `filter`, `text` and `eol` for many paths in one git call. One batch
+ * per land (per tree) keeps a vault with thousands of carried paths at a
+ * constant number of spawns.
+ *
+ * With `source` the .gitattributes of that commit or tree is read (git
+ * 2.41+); without it git reads the checkout's, which is what `git add` uses.
+ */
+export function readAttributes(
+  cwd: string,
+  paths: readonly string[],
+  options: { source?: string } = {},
+): Map<string, PathAttributes> {
+  const unique = [...new Set(paths)];
+  const attributes = new Map<string, PathAttributes>();
+  if (unique.length === 0) return attributes;
+  if (options.source !== undefined && !attrSourceAvailable(cwd)) {
+    throw new Error(
+      `git ${gitVersion(cwd).text} cannot read attributes from ${options.source.slice(0, 12)} (git ${ATTR_SOURCE_GIT_FLOOR} or newer is needed)`,
+    );
+  }
+  const args = ["check-attr", "--stdin", "-z"];
+  if (options.source !== undefined) args.push(`--source=${options.source}`);
+  args.push("filter", "text", "eol");
+  const result = gitOrThrow(args, {
+    cwd,
+    input: unique.map((repoPath) => `${repoPath}\0`).join(""),
+  });
+  // -z output is a flat <path> NUL <attribute> NUL <value> NUL stream.
+  const fields = result.stdout.toString("utf-8").split("\0");
+  for (let index = 0; index + 2 < fields.length; index += 3) {
+    const repoPath = fields[index];
+    if (repoPath.length === 0) continue;
+    const attribute = fields[index + 1];
+    const value = fields[index + 2];
+    if (value === "unspecified") continue;
+    let entry = attributes.get(repoPath);
+    if (entry === undefined) {
+      entry = {};
+      attributes.set(repoPath, entry);
+    }
+    if (attribute === "filter" || attribute === "text" || attribute === "eol") {
+      entry[attribute] = value;
+    }
+  }
+  return attributes;
+}
+
+/**
+ * git's own report of a filter that did not run. With
+ * `filter.<name>.required` unset git falls back to the RAW bytes and exits
+ * 0, so the status alone would read a pointer as if it were the note (and
+ * `hash-object` would store raw bytes). The message is the signal, and it is
+ * cheaper and truer than a second spawn: an identity clean filter is not a
+ * failure, while a raw-hash comparison would call it one.
+ */
+export function filterFailure(stderr: string): string | undefined {
+  const patterns = [
+    /external filter '.*' failed/i,
+    /could not read greeting from subprocess/i,
+    /initialization for subprocess '.*' failed/i,
+    /(?:clean|smudge) filter '?.*'? failed/i,
+    /filter-process: .* failed/i,
+  ];
+  const line = stderr
+    .split("\n")
+    .map((entry) => entry.trim())
+    .find((entry) => patterns.some((pattern) => pattern.test(entry)));
+  return line;
+}
+
+/** A filtered read: the worktree form, an absent path, or a real refusal. */
+export type FilteredRead =
+  | { kind: "content"; content: Buffer }
+  | { kind: "missing" }
+  | { kind: "filter-failed"; detail: string }
+  | { kind: "unsupported"; detail: string };
+
+/**
+ * Read a blob the way the worktree would hold it: smudged and text-converted
+ * through the path's attributes. `attrSource` names the commit or tree whose
+ * .gitattributes apply (git 2.41+); without it git reads the checkout's.
+ *
+ * Every non-content outcome is explicit: a path a filter cannot produce
+ * (git-lfs with a missing object) is refused by the caller as
+ * `filter-failed` instead of being merged, replayed or written as pointer
+ * text, and a git too old for `--filters` is named as such rather than
+ * blamed on the filter.
+ */
+export function readBlobThroughFilters(
+  cwd: string,
+  treeish: string,
+  path: string,
+  options: { attrSource?: string } = {},
+): FilteredRead {
+  const version = gitVersion(cwd);
+  if (!filtersAvailable(cwd)) {
+    return {
+      kind: "unsupported",
+      detail: `git ${version.text} has no cat-file --filters; git ${FILTERED_GIT_FLOOR} or newer is needed to read ${path} through its filters`,
+    };
+  }
+  let result: GitResult;
+  try {
+    result = git(["cat-file", "--filters", `${treeish}:${path}`], {
+      cwd,
+      env: attrEnv(cwd, options.attrSource),
+    });
+  } catch (error) {
+    // A smudged blob over the stdout cap is refused, never half-read.
+    return { kind: "filter-failed", detail: (error as Error).message };
+  }
+  const stderr = result.stderr.trim();
+  if (/unknown (?:option|switch)/i.test(stderr)) {
+    return {
+      kind: "unsupported",
+      detail: `git ${version.text} does not support cat-file --filters (git ${FILTERED_GIT_FLOOR} or newer): ${stderr}`,
+    };
+  }
+  // Checked before the status: a required=false filter that failed exits 0
+  // with the raw bytes, and appending them would corrupt the path.
+  const failed = filterFailure(stderr);
+  if (failed !== undefined) return { kind: "filter-failed", detail: failed };
+  if (result.status !== 0) {
+    if (/does not exist|exists on disk, but not in/i.test(stderr)) {
+      return { kind: "missing" };
+    }
+    return {
+      kind: "filter-failed",
+      detail: stderr || `git cat-file --filters exited ${result.status}`,
+    };
+  }
+  return { kind: "content", content: result.stdout };
+}
+
+/** A path's clean blob id, or why it could not be produced. */
+export type CleanId =
+  | { kind: "id"; id: string }
+  | { kind: "failed"; detail: string };
+
+/**
+ * The blob id `git add` would store for these bytes, without writing the
+ * object: the clean filter and text conversion run, and a filter that fell
+ * back to the raw bytes is reported as a failure (see `filterFailure`).
+ */
+export function cleanBlobId(
+  cwd: string,
+  content: Buffer,
+  repoPath: string,
+  options: { attrSource?: string } = {},
+): CleanId {
+  const result = git(["hash-object", `--path=${repoPath}`, "--stdin"], {
+    cwd,
+    input: content,
+    env: attrEnv(cwd, options.attrSource),
+  });
+  const failed = filterFailure(result.stderr);
+  if (failed !== undefined) return { kind: "failed", detail: failed };
+  if (result.status !== 0) {
+    return {
+      kind: "failed",
+      detail: result.stderr.trim() || `git hash-object exited ${result.status}`,
+    };
+  }
+  return { kind: "id", id: result.stdout.toString("utf-8").trim() };
+}
+
+/**
+ * The blob id git would store for a file already on disk (the worktree's
+ * clean form), without writing the object and without reading the smudged
+ * blob into memory: git reads the file itself.
+ */
+export function cleanFileId(
+  cwd: string,
+  repoPath: string,
+  options: { attrSource?: string } = {},
+): CleanId {
+  const result = git(["hash-object", `--path=${repoPath}`, "--", repoPath], {
+    cwd,
+    env: attrEnv(cwd, options.attrSource),
+  });
+  const failed = filterFailure(result.stderr);
+  if (failed !== undefined) return { kind: "failed", detail: failed };
+  if (result.status !== 0) {
+    return {
+      kind: "failed",
+      detail: result.stderr.trim() || `git hash-object exited ${result.status}`,
+    };
+  }
+  return { kind: "id", id: result.stdout.toString("utf-8").trim() };
 }
 
 /** The commit HEAD points at, or undefined on an unborn branch. */
@@ -205,25 +507,40 @@ export function revListCount(cwd: string, range: string): number {
   return Number.parseInt(result.stdout.toString().trim(), 10) || 0;
 }
 
+/** A written blob: its id, and git's stderr for the filter check. */
+export interface HashedObject {
+  sha: string;
+  stderr: string;
+}
+
 /**
- * Write bytes to the object database and return the blob sha, as `git add`
- * would store them: `--path` applies the path's git attributes, so a clean
- * filter (git-lfs) and the text/eol conversion run. Without it the worktree
- * bytes are stored raw.
+ * Write bytes to the object database as `git add` would store them:
+ * `--path` applies the path's attributes, so a clean filter (git-lfs) and
+ * the text/eol conversion run. `attrSource` names the commit or tree whose
+ * .gitattributes apply (git 2.41+). Without it the worktree bytes are raw.
+ *
+ * The stderr is returned even on success: a required=false filter that
+ * failed leaves git exiting 0 with the raw bytes, and the caller must refuse
+ * that blob (see `filterFailure`).
  */
 export function hashObject(
   cwd: string,
   content: Buffer,
   repoPath: string,
-): string {
+  options: { attrSource?: string } = {},
+): HashedObject {
   const result = gitOrThrow(
     ["hash-object", "-w", `--path=${repoPath}`, "--stdin"],
     {
       cwd,
       input: content,
+      env: attrEnv(cwd, options.attrSource),
     },
   );
-  return result.stdout.toString().trim();
+  return {
+    sha: result.stdout.toString().trim(),
+    stderr: result.stderr.trim(),
+  };
 }
 
 /** Point a temporary index at a tree. */

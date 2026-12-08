@@ -4,6 +4,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import { land } from "../commands/land.js";
+import { setGitVersionForTest } from "../utils/git.js";
+
+// Land spawns git itself, so the developer's global config (a machine-wide
+// git-lfs driver, say) must not reach it: the helper below and the code
+// under test then read the same config.
+process.env.GIT_CONFIG_GLOBAL = "/dev/null";
+process.env.GIT_CONFIG_SYSTEM = "/dev/null";
+
 import {
   ABANDONED_STATE_AGE_MS,
   continueOptions,
@@ -1409,6 +1417,236 @@ describe("a path under a clean filter (#139)", () => {
       expect(read(w.checkout, "assets/d.md")).toBe("# D\nbody, local\n");
     },
   );
+
+  test("a base that adds a clean filter is applied to the carried bytes", () => {
+    const w = world();
+    // The driver exists in this checkout; only the base commit adds the
+    // attribute, and this checkout has not fetched it.
+    git(w.checkout, "config", "filter.wrap.clean", "sed 's/^/clean:/'");
+    git(w.checkout, "config", "filter.wrap.smudge", "sed 's/^clean://'");
+    git(w.checkout, "config", "filter.wrap.required", "true");
+    write(w.checkout, "wrapped/n.md", "# N\nbody\n");
+    pushFrom(w, w.checkout, "a plain note");
+    const other = session(w, "session-filter");
+    git(other, "config", "filter.wrap.clean", "sed 's/^/clean:/'");
+    git(other, "config", "filter.wrap.smudge", "sed 's/^clean://'");
+    git(other, "config", "filter.wrap.required", "true");
+    fs.writeFileSync(
+      path.join(other, ".gitattributes"),
+      "wrapped/** filter=wrap\n",
+    );
+    pushFrom(w, other, "origin adds the filter");
+    write(w.checkout, "wrapped/n.md", "# N\nbody, local\n");
+    writeOps(w, { version: 1, ops: [] });
+    const result = landIt(w);
+    expect(result.status).toBe("landed");
+    expect(result.checkout.state).toBe("fast-forwarded");
+    // Stored through the filter the base declares, not raw.
+    expect(show(w.origin as string, "main", "wrapped/n.md")).toBe(
+      "clean:# N\nclean:body, local",
+    );
+    // The checkout holds the note, never the cleaned bytes, and is clean.
+    expect(read(w.checkout, "wrapped/n.md")).toBe("# N\nbody, local\n");
+    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+    // Nothing is left to carry: the worktree's clean form is the landed blob.
+    expect(landIt(w).status).toBe("nothing-to-land");
+  });
+
+  test("a base that adds text=auto eol=lf stores LF, never CRLF", () => {
+    const w = world();
+    write(w.checkout, "crlf/a.md", "# A\r\n\r\nbody\r\n");
+    pushFrom(w, w.checkout, "a CRLF note, no attributes yet");
+    const other = session(w, "session-eol");
+    fs.writeFileSync(
+      path.join(other, ".gitattributes"),
+      "* text=auto eol=lf\n",
+    );
+    pushFrom(w, other, "origin turns on text=auto");
+    write(w.checkout, "crlf/a.md", "# A\r\n\r\nbody, local\r\n");
+    writeOps(w, { version: 1, ops: [] });
+    const result = landIt(w);
+    expect(result.status).toBe("landed");
+    expect(result.checkout.state).toBe("fast-forwarded");
+    const landed = show(w.origin as string, "main", "crlf/a.md");
+    expect(landed).toBe("# A\n\nbody, local");
+    expect(landed).not.toContain("\r");
+    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+    expect(landIt(w).status).toBe("nothing-to-land");
+  });
+
+  test("a filtered path is synced by clean id, never by smudging the landed blob", () => {
+    const w = world();
+    const log = path.join(w.root, "smudge.log");
+    git(w.checkout, "config", "filter.wrap.clean", "sed 's/^/clean:/'");
+    git(
+      w.checkout,
+      "config",
+      "filter.wrap.smudge",
+      `sh -c 'echo smudge >> ${log}; cat'`,
+    );
+    git(w.checkout, "config", "filter.wrap.required", "true");
+    fs.writeFileSync(
+      path.join(w.checkout, ".gitattributes"),
+      "wrapped/** filter=wrap\n",
+    );
+    pushFrom(w, w.checkout, "filter attributes");
+    write(w.checkout, "wrapped/a.md", "# A\n\nbody\n");
+    writeOps(w, { version: 1, ops: [] });
+    const result = landIt(w);
+    expect(result.status).toBe("landed");
+    expect(result.checkout.state).toBe("fast-forwarded");
+    expect(show(w.origin as string, "main", "wrapped/a.md")).toBe(
+      "clean:# A\nclean:\nclean:body",
+    );
+    expect(read(w.checkout, "wrapped/a.md")).toBe("# A\n\nbody\n");
+    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+    // The landed blob was never read back through its smudge: the sync
+    // compared clean blob ids, so no smudge ran at all. A blob over the
+    // 64 MiB spawn cap would otherwise fail the sync after the push landed.
+    const smudges = fs.existsSync(log) ? fs.readFileSync(log, "utf-8") : "";
+    expect(smudges).toBe("");
+  });
+
+  test("a filter that cannot run is refused, never stored raw", () => {
+    const w = world();
+    git(
+      w.checkout,
+      "config",
+      "filter.lfs.clean",
+      "/nonexistent/git-lfs clean -- %f",
+    );
+    git(
+      w.checkout,
+      "config",
+      "filter.lfs.smudge",
+      "/nonexistent/git-lfs smudge -- %f",
+    );
+    // required=false makes git fall back to the raw bytes and exit 0.
+    git(w.checkout, "config", "filter.lfs.required", "false");
+    fs.writeFileSync(
+      path.join(w.checkout, ".gitattributes"),
+      "assets/** filter=lfs\n",
+    );
+    pushFrom(w, w.checkout, "a filter that cannot run");
+    const before = branchHead(w.origin as string, "main");
+    write(w.checkout, "assets/new.md", "# New\nbody\n");
+    writeOps(w, { version: 1, ops: [] });
+    let blocked: LandConflictError | undefined;
+    try {
+      landIt(w);
+    } catch (e) {
+      blocked = e as LandConflictError;
+    }
+    expect(blocked?.conflicts.map((conflict) => conflict.path)).toEqual([
+      "assets/new.md",
+    ]);
+    expect(blocked?.conflicts[0]?.reason).toBe("filter-failed");
+    expect(blocked?.conflicts[0]?.detail).toContain("lfs");
+    // The raw bytes never reached origin, and the checkout keeps them.
+    expect(branchHead(w.origin as string, "main")).toBe(before);
+    expect(
+      run(w.origin as string, ["cat-file", "-e", "main:assets/new.md"]).status,
+    ).not.toBe(0);
+    expect(read(w.checkout, "assets/new.md")).toBe("# New\nbody\n");
+  });
+
+  test("a filter the base adds is refused when its clean cannot run", () => {
+    const w = world();
+    write(w.checkout, "wrapped/n.md", "# N\nbody\n");
+    pushFrom(w, w.checkout, "a plain note");
+    const other = session(w, "session-broken");
+    // The smudge is an identity, so the read succeeds; the clean is missing
+    // and not required, so git would store the raw bytes and exit 0.
+    git(other, "config", "filter.wrap.clean", "/nonexistent/cleaner -- %f");
+    git(other, "config", "filter.wrap.smudge", "cat");
+    git(other, "config", "filter.wrap.required", "false");
+    fs.writeFileSync(
+      path.join(other, ".gitattributes"),
+      "wrapped/** filter=wrap\n",
+    );
+    pushFrom(w, other, "origin adds a filter that cannot clean");
+    git(
+      w.checkout,
+      "config",
+      "filter.wrap.clean",
+      "/nonexistent/cleaner -- %f",
+    );
+    git(w.checkout, "config", "filter.wrap.smudge", "cat");
+    git(w.checkout, "config", "filter.wrap.required", "false");
+    const before = branchHead(w.origin as string, "main");
+    write(w.checkout, "wrapped/n.md", "# N\nbody, local\n");
+    writeOps(w, { version: 1, ops: [] });
+    let blocked: LandConflictError | undefined;
+    try {
+      landIt(w);
+    } catch (e) {
+      blocked = e as LandConflictError;
+    }
+    expect(blocked?.conflicts.map((conflict) => conflict.path)).toEqual([
+      "wrapped/n.md",
+    ]);
+    expect(blocked?.conflicts[0]?.reason).toBe("filter-failed");
+    expect(blocked?.conflicts[0]?.detail).toContain("cleaner");
+    // No raw blob reached origin.
+    expect(branchHead(w.origin as string, "main")).toBe(before);
+    expect(read(w.checkout, "wrapped/n.md")).toBe("# N\nbody, local\n");
+  });
+
+  describe("the git floor (#139)", () => {
+    afterEach(() => setGitVersionForTest(undefined));
+
+    test("a git without cat-file --filters refuses a filtered path, naming the version", () => {
+      const w = world();
+      wrap(w.checkout);
+      pushFrom(w, w.checkout, "filter attributes");
+      write(w.checkout, "wrapped/a.md", "# A\n\nbody\n");
+      writeOps(w, { version: 1, ops: [] });
+      setGitVersionForTest("2.10.0");
+      let blocked: LandConflictError | undefined;
+      try {
+        landIt(w);
+      } catch (e) {
+        blocked = e as LandConflictError;
+      }
+      expect(blocked?.conflicts.map((conflict) => conflict.path)).toEqual([
+        "wrapped/a.md",
+      ]);
+      expect(blocked?.conflicts[0]?.reason).toBe("filter-failed");
+      expect(blocked?.conflicts[0]?.detail).toContain("2.10");
+      expect(blocked?.conflicts[0]?.detail).toContain("2.11");
+      expect(read(w.checkout, "wrapped/a.md")).toBe("# A\n\nbody\n");
+    });
+
+    test("a git without cat-file --filters still lands an unfiltered path byte for byte", () => {
+      const w = world();
+      write(w.checkout, "notes/mine.md", "# Mine\nbody\n");
+      writeOps(w, { version: 1, ops: [] });
+      setGitVersionForTest("2.10.0");
+      const result = landIt(w);
+      expect(result.status).toBe("landed");
+      expect(result.checkout.state).toBe("fast-forwarded");
+      expect(show(w.origin as string, "main", "notes/mine.md")).toBe(
+        "# Mine\nbody",
+      );
+      expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+    });
+
+    test("a git below the attribute floor refuses a base that changes .gitattributes", () => {
+      const w = world();
+      write(w.checkout, "wrapped/n.md", "# N\nbody\n");
+      pushFrom(w, w.checkout, "a plain note");
+      const other = session(w, "session-eol-floor");
+      fs.writeFileSync(
+        path.join(other, ".gitattributes"),
+        "wrapped/** text eol=lf\n",
+      );
+      pushFrom(w, other, "origin adds an attribute");
+      writeOps(w, { version: 1, ops: [] });
+      setGitVersionForTest("2.40.0");
+      expect(() => landIt(w)).toThrow(/2\.40/);
+      expect(() => landIt(w)).toThrow(/fast-forward/);
+    });
+  });
 });
 
 describe("the CLI", () => {

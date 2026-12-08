@@ -3,10 +3,20 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+  attrSourceAvailable,
+  cleanBlobId,
+  FILTERED_GIT_FLOOR,
+  filterName,
+  filtersAvailable,
+  gitVersion,
   mergeFile,
+  type PathAttributes,
+  readAttributes,
   readBlob,
+  readBlobThroughFilters,
   statusEntries,
   type TreeEntry,
+  usesFilters,
 } from "../utils/git.js";
 import { isTextNote } from "./ops.js";
 
@@ -38,6 +48,8 @@ export interface CarriedFile {
   mode: string;
   /** The worktree bytes the plan merged against (never the vault's files). */
   source: Buffer;
+  /** The path's worktree attributes: which filter its bytes go through. */
+  attributes?: PathAttributes;
 }
 
 export interface SkippedFile {
@@ -156,14 +168,72 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
     conflicts.push(conflict);
   };
   const entries = statusEntries(options.root);
+  const statusPaths = entries.map((entry) => entry.path);
+  // One attribute batch per tree, never one spawn per file (#139 NIT): the
+  // checkout's attributes decide how HEAD's blobs and the worktree's bytes
+  // are compared and how the carried bytes are stored; the base tree's
+  // decide how the origin side is read, so a pointer is smudged with the
+  // attributes that declared it, not the checkout's stale ones (#139 MED).
+  const worktreeAttributes = readAttributes(options.root, statusPaths);
+  const headAttributes =
+    options.baseCommit === options.checkoutHead &&
+    !statusPaths.some(
+      (repoPath) => path.basename(repoPath) === ".gitattributes",
+    )
+      ? worktreeAttributes
+      : readAttributes(options.root, statusPaths, {
+          source: options.checkoutHead,
+        });
+  const baseAttributes =
+    options.baseCommit === options.checkoutHead
+      ? headAttributes
+      : attrSourceAvailable(options.root)
+        ? readAttributes(options.root, statusPaths, {
+            source: options.baseCommit,
+          })
+        : worktreeAttributes;
+
+  /**
+   * Read one side of a path: byte-for-byte without attributes, through the
+   * filters and text conversion with them. A filter outcome is never folded
+   * into "absent": a pointer merged as note text, or the worktree's bytes
+   * carried over a pointer, is the #139 corruption.
+   */
+  const readSide = (
+    treeish: string,
+    repoPath: string,
+    attributes: PathAttributes | undefined,
+  ):
+    | { kind: "content"; content: Buffer }
+    | { kind: "missing" }
+    | { kind: "failed"; detail: string } => {
+    if (!usesFilters(attributes)) {
+      const content = readBlob(options.root, treeish, repoPath);
+      return content === undefined
+        ? { kind: "missing" }
+        : { kind: "content", content };
+    }
+    const read = readBlobThroughFilters(options.root, treeish, repoPath, {
+      attrSource: treeish,
+    });
+    if (read.kind === "content" || read.kind === "missing") return read;
+    return { kind: "failed", detail: read.detail };
+  };
+
   // A worktree rename shows as a deletion plus an untracked copy. The
   // deletion never leaves, so carrying the copy would duplicate the note:
   // the same bytes as a path this status deletes stay local.
   const deleted: Array<{ path: string; content: Buffer }> = [];
   for (const entry of entries) {
     if (!entry.code.includes("D") || entry.code.startsWith("R")) continue;
-    const content = readBlob(options.root, options.checkoutHead, entry.path);
-    if (content !== undefined) deleted.push({ path: entry.path, content });
+    const content = readSide(
+      options.checkoutHead,
+      entry.path,
+      headAttributes.get(entry.path),
+    );
+    if (content.kind === "content") {
+      deleted.push({ path: entry.path, content: content.content });
+    }
   }
   for (const entry of entries) {
     const code = entry.code;
@@ -201,13 +271,59 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
       continue;
     }
     const mode = stat.mode & 0o111 ? "100755" : "100644";
+    // Read once: every side below compares or reports these bytes, and a
+    // file that cannot be read is skipped here, before any filter spawn.
+    let working: Buffer;
+    try {
+      working = fs.readFileSync(absolute);
+    } catch {
+      skipped.push({ path: entry.path, reason: "unreadable" });
+      continue;
+    }
     const override = options.overrides?.get(entry.path);
     const oursEntry = options.baseTree.get(entry.path);
-    const ours =
+    const oursRead =
       oursEntry === undefined
         ? undefined
-        : readBlob(options.root, options.baseCommit, entry.path);
-    const base = readBlob(options.root, options.checkoutHead, entry.path);
+        : readSide(
+            options.baseCommit,
+            entry.path,
+            baseAttributes.get(entry.path),
+          );
+    const baseRead = readSide(
+      options.checkoutHead,
+      entry.path,
+      headAttributes.get(entry.path),
+    );
+    const ours = oursRead?.kind === "content" ? oursRead.content : undefined;
+    const base = baseRead.kind === "content" ? baseRead.content : undefined;
+    // A git-side read the path's filters could not produce (git-lfs with a
+    // missing object, or a git too old for --filters) is not an absent side:
+    // treating it as one merges the pointer with the note, or carries the
+    // worktree bytes over a newer origin blob. Refuse the path instead.
+    const unreadable =
+      oursRead?.kind === "failed"
+        ? oursRead.detail
+        : baseRead.kind === "failed"
+          ? baseRead.detail
+          : undefined;
+    if (unreadable !== undefined) {
+      conflicted({
+        path: entry.path,
+        base: base ?? Buffer.alloc(0),
+        ours: ours ?? Buffer.alloc(0),
+        theirs: working,
+        hunks: [
+          `${entry.path} cannot be read through its git filters at ${options.baseCommit.slice(0, 12)}: ${unreadable}`,
+          "a missing git-lfs object is the usual cause; the checkout's copy is left untouched",
+          "restore it (git lfs pull), then land again; a --continue needs a <path>.resolved with the note's bytes",
+        ].join("\n"),
+        reason: "filter-failed",
+        oursSha: oursEntry?.sha,
+        theirsSha: contentSha(working),
+      });
+      continue;
+    }
     if (override !== undefined) {
       // A --continue resolution is final, but only for the base it was
       // written against and the worktree side it saw. A path origin or the
@@ -269,39 +385,13 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
         // The worktree bytes the resolution replaces: the sync writes only
         // if the file still holds these.
         source: disk ?? override.content,
+        attributes: worktreeAttributes.get(entry.path),
       });
       resolved.push(entry.path);
       continue;
     }
     if (tooRecent(absolute, options.skipRecentSeconds, now)) {
       skipped.push({ path: entry.path, reason: "modified too recently" });
-      continue;
-    }
-    let working: Buffer;
-    try {
-      working = fs.readFileSync(absolute);
-    } catch {
-      skipped.push({ path: entry.path, reason: "unreadable" });
-      continue;
-    }
-    // A git-side read the path's filters could not produce (git-lfs with a
-    // missing object) is not an absent side: treating it as one merges the
-    // pointer with the note, or carries the worktree bytes over a newer
-    // origin blob. Refuse the path instead (#139).
-    if (oursEntry !== undefined && ours === undefined) {
-      conflicted({
-        path: entry.path,
-        base: Buffer.alloc(0),
-        ours: Buffer.alloc(0),
-        theirs: working,
-        hunks: [
-          `${entry.path} cannot be read through its git filters at ${options.baseCommit.slice(0, 12)} (a missing git-lfs object is the usual cause)`,
-          "restore it (git lfs pull), then land again; the checkout's copy is left untouched",
-        ].join("\n"),
-        reason: "filter-failed",
-        oursSha: oursEntry.sha,
-        theirsSha: contentSha(working),
-      });
       continue;
     }
     if (deleted.some((gone) => gone.content.equals(working))) {
@@ -325,6 +415,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
           content: working,
           mode,
           source: working,
+          attributes: worktreeAttributes.get(entry.path),
         });
         continue;
       }
@@ -367,6 +458,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
         content: working,
         mode,
         source: working,
+        attributes: worktreeAttributes.get(entry.path),
       });
       continue;
     }
@@ -394,6 +486,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
         content: Buffer.from(merged.text),
         mode,
         source: working,
+        attributes: worktreeAttributes.get(entry.path),
       });
       continue;
     }
@@ -408,7 +501,125 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
       theirsSha: contentSha(working),
     });
   }
-  return { carried, skipped, conflicts, resolved };
+  return refuseUncleanable({
+    root: options.root,
+    baseTree: options.baseTree,
+    baseCommit: options.baseCommit,
+    checkoutHead: options.checkoutHead,
+    worktreeAttributes,
+    headAttributes,
+    baseAttributes,
+    readSide,
+    carried,
+    skipped,
+    conflicts,
+    resolved,
+  });
+}
+
+interface CleanPass {
+  root: string;
+  baseTree: Map<string, TreeEntry>;
+  baseCommit: string;
+  checkoutHead: string;
+  worktreeAttributes: Map<string, PathAttributes>;
+  headAttributes: Map<string, PathAttributes>;
+  baseAttributes: Map<string, PathAttributes>;
+  readSide: (
+    treeish: string,
+    repoPath: string,
+    attributes: PathAttributes | undefined,
+  ) =>
+    | { kind: "content"; content: Buffer }
+    | { kind: "missing" }
+    | { kind: "failed"; detail: string };
+  carried: CarriedFile[];
+  skipped: SkippedFile[];
+  conflicts: AutocommitConflict[];
+  resolved: string[];
+}
+
+/**
+ * Clean every carried path that has attributes before anything is written.
+ *
+ * `hash-object -w --path` exits 0 and stores the RAW bytes when a filter
+ * with `required` unset cannot run (a missing git-lfs, a broken clean
+ * command): the stored blobs would then be exactly #139. The clean is run
+ * here, without `-w`, so the path is refused with its sides and resumable
+ * state instead of a raw blob reaching history (#139 MED).
+ */
+function refuseUncleanable(pass: CleanPass): {
+  carried: CarriedFile[];
+  skipped: SkippedFile[];
+  conflicts: AutocommitConflict[];
+  resolved: string[];
+} {
+  const carried: CarriedFile[] = [];
+  for (const file of pass.carried) {
+    // A base that adds the attribute counts too: the blob enters that tree,
+    // so its filter applies even while the checkout's .gitattributes is
+    // still stale.
+    const worktreeFiltered = usesFilters(file.attributes);
+    const filtered =
+      worktreeFiltered || usesFilters(pass.baseAttributes.get(file.path));
+    if (!filtered) {
+      carried.push(file);
+      continue;
+    }
+    // Below the floor git cannot read or clean a path through its filters at
+    // all (cat-file --filters is git 2.11): refuse rather than store or
+    // compare raw bytes. Unfiltered paths are not touched by this (#139 MED).
+    const version = gitVersion(pass.root);
+    let problem: string | undefined;
+    if (!filtersAvailable(pass.root)) {
+      problem = `git ${version.text} has no cat-file --filters; git ${FILTERED_GIT_FLOOR} or newer is needed to land a path with a filter or text/eol attribute`;
+    } else {
+      // The clean runs under the attributes the blob will be stored with:
+      // the worktree's when the checkout declares the filter, the base
+      // tree's when the base added it.
+      const clean = cleanBlobId(pass.root, file.content, file.path, {
+        attrSource: worktreeFiltered ? undefined : pass.baseCommit,
+      });
+      if (clean.kind === "failed") problem = clean.detail;
+    }
+    if (problem === undefined) {
+      carried.push(file);
+      continue;
+    }
+    const filter = filterName(file.attributes);
+    const baseSide = pass.readSide(
+      pass.checkoutHead,
+      file.path,
+      pass.headAttributes.get(file.path),
+    );
+    const oursSide = pass.readSide(
+      pass.baseCommit,
+      file.path,
+      pass.baseAttributes.get(file.path),
+    );
+    pass.conflicts.push({
+      path: file.path,
+      base: baseSide.kind === "content" ? baseSide.content : Buffer.alloc(0),
+      ours: oursSide.kind === "content" ? oursSide.content : Buffer.alloc(0),
+      theirs: file.source,
+      hunks: [
+        `${file.path} cannot be stored through its git filter${filter === undefined ? "" : ` "${filter}"`}: ${problem}`,
+        "git would fall back to the raw bytes; nothing was committed.",
+        "fix the filter (git lfs install, git lfs pull), then land again",
+      ].join("\n"),
+      reason: "filter-failed",
+      oursSha: pass.baseTree.get(file.path)?.sha,
+      theirsSha: contentSha(file.source),
+    });
+    const index = pass.resolved.indexOf(file.path);
+    if (index !== -1) pass.resolved.splice(index, 1);
+  }
+  return {
+    carried,
+    skipped: pass.skipped,
+    conflicts: pass.conflicts,
+    resolved: pass.resolved,
+  };
 }
 
 /** An add/add report: there is no base, so the two sides stand alone. */

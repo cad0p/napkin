@@ -293,6 +293,8 @@ napkin land --explain conflicts                     # Also: --help <topic>
 
 A conflict writes the sides to `<scratch>/land/conflicts/` and the authoritative state to `<git-common-dir>/napkin-land/<run>-<hash>/state.json` (outside the child-writable scratch), prints the sides and the exact next command, and exits 13. The printed `--continue` carries `--run`, which names the private state.
 
+A path under a `filter` or a `text`/`eol` attribute is stored and read through git's own conversion, as `git add` and a checkout would: a carried file enters history as its clean form (a git-lfs pointer), the git-side reads that a merge or an op replays come back smudged, and attributes are taken from the tree being read (git 2.41+) rather than the checkout's stale ones. A path a filter cannot produce — a missing git-lfs object, a filter program that is not installed — is refused as a `filter-failed` conflict instead of pushing raw bytes or writing pointer text over a note, and land never commits the raw fallback git uses when a filter with `required` unset fails. Landing a filtered path needs git 2.11 or newer (`cat-file --filters`); below that, unfiltered paths still land byte for byte and a filtered one is refused with the version named.
+
 A successful land keeps no state for its run: the directory is removed with the run, a re-run of the same ops is reported already-present instead of doubling a line, and `--status` reads the previous boundary from the commit trailers. Only a blocked run has state, and it is kept for 14 days after its last attempt (longer than the 7 days pi-napkin keeps a conflicted scratch) before the next land reclaims it, best-effort.
 
 ### Files & Folders - `napkin file`

@@ -5,18 +5,27 @@ import * as path from "node:path";
 import { getDailyPath } from "../core/daily.js";
 import { loadConfig } from "../utils/config.js";
 import {
+  ATTR_SOURCE_GIT_FLOOR,
+  attrSourceAvailable,
   type CommitIdentity,
+  cleanBlobId,
+  cleanFileId,
   commitIdentity,
   commitTree,
   currentBranch,
+  filterFailure,
+  filterName,
   GitError,
   git,
   gitOrThrow,
+  gitVersion,
   hashObject,
   hasRemote,
   headCommit,
   isAncestor,
+  readAttributes,
   readBlob,
+  readBlobThroughFilters,
   readTree,
   readTreeIntoIndex,
   resolveRepo,
@@ -25,6 +34,7 @@ import {
   statusEntries,
   type TreeEntry,
   updateIndex,
+  usesFilters,
   writeTree,
 } from "../utils/git.js";
 import { hasControlCharacter } from "../utils/text.js";
@@ -352,7 +362,7 @@ function fromAutocommitConflict(
           : conflict.reason === "stale-resolution"
             ? `${resolved} was already refused once; rewrite it against the fresh sides in ${dir}`
             : conflict.reason === "filter-failed"
-              ? `${conflict.path} cannot be read through its git filters (a missing git-lfs object is the usual cause); restore it (git lfs pull), then land again`
+              ? `${conflict.hunks.split("\n")[0]}; the checkout's copy was kept, and a --continue needs a .resolved with the note's bytes`
               : `both sides changed ${conflict.path}; write ${resolved}`;
   return {
     kind: "merge",
@@ -736,12 +746,30 @@ function buildCommitA(
   readTreeIntoIndex(options.repoRoot, indexPath, base);
   const blobs = new Map<string, string>();
   try {
+    // The path's clean filter and text conversion apply, as `git add`
+    // would apply them: a git-lfs path is stored as its pointer (#139).
+    // Attributes come from the tree the blob enters, not the worktree: a
+    // base that adds "assets/** filter=lfs" must store the pointer even
+    // while the checkout's copy still lacks the attribute (#139 MED).
+    // A .gitattributes file carried by this same run changes the tree, so
+    // it is staged first and the intermediate tree is the source for the
+    // rest: otherwise the asset would be stored raw under a tree whose own
+    // attributes declare a filter, leaving the checkout dirty forever.
+    const attributesFiles = plan.carried.filter(
+      (file) => path.basename(file.path) === ".gitattributes",
+    );
+    let attrSource = base;
+    if (attributesFiles.length > 0) {
+      for (const file of attributesFiles) {
+        const written = writeCarried(options, file, indexPath, base);
+        blobs.set(file.path, written);
+      }
+      attrSource = writeTree(options.repoRoot, indexPath);
+    }
     for (const file of plan.carried) {
-      // The path's clean filter and text conversion apply, as `git add`
-      // would apply them: a git-lfs path is stored as its pointer (#139).
-      const sha = hashObject(options.repoRoot, file.content, file.path);
+      if (attributesFiles.includes(file)) continue;
+      const sha = writeCarried(options, file, indexPath, attrSource);
       blobs.set(file.path, sha);
-      updateIndex(options.repoRoot, indexPath, file.mode, sha, file.path);
     }
     const tree = writeTree(options.repoRoot, indexPath);
     const message = autocommitMessage(
@@ -759,6 +787,39 @@ function buildCommitA(
   } finally {
     fs.rmSync(indexPath, { force: true });
   }
+}
+
+/**
+ * Store one carried path and stage it. The git-side failures are named here:
+ * a clean filter that did not run is a filter problem, not a git bug, and
+ * the raw bytes must never be committed (git would store them and exit 0
+ * when the filter is not required).
+ */
+function writeCarried(
+  options: LandOptions,
+  file: CarriedFile,
+  indexPath: string,
+  attrSource: string,
+): string {
+  const filter = filterName(file.attributes);
+  let written: { sha: string; stderr: string };
+  try {
+    written = hashObject(options.repoRoot, file.content, file.path, {
+      attrSource,
+    });
+  } catch (error) {
+    throw new LandError(
+      `${file.path} could not be stored through its git filter${filter === undefined ? "" : ` "${filter}"`}: ${(error as Error).message}`,
+    );
+  }
+  const failed = filterFailure(written.stderr);
+  if (failed !== undefined) {
+    throw new LandError(
+      `${file.path} could not be stored through its git filter${filter === undefined ? "" : ` "${filter}"`}: ${failed}; git fell back to the raw bytes and land refuses to commit them`,
+    );
+  }
+  updateIndex(options.repoRoot, indexPath, file.mode, written.sha, file.path);
+  return written.sha;
 }
 
 export function autocommitMessage(
@@ -815,6 +876,8 @@ interface OpsBuild {
   applied: AppliedOp[];
   conflicts: Conflict[];
   tree: Map<string, TreeEntry>;
+  /** The worktree bytes each rewritten path lands with (op replay). */
+  written: Map<string, Buffer>;
 }
 
 /** Build commit (b): the ops applied to commit (a)'s tree. */
@@ -828,17 +891,58 @@ function buildCommitB(
   today: Date,
 ): OpsBuild {
   const tree = readTree(options.repoRoot, commitA);
-  const templates = new Map<string, string>();
   const folder = `${options.prefix}${config.templateFolder}/`;
+  // One attribute batch for everything this tree read touches (#139 NIT):
+  // the templates, and the op targets. commitA is the tree being read, so
+  // its own .gitattributes apply (a base that adds an LFS pattern must be
+  // smudged, never replayed as pointer text).
+  const treePaths = [...tree.keys()];
+  const targetPaths = [
+    ...opTargets(opsFile.ops, {
+      formatDaily: config.formatDaily,
+      today,
+      templateFolder: config.templateFolder,
+      templates: new Map<string, string>(),
+    }),
+  ].map((target) => options.prefix + target);
+  const attributes = readAttributes(
+    options.repoRoot,
+    [
+      ...treePaths.filter((repoPath) => repoPath.startsWith(folder)),
+      ...targetPaths,
+    ],
+    attrSourceAvailable(options.repoRoot) ? { source: commitA } : {},
+  );
+  /** A tree path's text, through its filters when it has any. */
+  const readTreeFile = (
+    repoPath: string,
+  ):
+    | { kind: "content"; content: Buffer }
+    | { kind: "failed"; detail: string }
+    | { kind: "missing" } => {
+    const pathAttributes = attributes.get(repoPath);
+    if (!usesFilters(pathAttributes)) {
+      const content = readBlob(options.repoRoot, commitA, repoPath);
+      return content === undefined
+        ? { kind: "missing" }
+        : { kind: "content", content };
+    }
+    const read = readBlobThroughFilters(options.repoRoot, commitA, repoPath, {
+      attrSource: commitA,
+    });
+    if (read.kind === "content" || read.kind === "missing") return read;
+    return { kind: "failed", detail: read.detail };
+  };
+  const templates = new Map<string, string>();
   for (const repoPath of tree.keys()) {
     if (!repoPath.startsWith(folder)) continue;
-    // Read through the path's filters: a template that cannot be smudged
-    // stays absent, and an op that names it is refused as template-missing.
-    const content = readBlob(options.repoRoot, commitA, repoPath);
-    if (content === undefined || !isTextNote(content)) continue;
+    // A template that cannot be smudged stays absent, and an op that names
+    // it is refused as template-missing.
+    const read = readTreeFile(repoPath);
+    if (read.kind !== "content" || !isTextNote(read.content)) continue;
     templates.set(
       repoPath.slice(options.prefix.length),
-      content.toString("utf-8"),
+      read.content.toString("utf-8"),
     );
   }
   const applyOptions = {
@@ -864,22 +968,23 @@ function buildCommitB(
       });
       continue;
     }
-    const content = readBlob(
-      options.repoRoot,
-      commitA,
-      options.prefix + target,
-    );
-    if (content === undefined) {
+    const read = readTreeFile(options.prefix + target);
+    if (read.kind !== "content") {
       // A git-lfs pointer is not the note: replaying an op on the raw blob
-      // would edit the pointer's text (#139).
+      // would edit the pointer's text (#139), and a git too old for
+      // --filters is named as such instead of blamed on the filter.
       notText.push({
         kind: "ops",
         path: target,
         reason: "filter-failed",
-        detail: `${target} cannot be read through its git filters (a missing git-lfs object is the usual cause); restore it (git lfs pull), then land again`,
+        detail:
+          read.kind === "failed"
+            ? `${target} cannot be read through its git filters at ${commitA.slice(0, 12)}: ${read.detail}; restore it (git lfs pull), then land again`
+            : `${target} is missing from ${commitA.slice(0, 12)}`,
       });
       continue;
     }
+    const content = read.content;
     if (!isTextNote(content)) {
       notText.push({
         kind: "ops",
@@ -892,7 +997,13 @@ function buildCommitB(
     base.set(target, content.toString("utf-8"));
   }
   if (notText.length > 0) {
-    return { commit: commitA, applied: [], conflicts: notText, tree };
+    return {
+      commit: commitA,
+      applied: [],
+      conflicts: notText,
+      tree,
+      written: new Map(),
+    };
   }
   const applied = applyOps(base, opsFile.ops, applyOptions);
   if (applied.conflicts.length > 0) {
@@ -901,6 +1012,7 @@ function buildCommitB(
       applied: applied.applied,
       conflicts: applied.conflicts,
       tree,
+      written: new Map(),
     };
   }
   const changed: Array<{ path: string; content: string; mode: string }> = [];
@@ -910,19 +1022,48 @@ function buildCommitB(
     const mode = tree.get(repoPath)?.mode ?? "100644";
     changed.push({ path: repoPath, content, mode });
   }
+  const written = new Map<string, Buffer>();
+  for (const file of changed) written.set(file.path, Buffer.from(file.content));
   if (changed.length === 0) {
-    return { commit: commitA, applied: applied.applied, conflicts: [], tree };
+    return {
+      commit: commitA,
+      applied: applied.applied,
+      conflicts: [],
+      tree,
+      written,
+    };
   }
   const indexPath = path.join(indexDir, "b");
   readTreeIntoIndex(options.repoRoot, indexPath, commitA);
   try {
     for (const file of changed) {
-      const sha = hashObject(
+      const filter = filterName(attributes.get(file.path));
+      let stored: { sha: string; stderr: string };
+      try {
+        stored = hashObject(
+          options.repoRoot,
+          Buffer.from(file.content),
+          file.path,
+          { attrSource: commitA },
+        );
+      } catch (error) {
+        throw new LandError(
+          `${file.path} could not be stored through its git filter${filter === undefined ? "" : ` "${filter}"`}: ${(error as Error).message}`,
+        );
+      }
+      const failed = filterFailure(stored.stderr);
+      if (failed !== undefined) {
+        throw new LandError(
+          `${file.path} could not be stored through its git filter${filter === undefined ? "" : ` "${filter}"`}: ${failed}; git fell back to the raw bytes and land refuses to commit them`,
+        );
+      }
+      updateIndex(
         options.repoRoot,
-        Buffer.from(file.content),
+        indexPath,
+        file.mode,
+        stored.sha,
         file.path,
       );
-      updateIndex(options.repoRoot, indexPath, file.mode, sha, file.path);
     }
     const treeSha = writeTree(options.repoRoot, indexPath);
     const commit = commitTree(
@@ -932,7 +1073,7 @@ function buildCommitB(
       distillMessage(opsFile, options),
       identity,
     );
-    return { commit, applied: applied.applied, conflicts: [], tree };
+    return { commit, applied: applied.applied, conflicts: [], tree, written };
   } finally {
     fs.rmSync(indexPath, { force: true });
   }
@@ -1076,6 +1217,7 @@ export function syncCheckout(
   tip: string,
   carried: readonly CarriedFile[],
   tipTree: ReadonlyMap<string, TreeEntry>,
+  written: ReadonlyMap<string, Buffer>,
   sleep: (ms: number) => void,
 ): CheckoutOutcome {
   const branch = currentBranch(options.repoRoot);
@@ -1101,11 +1243,98 @@ export function syncCheckout(
     write: boolean;
   }
   const syncs: Sync[] = [];
+  // One attribute batch for the carried paths (#139 NIT): a path with a
+  // filter or a text/eol attribute is compared by its CLEAN blob id, never by
+  // reading the smudged blob. A git-lfs asset can exceed the 64 MiB spawn
+  // cap, and reading it to compare would fail the sync after the push landed,
+  // leaving the checkout behind with the asset untracked (#139 HIGH).
+  //
+  // The attributes are the LANDED TREE's, not the stale worktree's: when the
+  // base adds "assets/** filter=lfs", the checkout's .gitattributes does not
+  // have it yet, and reading the landed blob the worktree's way would write
+  // the raw pointer over the note. git 2.41+ reads them from `tip`; older
+  // git is already refused such a land by requireSameAttributes.
+  const attributes = readAttributes(
+    options.repoRoot,
+    carried.map((file) => file.path),
+    attrSourceAvailable(options.repoRoot) ? { source: tip } : {},
+  );
   for (const file of carried) {
     const absolute = path.join(options.repoRoot, file.path);
     const entry = tipTree.get(file.path);
-    // The smudged blob: what the worktree holds for this path. Comparing or
-    // writing the raw blob would put pointer text over the note (#139).
+    const fileAttributes = attributes.get(file.path) ?? file.attributes;
+    let disk: Buffer | undefined;
+    try {
+      disk = fs.readFileSync(absolute);
+    } catch {
+      disk = undefined;
+    }
+    if (usesFilters(fileAttributes) && entry !== undefined) {
+      // The worktree's clean form is what git would store for this file. When
+      // it is the landed blob, the checkout already holds that content: stage
+      // the entry and let the fast-forward write anything still missing
+      // through git's own smudge.
+      const clean =
+        disk === undefined
+          ? undefined
+          : cleanFileId(options.repoRoot, file.path, {
+              attrSource: attrSourceAvailable(options.repoRoot)
+                ? tip
+                : undefined,
+            });
+      if (clean?.kind === "id" && clean.id === entry.sha) {
+        if (fs.lstatSync(absolute).isSymbolicLink()) {
+          return {
+            state: "behind",
+            detail:
+              file.path + " became a symlink after the snapshot; not written",
+          };
+        }
+        syncs.push({ file, absolute, entry, write: false });
+        continue;
+      }
+      // A deleted or rewritten file after the snapshot is the session's, not
+      // ours: never resurrect it, never overwrite it.
+      if (disk === undefined || !disk.equals(file.source)) {
+        return {
+          state: "behind",
+          detail:
+            file.path + " changed after the snapshot; the newer file was kept",
+        };
+      }
+      // The path's bytes changed in this land (a 3-way merge, or an op). The
+      // worktree form is known without smudging the landed blob back: it is
+      // the bytes this land wrote into the commit, and its clean id must be
+      // the landed blob or the checkout would be left dirty.
+      const target = written.get(file.path) ?? file.content;
+      const cleanTarget = cleanBlobId(options.repoRoot, target, file.path, {
+        attrSource: attrSourceAvailable(options.repoRoot) ? tip : undefined,
+      });
+      if (cleanTarget.kind !== "id" || cleanTarget.id !== entry.sha) {
+        return {
+          state: "behind",
+          detail: `the landed blob for ${file.path} is not the clean form of ${file.path}; the checkout's copy was kept`,
+        };
+      }
+      if (fs.lstatSync(absolute).isSymbolicLink()) {
+        return {
+          state: "behind",
+          detail:
+            file.path + " became a symlink after the snapshot; not written",
+        };
+      }
+      if (
+        !isInside(options.repoRoot, path.dirname(fs.realpathSync(absolute)))
+      ) {
+        return {
+          state: "behind",
+          detail: file.path + " resolves outside the checkout; not written",
+        };
+      }
+      syncs.push({ file, absolute, entry, desired: target, write: true });
+      continue;
+    }
+    // No attributes: byte-for-byte, exactly as before #139.
     const desired =
       entry === undefined
         ? undefined
@@ -1113,14 +1342,8 @@ export function syncCheckout(
     if (entry !== undefined && desired === undefined) {
       return {
         state: "behind",
-        detail: `cannot read the landed blob for ${file.path} through its git filters; the checkout's copy was kept`,
+        detail: `cannot read the landed blob for ${file.path}; the checkout's copy was kept`,
       };
-    }
-    let disk: Buffer | undefined;
-    try {
-      disk = fs.readFileSync(absolute);
-    } catch {
-      disk = undefined;
     }
     if (desired !== undefined && disk?.equals(desired)) {
       syncs.push({ file, absolute, entry, desired, write: false });
@@ -1262,6 +1485,35 @@ export function syncCheckout(
   };
 }
 
+/**
+ * Refuse a land whose attribute source this git cannot name.
+ *
+ * git reads .gitattributes from the tree being read only from 2.41
+ * (GIT_ATTR_SOURCE). Older git reads the checkout's: if the base changes
+ * .gitattributes, the base's blobs would be read with the wrong attributes —
+ * a pointer merged as note text, a new text/eol not applied — and the
+ * checkout's bytes would be stored under a tree that disagrees. That is not a
+ * path a resolution can fix, so it is a LandError with the one remedy that
+ * works: fast-forward the checkout (or use a newer git) and land again.
+ */
+function requireSameAttributes(
+  root: string,
+  checkout: string,
+  base: string,
+): void {
+  if (attrSourceAvailable(root) || checkout === base) return;
+  const attributesAt = (rev: string): string =>
+    [...readTree(root, rev)]
+      .filter(([repoPath]) => path.basename(repoPath) === ".gitattributes")
+      .map(([repoPath, entry]) => `${repoPath} ${entry.sha}`)
+      .sort()
+      .join("\n");
+  if (attributesAt(checkout) === attributesAt(base)) return;
+  throw new LandError(
+    `git ${gitVersion(root).text} reads .gitattributes from the checkout, and ${base.slice(0, 12)} changes them; fast-forward the checkout first (git merge --ff-only ${base.slice(0, 12)}) or use git ${ATTR_SOURCE_GIT_FLOOR} or newer, then land again`,
+  );
+}
+
 /** Land the ops. Throws LandConflictError (exit 13) or LandError. */
 export function runLand(options: LandOptions): LandResult {
   const identity = commitIdentity(options.repoRoot);
@@ -1299,6 +1551,7 @@ export function runLand(options: LandOptions): LandResult {
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       const base = fetchBase(options);
       const checkoutHead = headCommit(options.repoRoot) ?? base.sha;
+      requireSameAttributes(options.repoRoot, checkoutHead, base.sha);
       const plan = planAutocommit({
         root: options.repoRoot,
         baseTree: readTree(options.repoRoot, base.sha),
@@ -1348,7 +1601,14 @@ export function runLand(options: LandOptions): LandResult {
         // There is nothing to land, but the checkout may still be behind the
         // base (a refused ff last run, or a clean checkout another session
         // moved): catch it up now instead of reporting "already-at-tip".
-        const checkout = syncCheckout(options, base.sha, [], new Map(), sleep);
+        const checkout = syncCheckout(
+          options,
+          base.sha,
+          [],
+          new Map(),
+          new Map(),
+          sleep,
+        );
         // The run is complete without this attempt having to push: its ops
         // (or another session's copy of them) are already on the base, so
         // the state a blocked attempt left can never be continued into
@@ -1379,6 +1639,7 @@ export function runLand(options: LandOptions): LandResult {
             b.commit,
             plan.carried,
             readTree(options.repoRoot, b.commit),
+            b.written,
             sleep,
           );
         } catch (error) {
