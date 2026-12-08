@@ -315,17 +315,20 @@ export interface SpawnBuildResult {
 /** The child's captured output is bounded: a build prints one JSON line. */
 const MAX_CHILD_OUTPUT = 8 * 1024;
 
-/** Spawn the builder child and wait for it. */
-export function spawnFtsBuild(
-  opts: SpawnBuildOptions,
-): Promise<SpawnBuildResult> {
+/**
+ * The node arguments of the builder child.
+ *
+ * Exported so a measurement harness spawns EXACTLY what the product spawns
+ * (an argv built by hand in a probe once measured a build without the
+ * semi-space flag and reported 252 MB instead of 195 MB, #142).
+ */
+export function buildChildArgv(opts: SpawnBuildOptions): string[] {
   const { file, loader } = resolveBuildEntry();
-  const heap = opts.maxOldSpaceMb ?? BUILD_MAX_OLD_SPACE_MB;
-  const argv = [
-    "--max-old-space-size=" + heap,
+  return [
+    "--max-old-space-size=" + (opts.maxOldSpaceMb ?? BUILD_MAX_OLD_SPACE_MB),
     // A 16 MB semi-space caps the young generation: without it V8 doubles it
-    // to 64 MB under the 256 MB cap, a +35 MB RSS spike for a build whose
-    // live set is a few MB (#142).
+    // to 64 MB under the 256 MB cap, which was +57 MB of RSS on the owner
+    // vault (#142).
     "--max-semi-space-size=16",
     ...loader,
     file,
@@ -334,6 +337,13 @@ export function spawnFtsBuild(
     "--vault",
     opts.vaultPath,
   ];
+}
+
+/** Spawn the builder child and wait for it. */
+export function spawnFtsBuild(
+  opts: SpawnBuildOptions,
+): Promise<SpawnBuildResult> {
+  const argv = buildChildArgv(opts);
   return new Promise((resolve) => {
     let output = "";
     const collect = (chunk: Buffer): void => {
@@ -392,23 +402,11 @@ export function spawnFtsBuild(
  * child then publishes CURRENT and the next search picks it up.
  */
 export function spawnFtsBuildDetached(opts: SpawnBuildOptions): boolean {
-  const { file, loader } = resolveBuildEntry();
   try {
-    const child = spawn(
-      process.execPath,
-      [
-        "--max-old-space-size=" +
-          (opts.maxOldSpaceMb ?? BUILD_MAX_OLD_SPACE_MB),
-        "--max-semi-space-size=16",
-        ...loader,
-        file,
-        "--config",
-        opts.configPath,
-        "--vault",
-        opts.vaultPath,
-      ],
-      { stdio: "ignore", detached: true },
-    );
+    const child = spawn(process.execPath, buildChildArgv(opts), {
+      stdio: "ignore",
+      detached: true,
+    });
     child.on("error", () => {
       // A failed background build is retried by the next search.
     });
