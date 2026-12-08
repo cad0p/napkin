@@ -82,12 +82,6 @@ export function isIncrementalIndexStore(
   return typeof (store as IncrementalIndexStore).saveDiff === "function";
 }
 
-/** A stored folder row: the directory, and the id its files carry. */
-export interface StoredFolder {
-  path: string;
-  id: number;
-}
-
 /**
  * A store search queries in place (#109) instead of loading a snapshot.
  *
@@ -114,21 +108,28 @@ export interface QueryableIndexStore extends IncrementalIndexStore, NameSource {
    */
   diffAgainst(current: FileMtimeEntry[]): FileDiff;
   /**
-   * The index's folder rows, path-sorted (#148).
+   * The index's folder paths, path-sorted (#148).
    *
    * A per-directory walk needs the stored directories as well as the ones it
    * reaches on disk: a folder deleted outside the index keeps rows no walk
    * visits, and only this list finds them. Bounded by the folder count, not
-   * the note count.
+   * the note count — but note that `folders` rows are only pruned by a full
+   * rebuild, so the count is every directory the vault has ever had.
    */
-  storedFolders(): StoredFolder[];
+  storedFolders(): string[];
   /**
-   * The stored signatures of ONE folder's notes, read through `files_folder`
-   * (#148). Same shape as a walk entry, so a directory's walk can be diffed
-   * against it without materializing the rest of the vault. A folder the
-   * index does not know yet has no rows, so its files are all additions.
+   * The stored signatures of ONE folder's notes, looked up by PATH at the
+   * moment it is visited (#148).
+   *
+   * The lookup joins `folders` instead of taking a folder id from an earlier
+   * list: an id captured before a walk can be renumbered under it by a
+   * generation refresh, and then one folder's files would be diffed against
+   * another folder's rows. Same shape as a walk entry, so a directory's walk
+   * can be diffed against it without materializing the rest of the vault. A
+   * folder the index does not know yet has no rows, so its files are all
+   * additions.
    */
-  folderEntries(folderId: number): FileMtimeEntry[];
+  folderEntries(folder: string): FileMtimeEntry[];
   /** Stream indexed paths in order, optionally inside a folder scope. */
   scanPaths(folderScope: string | null): IterableIterator<string>;
   /**

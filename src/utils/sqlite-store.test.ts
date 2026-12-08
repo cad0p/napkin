@@ -111,20 +111,25 @@ describe("per-directory diff support (#148)", () => {
     );
     // Not a single folder row is dropped from the list: the walk needs every
     // stored directory, including ones it will never reach on disk.
-    const folders = store.storedFolders();
-    expect(folders.map((f) => f.path)).toEqual(["", "a", "b"]);
-    const a = folders.find((f) => f.path === "a");
-    if (a === undefined) throw new Error("no folder row for a");
-    expect(store.folderEntries(a.id)).toEqual([
+    expect(store.storedFolders()).toEqual(["", "a", "b"]);
+    // Looked up BY PATH, at the moment it is asked for (#148, F3) — no folder
+    // id survives from an earlier list that a generation refresh could
+    // renumber.
+    expect(store.folderEntries("a")).toEqual([
       { file: "a/one.md", mtime: 1000, size: 10 },
       { file: "a/two.md", mtime: 2000, size: 10 },
     ]);
     // A folder the index has never seen has no rows, so its files are all
     // additions on the next walk.
-    expect(store.folderEntries(9999)).toEqual([]);
+    expect(store.folderEntries("nope")).toEqual([]);
+    // A renamed directory: the stale row's path answers for the old spelling
+    // only, which is what makes a folder rename a removal plus additions.
+    expect(store.folderEntries("")).toEqual([
+      { file: "root.md", mtime: 1000, size: 10 },
+    ]);
   });
 
-  test("folderEntries is answered by the files_folder index", () => {
+  test("folderEntries is answered by the files_folder index, unsorted", () => {
     const v = makeVault();
     const store = openStore(v.vaultPath);
     store.replaceAll([doc("a/one.md"), doc("b/two.md")], "fp");
@@ -134,12 +139,21 @@ describe("per-directory diff support (#148)", () => {
       readOnly: true,
     });
     try {
-      const plan = db
-        .prepare(
-          "EXPLAIN QUERY PLAN SELECT path, mtime, size FROM files WHERE folder_id = ?",
-        )
-        .all(1) as unknown as { detail: string }[];
-      expect(plan.map((row) => row.detail).join(" ")).toContain("files_folder");
+      const plan = (
+        db
+          .prepare(
+            "EXPLAIN QUERY PLAN SELECT f.path AS file, f.mtime AS mtime, " +
+              "f.size AS size FROM files f JOIN folders d ON d.id = f.folder_id " +
+              "WHERE d.path = ?",
+          )
+          .all("a") as unknown as { detail: string }[]
+      )
+        .map((row) => row.detail)
+        .join(" ");
+      expect(plan).toContain("files_folder");
+      // Sorted removal (#148, P4): the diff reads through a Map, so an
+      // ORDER BY here would only add a temp B-tree over every row.
+      expect(plan).not.toContain("TEMP B-TREE");
     } finally {
       db.close();
     }

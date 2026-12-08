@@ -21,7 +21,6 @@ import type {
   IndexedDoc,
   IndexSnapshot,
   QueryableIndexStore,
-  StoredFolder,
 } from "./index-store.js";
 import { JsonStore } from "./json-store.js";
 import {
@@ -106,7 +105,7 @@ type StatementSync = import("node:sqlite").StatementSync;
 const SCHEMA_VERSION = 3;
 
 /** Statements the query path keeps prepared (the design's "about 8"). */
-const MAX_CACHED_STATEMENTS = 8;
+const MAX_CACHED_STATEMENTS = 16;
 
 /** A connection no operation touched for this long closes itself (#142). */
 const IDLE_CLOSE_MS = 60_000;
@@ -1442,30 +1441,34 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
   }
 
   /**
-   * Every folder row, path-sorted (#148). Two statements, one bounded array:
+   * Every folder path, path-sorted (#148). One statement, one bounded array:
    * the folder count is the vault's directory count, not its note count.
    */
-  storedFolders(): StoredFolder[] {
+  storedFolders(): string[] {
     this.ensureOpen();
-    return this.cached(
-      "SELECT id, path FROM folders ORDER BY path",
-    ).all() as unknown as StoredFolder[];
+    const rows = this.cached(
+      "SELECT path FROM folders ORDER BY path",
+    ).all() as unknown as { path: string }[];
+    return rows.map((row) => row.path);
   }
 
   /**
-   * One folder's stored signatures through the `files_folder` index (#148).
+   * One folder's stored signatures, by path, through the `files_folder`
+   * index (#148).
    *
-   * This is what makes the per-directory walk cheap: the query touches the
-   * rows of one directory instead of scanning the files table, and the caller
-   * frees them before reading the next one. Empty for a folder the index does
-   * not know yet — a directory created since the last walk.
+   * The join resolves the folder id at call time: a generation refresh
+   * renumbers `folders`, so an id from an earlier list could name a different
+   * directory by the time the walk reaches it. No ORDER BY — the caller diffs
+   * through a Map, and sorting 30,000 rows in a temp B-tree costs 17% of the
+   * query. Empty for a folder the index does not know yet, which makes every
+   * file in a new directory an addition.
    */
-  folderEntries(folderId: number): FileMtimeEntry[] {
+  folderEntries(folder: string): FileMtimeEntry[] {
     this.ensureOpen();
     return this.cached(
-      "SELECT path AS file, mtime, size FROM files WHERE folder_id = ? " +
-        "ORDER BY path",
-    ).all(folderId) as unknown as FileMtimeEntry[];
+      "SELECT f.path AS file, f.mtime AS mtime, f.size AS size " +
+        "FROM files f JOIN folders d ON d.id = f.folder_id WHERE d.path = ?",
+    ).all(folder) as unknown as FileMtimeEntry[];
   }
 
   /** Stream indexed paths in order, optionally within a folder scope. */

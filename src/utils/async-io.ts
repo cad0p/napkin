@@ -90,6 +90,45 @@ export function yieldToEventLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
+/**
+ * Wall time one slice of synchronous work may take before it yields (#148,
+ * P1).
+ *
+ * The freshness walk used to stat every note through `fsp.stat`: one promise
+ * per note, 36k of them per walk, which cost 1.7x the wall time of the same
+ * stats taken synchronously and grew a young generation V8 then keeps. The
+ * sliced walk does the stats synchronously but breaks the loop every
+ * {@link SLICE_BUDGET_MS}, so the loop's longest block stays bounded while the
+ * allocation churn of 36k promises disappears.
+ */
+export const SLICE_BUDGET_MS = 8;
+
+/** Files stat'ed between two slice-clock checks (#148). */
+export const SLICE_FILES = 64;
+
+/** Directory entries examined between two slice-clock checks (#148). */
+export const SLICE_ENTRIES = 256;
+
+/**
+ * One slice clock for a whole walk (#148, P1).
+ *
+ * Callers check the returned function every `SLICE_FILES` files and every
+ * `SLICE_ENTRIES` listing entries; it awaits a macrotask turn only once the
+ * current slice has run for `budgetMs`, then starts a new slice. One clock
+ * shared by the listing and the stat loop is the point: two clocks would each
+ * believe they had a full budget.
+ */
+export function createSliceClock(
+  budgetMs: number = SLICE_BUDGET_MS,
+): () => Promise<void> {
+  let sliceStart = performance.now();
+  return async () => {
+    if (performance.now() - sliceStart < budgetMs) return;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    sliceStart = performance.now();
+  };
+}
+
 /** Resolve after at least 'ms', on a timer the event loop still waits for. */
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {

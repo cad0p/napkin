@@ -2,7 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import { promises as fsp } from "node:fs";
 import * as path from "node:path";
-import { DEFAULT_CONCURRENCY, mapBounded } from "./async-io.js";
+import { DEFAULT_CONCURRENCY, mapBounded, SLICE_FILES } from "./async-io.js";
 import { listFiles, listFilesAsync } from "./files.js";
 import type { Ignorer } from "./ignore.js";
 
@@ -201,6 +201,13 @@ export interface FileDiff {
  *    because neither walk sees the pair as related;
  *  - `toAdd` keeps the walk's order, `toRemove` the store's.
  *
+ * Order note (#148, F5): the whole-vault `diffAgainst` emitted `toAdd` in the
+ * global lexicographic order of `listFiles` and `toRemove` in `files` rowid
+ * order. A per-directory walk emits both directory by directory — root first,
+ * then depth-first in sorted order, dead folders last — so the order notes are
+ * RE-READ in changes. Nothing about the index content does, and no caller
+ * depends on it.
+ *
  * Both inputs are one directory's, so the only structures are bounded by the
  * largest directory rather than the vault — which is the point of the
  * per-directory walk: 36k notes used to cost a whole-vault array, a Map and a
@@ -228,6 +235,72 @@ export function diffDirectoryFiles(
     unchanged.size === 0
       ? current
       : current.filter((entry) => !unchanged.has(entry.file));
+  return {
+    toAdd,
+    toRemove,
+    unchanged: toAdd.length === 0 && toRemove.length === 0,
+  };
+}
+
+/** One stat slower than this hands the rest of a directory to the async path. */
+export const SLOW_STAT_MS = 50;
+
+/**
+ * {@link diffDirectoryFiles}, fused with the stat and off the loop in slices
+ * (#148, P1).
+ *
+ * The async walk's per-file promises were the expensive half of the walk: 36k
+ * `fsp.stat` calls cost 1.7x the same stats taken synchronously and left a
+ * young generation behind. Here each file is stat'ed synchronously, and
+ * `tick` (one clock shared with the listing, see `createSliceClock`) is
+ * awaited every {@link SLICE_FILES} files, so a slice stays inside its
+ * budget and the loop keeps turning.
+ *
+ * The diff is one pass, not two: the folder's stored rows go into a Map, each
+ * stat removes its entry, and what is left is a removal — the same answer as
+ * {@link diffDirectoryFiles} without a second array and a Set.
+ *
+ * Returns null when a single stat took longer than {@link SLOW_STAT_MS}: a
+ * cold or networked filesystem makes synchronous stats block the loop, so the
+ * caller finishes the directory on the async path instead.
+ */
+export async function diffDirectoryAsync(
+  contentPath: string,
+  files: string[],
+  stored: FileMtimeEntry[],
+  tick: () => Promise<void>,
+): Promise<FileDiff | null> {
+  const pending = new Map<string, FileMtimeEntry>();
+  for (const row of stored) pending.set(row.file, row);
+  const toAdd: FileMtimeEntry[] = [];
+  for (let index = 0; index < files.length; index++) {
+    const file = files[index];
+    const started = performance.now();
+    let stat: fs.Stats | undefined;
+    try {
+      stat = fs.statSync(path.join(contentPath, file), {
+        throwIfNoEntry: false,
+      });
+    } catch (error) {
+      // Gone mid-walk, exactly like the two-pass walk (#140, F2).
+      if (isVanishedError(error)) stat = undefined;
+      else throw error;
+    }
+    if (performance.now() - started > SLOW_STAT_MS) return null;
+    if (stat !== undefined) {
+      const row = pending.get(file);
+      if (row !== undefined) pending.delete(file);
+      if (
+        row === undefined ||
+        row.mtime !== stat.mtimeMs ||
+        row.size !== stat.size
+      ) {
+        toAdd.push({ file, mtime: stat.mtimeMs, size: stat.size });
+      }
+    }
+    if (index % SLICE_FILES === SLICE_FILES - 1) await tick();
+  }
+  const toRemove = [...pending.keys()];
   return {
     toAdd,
     toRemove,

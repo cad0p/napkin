@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import { promises as fsp } from "node:fs";
 import * as path from "node:path";
+import { SLICE_ENTRIES } from "./async-io.js";
 import type { Ignorer } from "./ignore.js";
 import { NAPKIN_MARKER } from "./vault.js";
 
@@ -462,6 +463,13 @@ export interface DirectoryWalkOptions {
   ext?: string;
   /** When supplied, ignored files/dirs are excluded from the walk. */
   ignore?: Ignorer;
+  /**
+   * Slice clock for the ASYNC walk (#148, P1): awaited every
+   * `SLICE_ENTRIES` entries examined, and it yields only when the current
+   * slice has run long enough. Shared with the caller's stat loop, so listing
+   * and statting spend one budget. Ignored by the sync walk.
+   */
+  tick?: () => Promise<void>;
 }
 
 /** One directory's own listed files, vault-relative and sorted. */
@@ -585,7 +593,11 @@ export async function walkDirectoriesAsync(
       }
       const files: string[] = [];
       const dirs: { name: string; symlink: boolean }[] = [];
+      let examined = 0;
       for (const entry of entries) {
+        if (opts.tick !== undefined && ++examined % SLICE_ENTRIES === 0) {
+          await opts.tick();
+        }
         if (SKIP_DIRS.has(entry.name)) continue;
         const fullPath = path.join(dir, entry.name);
         // The common case needs no symlink resolution, and a per-entry

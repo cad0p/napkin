@@ -239,7 +239,10 @@ const LOOP_DELAY_RESOLUTION_MS = 10;
  * bare 5 ms cadence, the same block after one tick reports 125 ms). Without it
  * an async run's cold build would go unrecorded.
  */
-function startLoopDelay(): [() => Promise<void>, () => number] {
+export function startLoopDelay(): [
+  settle: () => Promise<void>,
+  read: () => number,
+] {
   const histogram = monitorEventLoopDelay({
     resolution: LOOP_DELAY_RESOLUTION_MS,
   });

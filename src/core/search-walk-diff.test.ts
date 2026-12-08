@@ -96,7 +96,10 @@ function mutate(vaultPath: string, rnd: () => number, round: number): string {
   const notes = listFiles(vaultPath, { ext: "md" });
   const pick = (): string | null =>
     notes.length === 0 ? null : notes[Math.floor(rnd() * notes.length)];
-  const kind = Math.floor(rnd() * 6);
+  const folders = notes
+    .map((file) => path.dirname(file))
+    .filter((dir) => dir !== ".");
+  const kind = Math.floor(rnd() * 8);
   if (kind === 0 || notes.length === 0) {
     const file = `Spawned/round-${round}/note-${round}.md`;
     write(vaultPath, file, `# Spawned ${round}\nnew body ${round}\n`);
@@ -121,11 +124,8 @@ function mutate(vaultPath: string, rnd: () => number, round: number): string {
   if (kind === 4) {
     // A whole directory disappears: its stored rows belong to a folder no
     // walk visits any more, and only the stored folder list finds them.
-    const candidates = notes
-      .map((file) => path.dirname(file))
-      .filter((dir) => dir !== ".");
-    if (candidates.length > 0) {
-      const dir = candidates[Math.floor(rnd() * candidates.length)];
+    if (folders.length > 0) {
+      const dir = folders[Math.floor(rnd() * folders.length)];
       fs.rmSync(path.join(vaultPath, dir), { recursive: true, force: true });
       return `delete folder ${dir}`;
     }
@@ -133,10 +133,96 @@ function mutate(vaultPath: string, rnd: () => number, round: number): string {
     write(vaultPath, file, "# Moved\n");
     return `add ${file}`;
   }
+  if (kind === 5 && folders.length > 0) {
+    // A directory RENAMES: every note under it changes path at once, so the
+    // diff is a batch of removals in the old tree plus additions in the new.
+    const dir = folders[Math.floor(rnd() * folders.length)];
+    const parent = path.dirname(dir);
+    const target =
+      parent === "." ? `renamed-${round}` : `${parent}/renamed-${round}`;
+    fs.mkdirSync(path.dirname(path.join(vaultPath, target)), {
+      recursive: true,
+    });
+    fs.renameSync(path.join(vaultPath, dir), path.join(vaultPath, target));
+    return `rename folder ${dir} -> ${target}`;
+  }
+  if (kind === 6 && notes.length > 0) {
+    // A note MOVES between folders: remove + add, and the new path's folder
+    // may be one the index has never seen.
+    const file = pick() as string;
+    const target = `Moved/${path.basename(file)}`;
+    write(vaultPath, target, fs.readFileSync(path.join(vaultPath, file)));
+    fs.rmSync(path.join(vaultPath, file));
+    return `move ${file} -> ${target}`;
+  }
   const file = pick() as string;
   // A same-size rewrite at a new mtime is still a change.
   fs.writeFileSync(path.join(vaultPath, file), "# Same size body\n");
   return `rewrite ${file}`;
+}
+
+/** The store's own rows: path -> signature, read folder by folder. */
+function storeSignatures(
+  opened: SqliteStore,
+): Map<string, { mtime: number; size: number }> {
+  const out = new Map<string, { mtime: number; size: number }>();
+  for (const folder of opened.storedFolders()) {
+    for (const row of opened.folderEntries(folder)) {
+      out.set(row.file, { mtime: row.mtime, size: row.size });
+    }
+  }
+  return out;
+}
+
+/** What the vault really holds, from one whole-vault stat. */
+function vaultSignatures(
+  vaultPath: string,
+): Map<string, { mtime: number; size: number }> {
+  return new Map(
+    statAllFiles(vaultPath).map((entry) => [
+      entry.file,
+      { mtime: entry.mtime, size: entry.size },
+    ]),
+  );
+}
+
+/**
+ * The store against the vault, both read independently of any diff: the
+ * store's per-folder rows versus one fresh stat. A fault shared by the walk
+ * and `diffAgainst` would still show up here (#148, F4).
+ */
+function expectStoreMatchesVault(vaultPath: string): void {
+  const opened = store as SqliteStore;
+  const want = vaultSignatures(vaultPath);
+  const got = storeSignatures(opened);
+  expect([...got.keys()].sort()).toEqual([...want.keys()].sort());
+  for (const [file, signature] of want) {
+    expect(got.get(file), file).toEqual(signature);
+  }
+}
+
+/** Apply a diff the way a refresh does: read the notes, then `saveDiff`. */
+function applyDiff(vaultPath: string, diff: FileDiff): void {
+  const opened = store as SqliteStore;
+  if (diff.unchanged) return;
+  const upsert = diff.toAdd.map((entry) => {
+    const stat = fs.statSync(path.join(vaultPath, entry.file));
+    return {
+      file: entry.file,
+      basename: path.basename(entry.file, ".md"),
+      mtime: stat.mtimeMs,
+      size: stat.size,
+      outgoingLinks: [],
+    };
+  });
+  opened.saveDiff({
+    upsert,
+    remove: diff.toRemove.map((file) => ({
+      file,
+      basename: path.basename(file, ".md"),
+    })),
+    ignoreFingerprint: "fixture-fp",
+  });
 }
 
 async function compareWalkToDiffAgainst(
@@ -179,6 +265,54 @@ describe("the per-directory freshness diff (#148)", () => {
       expect(diff.unchanged, applied).toBe(false);
       await compareWalkToDiffAgainst(vault.vaultPath, ignorer);
     }
+  });
+
+  test("an evolving store stays equal to the vault on both walks", async () => {
+    vault = createTempVault(FIXTURE);
+    const { ignorer } = loadIgnorer(vault.vaultPath, vault.vaultPath);
+    store = buildStore(vault.vaultPath, ignorer);
+    const rnd = mulberry32(151_000);
+    const kinds = { renameFolder: 0, moveNote: 0, deleteFolder: 0 };
+    // Ported from the r151-review fuzz (#148, F4): 120 rounds of 1-3
+    // mutations, including directory renames and cross-folder moves, each
+    // round's diff APPLIED through saveDiff so the store evolves the way
+    // production does, then the store compared to a fresh stat of the vault.
+    for (let round = 1; round <= 120; round++) {
+      const applied: string[] = [];
+      const count = 1 + Math.floor(rnd() * 3);
+      for (let step = 0; step < count; step++) {
+        const label = mutate(vault.vaultPath, rnd, round * 10 + step);
+        if (label.startsWith("rename folder")) kinds.renameFolder += 1;
+        else if (label.startsWith("move ")) kinds.moveNote += 1;
+        else if (label.startsWith("delete folder")) kinds.deleteFolder += 1;
+        applied.push(label);
+      }
+      // Both walks must still agree with the whole-vault diff...
+      await compareWalkToDiffAgainst(vault.vaultPath, ignorer);
+      // ...and whichever shape applies, the next walk is empty and the store
+      // equals the vault.
+      const diff =
+        round % 2 === 0
+          ? walkStoreDiff(store, vault.vaultPath, ignorer)
+          : await walkStoreDiffAsync(store, vault.vaultPath, ignorer);
+      applyDiff(vault.vaultPath, diff);
+      expectStoreMatchesVault(vault.vaultPath);
+      const idle = { toAdd: [], toRemove: [], unchanged: true };
+      expect(
+        walkStoreDiff(store, vault.vaultPath, ignorer),
+        applied.join("; "),
+      ).toEqual(idle);
+      expect(
+        await walkStoreDiffAsync(store, vault.vaultPath, ignorer),
+        applied.join("; "),
+      ).toEqual(idle);
+    }
+    // The fuzz is only worth its runtime if it reaches the shapes that make a
+    // per-directory diff interesting; a generator that degenerates to "edit a
+    // note" would pass without touching any of them.
+    expect(kinds.renameFolder).toBeGreaterThan(0);
+    expect(kinds.moveNote).toBeGreaterThan(0);
+    expect(kinds.deleteFolder).toBeGreaterThan(0);
   });
 
   test("a stored folder deleted on disk is diffed as a removal", async () => {

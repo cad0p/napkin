@@ -2099,8 +2099,6 @@ export function walkStoreDiff(
   contentPath: string,
   ignorer: Ignorer,
 ): FileDiff {
-  const stored = store.storedFolders();
-  const folderIds = new Map(stored.map((folder) => [folder.path, folder.id]));
   const visited = new Set<string>();
   const acc = new FileDiffAccumulator();
   walkDirectories(
@@ -2108,18 +2106,22 @@ export function walkStoreDiff(
     { ext: "md", ignore: ignorer },
     (folder, files) => {
       visited.add(folder);
-      const id = folderIds.get(folder);
       acc.add(
         diffDirectoryFiles(
-          id === undefined ? [] : store.folderEntries(id),
+          store.folderEntries(folder),
           statDirectory(contentPath, files),
         ),
       );
     },
   );
-  for (const folder of stored) {
-    if (visited.has(folder.path)) continue;
-    acc.add(diffDirectoryFiles(store.folderEntries(folder.id), []));
+  // Folders the walk did not reach: deleted on disk, or pruned by the ignore
+  // rules while their rows are still in the store. This walk is one unbroken
+  // slice — there is no yield for a generation to be republished under it —
+  // so the list it started with is still the list to close out. The async walk
+  // re-reads it instead (#148, F3).
+  for (const folder of store.storedFolders()) {
+    if (visited.has(folder)) continue;
+    acc.add(diffDirectoryFiles(store.folderEntries(folder), []));
   }
   return acc.finish();
 }
