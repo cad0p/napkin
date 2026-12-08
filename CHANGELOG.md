@@ -39,6 +39,7 @@ All notable changes to this project will be documented in this file.
 ### 💼 Other
 
 - Compile to dist + exports map, drop jiti runtime wrapper (fixes #71) ([#72](https://github.com/cad0p/napkin/pull/72))
+- Diff the freshness walk one directory at a time against the store (closes #148)
 
 ### 🚜 Refactor
 
