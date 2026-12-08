@@ -323,6 +323,10 @@ export function spawnFtsBuild(
   const heap = opts.maxOldSpaceMb ?? BUILD_MAX_OLD_SPACE_MB;
   const argv = [
     "--max-old-space-size=" + heap,
+    // A 16 MB semi-space caps the young generation: without it V8 doubles it
+    // to 64 MB under the 256 MB cap, a +35 MB RSS spike for a build whose
+    // live set is a few MB (#142).
+    "--max-semi-space-size=16",
     ...loader,
     file,
     "--config",
@@ -395,6 +399,7 @@ export function spawnFtsBuildDetached(opts: SpawnBuildOptions): boolean {
       [
         "--max-old-space-size=" +
           (opts.maxOldSpaceMb ?? BUILD_MAX_OLD_SPACE_MB),
+        "--max-semi-space-size=16",
         ...loader,
         file,
         "--config",

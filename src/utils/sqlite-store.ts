@@ -223,6 +223,13 @@ interface FtsWrites {
   delete: StatementSync;
 }
 
+/** One note's deferred FTS row: written after the transaction's metadata. */
+interface FtsRow {
+  fileId: number;
+  file: string;
+  content: string;
+}
+
 /**
  * Run one write on this store's connection.
  *
@@ -261,6 +268,16 @@ interface Stmts {
   vocabInsert: StatementSync;
   vocabPrune: StatementSync;
   fileRow: StatementSync;
+  /**
+   * Plain inserts for the bulk build (#142): no ON CONFLICT and no RETURNING.
+   * A RETURNING clause makes FTS5 flush the previous note's pending terms per
+   * row, which built one tiny segment per note and merged constantly — 22.4 s
+   * became 13.9 s once a build stopped using it.
+   */
+  fileInsertBulk: StatementSync;
+  folderInsertBulk: StatementSync;
+  fileMaxId: StatementSync;
+  folderMaxId: StatementSync;
   allFiles: StatementSync;
   allLinks: StatementSync;
   fileCount: StatementSync;
@@ -325,6 +342,16 @@ function prepareAll(db: DatabaseSync): Stmts {
         "(SELECT 1 FROM name_terms WHERE term = ?)",
     ),
     fileRow: db.prepare("SELECT id, basename FROM files WHERE path = ?"),
+    fileInsertBulk: db.prepare(
+      "INSERT INTO files(" +
+        "id, path, folder_id, basename, basename_lc, depth, mtime, size, ino, gen, name_len" +
+        ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+    ),
+    folderInsertBulk: db.prepare(
+      "INSERT INTO folders(id, path, depth, gen) VALUES(?, ?, ?, ?)",
+    ),
+    fileMaxId: db.prepare("SELECT COALESCE(MAX(id), 0) AS id FROM files"),
+    folderMaxId: db.prepare("SELECT COALESCE(MAX(id), 0) AS id FROM folders"),
     allFiles: db.prepare(
       "SELECT id, path, basename, mtime, size, gen FROM files",
     ),
@@ -376,7 +403,12 @@ function tryOpen(
   try {
     db = new sqlite.DatabaseSync(dbPath, { timeout: busyTimeoutMs });
     db.exec(`PRAGMA journal_mode = ${journalMode}`);
-    db.exec("PRAGMA synchronous = NORMAL");
+    // A build writes a .partial nobody reads and is published by a rename
+    // AFTER commitGeneration fsyncs it, so its own commits need no fsync:
+    // synchronous=OFF there measured 1.5-3 s of the build and dropped the
+    // voluntary context switches from 15-26k to ~500. It is a per-connection
+    // pragma and is never stored in the file.
+    db.exec(`PRAGMA synchronous = ${journalMode === "OFF" ? "OFF" : "NORMAL"}`);
     db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
     // 2 MB page cache: the connection is closed after every search (#109),
     // so nothing stays resident between queries.
@@ -466,6 +498,9 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
    * 72 transactions, was seconds of the build budget.
    */
   private bulkCounts: Map<string, number> | null = null;
+  /** Id counters of a bulk write, seeded from MAX(id) on first use (#142). */
+  private bulkFileId = 0;
+  private bulkFolderId = 0;
 
   private constructor(
     private readonly configPath: string,
@@ -893,7 +928,7 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
    * between the old and new link sets. Deletes write a tombstone and drop
    * the file's basename postings.
    */
-  saveDiff(diff: IndexDiff, opts: { bulk?: boolean } = {}): void {
+  saveDiff(diff: IndexDiff, opts: { bulk?: boolean } = {}): number {
     this.ensureOpen();
     const db = this.db;
     // The FTS rows are written whenever the table exists and the caller has
@@ -906,6 +941,7 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     const bulk = opts.bulk === true;
     if (bulk && this.bulkCounts === null) this.bulkCounts = new Map();
     if (bulk && this.bulkFolders === null) this.bulkFolders = new Map();
+    let upserts = 0;
     db.exec("BEGIN IMMEDIATE");
     try {
       const gen = this.bumpGen();
@@ -926,10 +962,26 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
         this.touchFolder(parentDir(removed.file), gen);
         runWrite(this.stmts.tombUpsert, removed.file, removed.basename, gen);
       }
+      // Metadata first, FTS rows last, in the same transaction (#142).
+      const deferred: FtsRow[] | null = bulk ? null : [];
       let missingContent = false;
       for (const doc of diff.upsert) {
-        this.upsertDoc(gen, doc, doc.outgoingLinks, countDeltas, fts, bulk);
+        this.upsertDoc(
+          gen,
+          doc,
+          doc.outgoingLinks,
+          countDeltas,
+          fts,
+          bulk,
+          deferred,
+        );
+        upserts += 1;
         if (fts !== null && doc.content === undefined) missingContent = true;
+      }
+      if (fts !== null && deferred !== null) {
+        for (const row of deferred) {
+          this.writeFtsRow(fts, row.fileId, row.file, row.content, false);
+        }
       }
       runWrite(this.stmts.setMeta, "ignore_fp", diff.ignoreFingerprint);
       if (claimsComplete && missingContent) this.setTokenizer("");
@@ -951,6 +1003,7 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     // the page cache between chunks re-reads every b-tree page from disk, and
     // the whole build is ONE write. finalizeBuild shrinks once at the end.
     if (!bulk) this.shrinkMemoryAfterWrite();
+    return upserts;
   }
 
   /**
@@ -1490,6 +1543,8 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     fts: FtsWrites | null = null,
     /** Every doc in this write is new (a build): skip the old-row probes. */
     bulk = false,
+    /** Collect FTS rows here to write them after the metadata (#142). */
+    deferred: FtsRow[] | null = null,
   ): void {
     const dir = parentDir(doc.file);
     const folderId = this.touchFolder(dir, gen);
@@ -1497,25 +1552,45 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
       ? false
       : this.stmts.fileIdByPath.get(doc.file) !== undefined;
     const analysis = analyzeName(doc.basename);
-    const row = this.stmts.fileUpsert.get(
-      doc.file,
-      folderId,
-      doc.basename,
-      doc.basename.toLowerCase(),
-      doc.file.split("/").length - 1,
-      doc.mtime,
-      doc.size,
-      gen,
-      analysis.length,
-    ) as { id: number } | undefined;
-    if (row === undefined) {
-      throw new Error(`files row missing after upsert: ${doc.file}`);
+    let fileId: number;
+    if (bulk) {
+      // Plain insert, id from the counter (#142): see Stmts.fileInsertBulk.
+      fileId = this.nextBulkFileId();
+      runWrite(
+        this.stmts.fileInsertBulk,
+        fileId,
+        doc.file,
+        folderId,
+        doc.basename,
+        doc.basename.toLowerCase(),
+        doc.file.split("/").length - 1,
+        doc.mtime,
+        doc.size,
+        gen,
+        analysis.length,
+      );
+    } else {
+      const row = this.stmts.fileUpsert.get(
+        doc.file,
+        folderId,
+        doc.basename,
+        doc.basename.toLowerCase(),
+        doc.file.split("/").length - 1,
+        doc.mtime,
+        doc.size,
+        gen,
+        analysis.length,
+      ) as { id: number } | undefined;
+      if (row === undefined) {
+        throw new Error(`files row missing after upsert: ${doc.file}`);
+      }
+      fileId = row.id;
     }
     // A path's basename never changes (a rename is remove + add), so only a
     // new row needs postings; an edit leaves them alone.
     if (!existed) {
       for (const [term, tf] of analysis.terms) {
-        runWrite(this.stmts.nameInsert, term, row.id, tf);
+        runWrite(this.stmts.nameInsert, term, fileId, tf);
         // The vocabulary is derived from name_terms, so a build fills it with
         // ONE `SELECT DISTINCT` at the end instead of an insert per term —
         // ~290k statements over the owner vault (#142).
@@ -1525,19 +1600,26 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     if (!bulk) {
       // A fresh row has no links to retract, and a fresh generation has no
       // tombstones: the build skips two round trips per note.
-      for (const { target } of this.linksOf(row.id)) {
+      for (const { target } of this.linksOf(fileId)) {
         bumpDelta(countDeltas, linkCountKey(linkTarget(target)), -1);
       }
-      runWrite(this.stmts.linksDelete, row.id);
+      runWrite(this.stmts.linksDelete, fileId);
     }
     for (const target of targets) {
-      runWrite(this.stmts.linkInsert, row.id, target);
+      runWrite(this.stmts.linkInsert, fileId, target);
       bumpDelta(countDeltas, linkCountKey(linkTarget(target)), 1);
     }
     // One row per note, keyed by files.id: the metadata and the FTS columns
     // of a note commit in the same transaction (#142).
     if (fts !== null && doc.content !== undefined) {
-      this.writeFtsRow(fts, row.id, doc.file, doc.content, bulk);
+      if (deferred !== null) {
+        // Metadata first, FTS rows last, in ONE transaction: a per-note FTS
+        // flush costs the incremental path the same segment churn a build
+        // pays (#142).
+        deferred.push({ fileId, file: doc.file, content: doc.content });
+      } else {
+        this.writeFtsRow(fts, fileId, doc.file, doc.content, bulk);
+      }
     }
     if (!bulk) runWrite(this.stmts.tombDelete, doc.file);
   }
@@ -1547,14 +1629,34 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     const cached = this.bulkFolders?.get(dir);
     if (cached !== undefined) return cached;
     const depth = dir === "" ? 0 : dir.split("/").length;
+    if (this.bulkFolders !== null) {
+      // Bulk build: a plain insert with an id from the counter, because a
+      // RETURNING clause flushes FTS5's pending terms per row (#142).
+      if (this.bulkFolderId === 0) {
+        const max = this.stmts.folderMaxId.get() as { id: number } | undefined;
+        this.bulkFolderId = (max?.id ?? 0) + 1;
+      }
+      const id = this.bulkFolderId++;
+      runWrite(this.stmts.folderInsertBulk, id, dir, depth, gen);
+      this.bulkFolders.set(dir, id);
+      return id;
+    }
     const row = this.stmts.folderUpsert.get(dir, depth, gen) as
       | { id: number }
       | undefined;
-    if (row !== undefined) this.bulkFolders?.set(dir, row.id);
     if (row === undefined) {
       throw new Error(`folders row missing after upsert: ${dir}`);
     }
     return row.id;
+  }
+
+  /** Next id of a bulk build's file rows, seeded from MAX(id). */
+  private nextBulkFileId(): number {
+    if (this.bulkFileId === 0) {
+      const max = this.stmts.fileMaxId.get() as { id: number } | undefined;
+      this.bulkFileId = (max?.id ?? 0) + 1;
+    }
+    return this.bulkFileId++;
   }
 
   /** Remove a file's basename postings and any vocabulary term they orphan. */

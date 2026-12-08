@@ -189,8 +189,14 @@ export interface IndexDiffDoc extends IndexedDoc {
  * tombstone and repair a loaded basename index without the deleted doc.
  */
 export interface IndexDiff {
-  /** Added or modified docs, post-change. */
-  upsert: IndexDiffDoc[];
+  /**
+   * Added or modified docs, post-change.
+   *
+   * An Iterable, not an array (#142): the builder streams one chunk's notes
+   * inside the transaction instead of materialising the whole chunk — 500
+   * bodies at 50-59 MB of old space was the child's peak RSS.
+   */
+  upsert: Iterable<IndexDiffDoc>;
   /** Removed files (path + basename, for tombstones and index repair). */
   remove: { file: string; basename: string }[];
   /** Ignore fingerprint the diff was applied under. */
