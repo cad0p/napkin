@@ -71,7 +71,24 @@ export function statAllFiles(
   folder?: string,
   ignore?: Ignorer,
 ): FileMtimeEntry[] {
-  const files = listFiles(contentPath, { folder, ext: "md", ignore });
+  return statDirectory(
+    contentPath,
+    listFiles(contentPath, { folder, ext: "md", ignore }),
+  );
+}
+
+/**
+ * Stat the files of ONE directory (#148).
+ *
+ * The listing comes from the caller — {@link walkDirectories} hands out one
+ * directory at a time — so the entries of a freshness walk are bounded by the
+ * largest directory, never by the vault. Entry order is the listing's, which
+ * is what the diff consumes and what decides the order notes are re-read in.
+ */
+export function statDirectory(
+  contentPath: string,
+  files: string[],
+): FileMtimeEntry[] {
   const entries: FileMtimeEntry[] = [];
   for (const file of files) {
     let stat: fs.Stats;
@@ -117,11 +134,17 @@ export async function statAllFilesAsync(
   folder?: string,
   ignore?: Ignorer,
 ): Promise<FileMtimeEntry[]> {
-  const files = await listFilesAsync(contentPath, {
-    folder,
-    ext: "md",
-    ignore,
-  });
+  return statDirectoryAsync(
+    contentPath,
+    await listFilesAsync(contentPath, { folder, ext: "md", ignore }),
+  );
+}
+
+/** {@link statDirectory} off the event loop, same bounded concurrency. */
+export async function statDirectoryAsync(
+  contentPath: string,
+  files: string[],
+): Promise<FileMtimeEntry[]> {
   const entries = await mapBounded(
     files,
     DEFAULT_CONCURRENCY,
@@ -165,6 +188,80 @@ export interface FileDiff {
   toRemove: string[];
   /** True when nothing changed — the fast warm path. */
   unchanged: boolean;
+}
+
+/**
+ * Diff one directory's walk against the signatures the store holds for it
+ * (#148) — the per-directory half of `SqliteStore.diffAgainst`, with exactly
+ * its contract:
+ *
+ *  - a file changed when mtime OR size differs;
+ *  - a stored path absent from `current` is removed;
+ *  - a rename is a removal of the old path plus an addition of the new one,
+ *    because neither walk sees the pair as related;
+ *  - `toAdd` keeps the walk's order, `toRemove` the store's.
+ *
+ * Both inputs are one directory's, so the only structures are bounded by the
+ * largest directory rather than the vault — which is the point of the
+ * per-directory walk: 36k notes used to cost a whole-vault array, a Map and a
+ * Set on every search.
+ */
+export function diffDirectoryFiles(
+  stored: FileMtimeEntry[],
+  current: FileMtimeEntry[],
+): FileDiff {
+  if (stored.length === 0) {
+    return { toAdd: current, toRemove: [], unchanged: current.length === 0 };
+  }
+  const byFile = new Map<string, FileMtimeEntry>();
+  for (const entry of current) byFile.set(entry.file, entry);
+  const unchanged = new Set<string>();
+  const toRemove: string[] = [];
+  for (const row of stored) {
+    const entry = byFile.get(row.file);
+    if (entry === undefined) toRemove.push(row.file);
+    else if (entry.mtime === row.mtime && entry.size === row.size) {
+      unchanged.add(row.file);
+    }
+  }
+  const toAdd =
+    unchanged.size === 0
+      ? current
+      : current.filter((entry) => !unchanged.has(entry.file));
+  return {
+    toAdd,
+    toRemove,
+    unchanged: toAdd.length === 0 && toRemove.length === 0,
+  };
+}
+
+/**
+ * Collect the per-directory diffs of one walk into the one diff an apply
+ * consumes (#148).
+ *
+ * Only CHANGED paths are retained: an untouched vault accumulates nothing as
+ * the walk moves from directory to directory, and the result is
+ * indistinguishable from the whole-vault diff the walk used to build.
+ */
+export class FileDiffAccumulator {
+  private readonly added: FileMtimeEntry[] = [];
+  private readonly removed: string[] = [];
+
+  /** Fold one directory's diff in. */
+  add(diff: FileDiff): void {
+    if (diff.unchanged) return;
+    for (const entry of diff.toAdd) this.added.push(entry);
+    for (const file of diff.toRemove) this.removed.push(file);
+  }
+
+  /** The merged diff: additions in walk order, removals in folder order. */
+  finish(): FileDiff {
+    return {
+      toAdd: this.added,
+      toRemove: this.removed,
+      unchanged: this.added.length === 0 && this.removed.length === 0,
+    };
+  }
 }
 
 /**

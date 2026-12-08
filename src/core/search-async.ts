@@ -94,7 +94,7 @@ import {
   yieldToEventLoop,
 } from "../utils/async-io.js";
 import { loadConfig, resolveSearchEngine } from "../utils/config.js";
-import { listFilesAsync } from "../utils/files.js";
+import { listFilesAsync, walkDirectoriesAsync } from "../utils/files.js";
 import {
   buildBackoffActive,
   noteBuildFailure,
@@ -117,7 +117,12 @@ import {
 import { JsonStore } from "../utils/json-store.js";
 import { extractLinks } from "../utils/markdown.js";
 import { searchNames } from "../utils/name-search.js";
-import { type FileDiff, statAllFilesAsync } from "../utils/search-cache.js";
+import {
+  diffDirectoryFiles,
+  type FileDiff,
+  FileDiffAccumulator,
+  statDirectoryAsync,
+} from "../utils/search-cache.js";
 import {
   isFreshnessWindowOpen,
   markSearchWalkStale,
@@ -605,17 +610,56 @@ async function refreshStoreAsync(
     return;
   }
 
-  const current = await statAllFilesAsync(contentPath, undefined, ignorer);
+  const diff = await walkStoreDiffAsync(store, contentPath, ignorer);
   if (beforeStoreDiff !== null) await beforeStoreDiff();
-  await applyDiffOrRebuildAsync(
-    store,
-    contentPath,
-    configPath,
-    ignoreFp,
-    store.diffAgainst(current),
-  );
+  await applyDiffOrRebuildAsync(store, contentPath, configPath, ignoreFp, diff);
   // Recorded after the apply, so the window opens on a completed walk.
   recordSearchWalk(contentPath, memKey);
+}
+
+/**
+ * The freshness walk on the async path, one directory at a time (#148).
+ *
+ * Same change as the sync `walkStoreDiff`: list a directory, stat its files,
+ * diff it against that folder's stored rows (`folderEntries`, the
+ * `files_folder` index), then hand the event loop a turn before the next one.
+ * The async walk used to stat the whole vault into one array and diff it with
+ * `store.diffAgainst`, holding whole-vault structures for the length of the
+ * walk instead of one directory's.
+ *
+ * The diff is aggregated (only CHANGED paths, so an untouched vault stays
+ * empty) and applied exactly like the whole-vault one: a large diff still goes
+ * to the builder, and `vanishedPaths` still re-stats removals.
+ */
+export async function walkStoreDiffAsync(
+  store: QueryableIndexStore,
+  contentPath: string,
+  ignorer: Ignorer,
+): Promise<FileDiff> {
+  const stored = store.storedFolders();
+  const folderIds = new Map(stored.map((folder) => [folder.path, folder.id]));
+  const visited = new Set<string>();
+  const acc = new FileDiffAccumulator();
+  await walkDirectoriesAsync(
+    contentPath,
+    { ext: "md", ignore: ignorer },
+    async (folder, files) => {
+      visited.add(folder);
+      const id = folderIds.get(folder);
+      acc.add(
+        diffDirectoryFiles(
+          id === undefined ? [] : store.folderEntries(id),
+          await statDirectoryAsync(contentPath, files),
+        ),
+      );
+      await yieldToEventLoop();
+    },
+  );
+  for (const folder of stored) {
+    if (visited.has(folder.path)) continue;
+    acc.add(diffDirectoryFiles(store.folderEntries(folder.id), []));
+  }
+  return acc.finish();
 }
 
 /**

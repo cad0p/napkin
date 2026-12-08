@@ -21,6 +21,7 @@ import type {
   IndexedDoc,
   IndexSnapshot,
   QueryableIndexStore,
+  StoredFolder,
 } from "./index-store.js";
 import { JsonStore } from "./json-store.js";
 import {
@@ -1399,10 +1400,16 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
   }
 
   /**
-   * Compare a fresh stat walk against the stored signatures. The stored rows
-   * are streamed one at a time; the only whole-vault structure is the walk
-   * result the caller already holds. A file is changed when mtime OR size
-   * differs, like `diffFileMtimes`.
+   * Compare a fresh WHOLE-VAULT stat walk against the stored signatures. The
+   * stored rows are streamed one at a time; the only whole-vault structure is
+   * the walk result the caller already holds.
+   *
+   * The freshness walk no longer calls this (#148): it diffs one directory at
+   * a time through `storedFolders` / `folderEntries` and the shared
+   * `diffDirectoryFiles`, so a search never materializes a vault-wide stat
+   * array, Map and Set. This method stays as the whole-list reference those
+   * diffs are verified against. A file is changed when mtime OR size differs,
+   * like `diffFileMtimes`.
    */
   diffAgainst(current: FileMtimeEntry[]): FileDiff {
     this.ensureOpen();
@@ -1432,6 +1439,33 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
       toRemove,
       unchanged: toAdd.length === 0 && toRemove.length === 0,
     };
+  }
+
+  /**
+   * Every folder row, path-sorted (#148). Two statements, one bounded array:
+   * the folder count is the vault's directory count, not its note count.
+   */
+  storedFolders(): StoredFolder[] {
+    this.ensureOpen();
+    return this.cached(
+      "SELECT id, path FROM folders ORDER BY path",
+    ).all() as unknown as StoredFolder[];
+  }
+
+  /**
+   * One folder's stored signatures through the `files_folder` index (#148).
+   *
+   * This is what makes the per-directory walk cheap: the query touches the
+   * rows of one directory instead of scanning the files table, and the caller
+   * frees them before reading the next one. Empty for a folder the index does
+   * not know yet — a directory created since the last walk.
+   */
+  folderEntries(folderId: number): FileMtimeEntry[] {
+    this.ensureOpen();
+    return this.cached(
+      "SELECT path AS file, mtime, size FROM files WHERE folder_id = ? " +
+        "ORDER BY path",
+    ).all(folderId) as unknown as FileMtimeEntry[];
   }
 
   /** Stream indexed paths in order, optionally within a folder scope. */

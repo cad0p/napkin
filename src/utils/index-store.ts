@@ -82,6 +82,12 @@ export function isIncrementalIndexStore(
   return typeof (store as IncrementalIndexStore).saveDiff === "function";
 }
 
+/** A stored folder row: the directory, and the id its files carry. */
+export interface StoredFolder {
+  path: string;
+  id: number;
+}
+
 /**
  * A store search queries in place (#109) instead of loading a snapshot.
  *
@@ -97,8 +103,32 @@ export interface QueryableIndexStore extends IncrementalIndexStore, NameSource {
   /** Replace the whole index (cold build), in one transaction. */
   replaceAll(docs: IndexDiffDoc[], ignoreFingerprint: string): void;
   hasFile(file: string): boolean;
-  /** Diff a stat walk against the stored signatures, streaming the rows. */
+  /**
+   * Diff a whole-vault stat walk against the stored signatures, streaming the
+   * rows.
+   *
+   * Kept for callers that already hold the whole list, and as the reference
+   * the per-directory walk is verified against (#148): `folderEntries` plus
+   * `diffDirectoryFiles` must produce exactly this diff, one directory at a
+   * time.
+   */
   diffAgainst(current: FileMtimeEntry[]): FileDiff;
+  /**
+   * The index's folder rows, path-sorted (#148).
+   *
+   * A per-directory walk needs the stored directories as well as the ones it
+   * reaches on disk: a folder deleted outside the index keeps rows no walk
+   * visits, and only this list finds them. Bounded by the folder count, not
+   * the note count.
+   */
+  storedFolders(): StoredFolder[];
+  /**
+   * The stored signatures of ONE folder's notes, read through `files_folder`
+   * (#148). Same shape as a walk entry, so a directory's walk can be diffed
+   * against it without materializing the rest of the vault. A folder the
+   * index does not know yet has no rows, so its files are all additions.
+   */
+  folderEntries(folderId: number): FileMtimeEntry[];
   /** Stream indexed paths in order, optionally inside a folder scope. */
   scanPaths(folderScope: string | null): IterableIterator<string>;
   /**

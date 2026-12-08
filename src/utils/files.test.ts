@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import {
+  type DirectoryWalkOptions,
   getFileInfo,
   listFiles,
   listFolders,
@@ -10,6 +11,8 @@ import {
   readFile,
   resolveFile,
   suggestFile,
+  walkDirectories,
+  walkDirectoriesAsync,
 } from "./files.js";
 import { loadIgnorer } from "./ignore.js";
 import { createTempVault } from "./test-helpers.js";
@@ -86,6 +89,103 @@ describe("listFiles", () => {
 
     // Depth 2: the whole vault.
     expect(listFiles(vault.vaultPath, { maxDepth: 2 }).length).toBe(8);
+  });
+});
+
+describe("walkDirectories", () => {
+  /**
+   * Flatten a per-directory walk and check the shape the freshness walk
+   * relies on: one visit per directory, and each file reported by the
+   * directory that holds it (#148).
+   */
+  function walkFiles(vaultPath: string, opts: DirectoryWalkOptions): string[] {
+    const out: string[] = [];
+    const seen: string[] = [];
+    walkDirectories(vaultPath, opts, (folder, files) => {
+      seen.push(folder);
+      for (const file of files) {
+        expect(path.dirname(file)).toBe(folder === "" ? "." : folder);
+      }
+      out.push(...files);
+    });
+    expect(new Set(seen).size).toBe(seen.length);
+    return out.sort();
+  }
+
+  test("flattens to the listFiles listing, root folder included", () => {
+    expect(walkFiles(vault.vaultPath, { ext: "md" })).toEqual(
+      listFiles(vault.vaultPath, { ext: "md" }),
+    );
+    // The vault root is the "" folder, and "Projects/K Logic" is its own
+    // visit with its own single-note listing.
+    const perFolder = new Map<string, string[]>();
+    walkDirectories(vault.vaultPath, { ext: "md" }, (folder, files) => {
+      perFolder.set(folder, files);
+    });
+    expect(perFolder.get("")).toEqual(["README.md"]);
+    expect(perFolder.get("Projects/K Logic")).toEqual([
+      "Projects/K Logic/Meeting.md",
+    ]);
+    expect(perFolder.get("Projects")).toEqual(["Projects/Active Projects.md"]);
+  });
+
+  test("honors the ignore rules exactly like listFiles", () => {
+    fs.writeFileSync(
+      path.join(vault.vaultPath, ".napkinignore"),
+      "Projects/Active Projects.md\nResources/\n",
+    );
+    const { ignorer: ignore } = loadIgnorer(vault.vaultPath, vault.vaultPath);
+    expect(walkFiles(vault.vaultPath, { ext: "md", ignore })).toEqual(
+      listFiles(vault.vaultPath, { ext: "md", ignore }),
+    );
+    expect(walkFiles(vault.vaultPath, { ext: "md", ignore })).not.toContain(
+      "Resources/Runbooks/Deploy.md",
+    );
+  });
+
+  test("the async walk visits the same directories with the same files", async () => {
+    const sync: [string, string[]][] = [];
+    walkDirectories(vault.vaultPath, { ext: "md" }, (folder, files) => {
+      sync.push([folder, files]);
+    });
+    const async: [string, string[]][] = [];
+    await walkDirectoriesAsync(
+      vault.vaultPath,
+      { ext: "md" },
+      async (folder, files) => {
+        // A real turn on the event loop: the walk must await the visitor
+        // between directories, or these pushes land after it resolves.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        async.push([folder, files]);
+      },
+    );
+    expect(async).toEqual(sync);
+  });
+
+  test("reports a directory whose notes the ignore rules prune", () => {
+    const scoped = createTempVault({
+      "keep.md": "# keep",
+      "empty/sub/deep.md": "# deep",
+    });
+    try {
+      // "empty/sub/" is pruned by the ignore rules, so its notes are not
+      // walked — the directory itself still belongs to the walked set.
+      fs.writeFileSync(
+        path.join(scoped.vaultPath, ".napkinignore"),
+        "empty/\n",
+      );
+      const { ignorer: ignore } = loadIgnorer(
+        scoped.vaultPath,
+        scoped.vaultPath,
+      );
+      const folders: string[] = [];
+      walkDirectories(scoped.vaultPath, { ext: "md", ignore }, (folder) => {
+        folders.push(folder);
+      });
+      expect(folders).toEqual([""]);
+    } finally {
+      scoped.cleanup();
+    }
   });
 });
 
@@ -317,6 +417,30 @@ describe("symlink following", () => {
     expect(files).toContain("README.md");
     expect(files).toContain("linked-file.md");
     expect(files).not.toContain("broken.md");
+  });
+
+  test("walkDirectories follows symlinks and cycles like listFiles", () => {
+    const subdir = path.join(linkedVault.vaultPath, "a");
+    fs.mkdirSync(subdir, { recursive: true });
+    fs.writeFileSync(path.join(subdir, "inside.md"), "# inside");
+    fs.symlinkSync(linkedVault.vaultPath, path.join(subdir, "loop"));
+    fs.symlinkSync(tmpRoot, path.join(linkedVault.vaultPath, "mirror-a"));
+
+    const walked: string[] = [];
+    const folders: string[] = [];
+    walkDirectories(linkedVault.vaultPath, { ext: "md" }, (folder, files) => {
+      folders.push(folder);
+      walked.push(...files);
+    });
+    // Same listing as the whole-vault walk, cycle detected before re-entry.
+    expect(walked.sort()).toEqual(
+      listFiles(linkedVault.vaultPath, { ext: "md" }),
+    );
+    expect(walked).toContain("linked-dir/subdir/nested.md");
+    expect(walked).toContain("mirror-a/subdir/nested.md");
+    for (const folder of folders) {
+      expect(folder.startsWith("a/loop/a/")).toBe(false);
+    }
   });
 
   test("listFiles handles symlink cycles without infinite loop", () => {

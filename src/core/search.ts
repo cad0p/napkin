@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import MiniSearch from "minisearch";
 import { loadConfig, resolveSearchEngine } from "../utils/config.js";
-import { listFiles, SKIP_DIRS } from "../utils/files.js";
+import { listFiles, SKIP_DIRS, walkDirectories } from "../utils/files.js";
 import {
   buildBackoffActive,
   buildSearchGeneration,
@@ -33,13 +33,16 @@ import { JsonStore } from "../utils/json-store.js";
 import { extractLinks } from "../utils/markdown.js";
 import { searchNames } from "../utils/name-search.js";
 import {
+  diffDirectoryFiles,
   diffFileMtimes,
   type FileDiff,
+  FileDiffAccumulator,
   type FileMtimeEntry,
   type FileStatSig,
   type LinkTarget,
   linkTarget,
   statAllFiles,
+  statDirectory,
 } from "../utils/search-cache.js";
 import {
   isFreshnessWindowOpen,
@@ -2063,10 +2066,62 @@ function refreshStore(
     return;
   }
 
-  const current = statAllFiles(contentPath, undefined, ignorer);
-  applyStoreDiff(store, contentPath, ignoreFp, store.diffAgainst(current));
+  applyStoreDiff(
+    store,
+    contentPath,
+    ignoreFp,
+    walkStoreDiff(store, contentPath, ignorer),
+  );
   // Recorded after the apply, so the window opens on a completed walk.
   recordSearchWalk(contentPath, memKey);
+}
+
+/**
+ * The freshness walk, one directory at a time (#148).
+ *
+ * Every closed window used to stat the whole vault into one array, then diff it
+ * through `diffAgainst`: a vault-wide Map, a Set of unchanged paths and a
+ * second filter of the same array. Those are live per-walk structures, and on
+ * 36,052 notes they cost V8 a bigger heap that it never hands back.
+ *
+ * Instead: list one directory, stat its files, diff it against the rows the
+ * store keeps for that folder (`folderEntries`, the `files_folder` index) and
+ * drop both before the next directory. Peak extra memory is the largest
+ * directory's entry list; the contract is `diffAgainst`'s exactly.
+ *
+ * Folders the walk does not reach are walked as empty: a directory deleted
+ * outside napkin, or one the ignore rules now prune, keeps rows no walk visits
+ * and they have to be removed. Renames stay remove + add, because nothing here
+ * pairs an old path with a new one.
+ */
+export function walkStoreDiff(
+  store: QueryableIndexStore,
+  contentPath: string,
+  ignorer: Ignorer,
+): FileDiff {
+  const stored = store.storedFolders();
+  const folderIds = new Map(stored.map((folder) => [folder.path, folder.id]));
+  const visited = new Set<string>();
+  const acc = new FileDiffAccumulator();
+  walkDirectories(
+    contentPath,
+    { ext: "md", ignore: ignorer },
+    (folder, files) => {
+      visited.add(folder);
+      const id = folderIds.get(folder);
+      acc.add(
+        diffDirectoryFiles(
+          id === undefined ? [] : store.folderEntries(id),
+          statDirectory(contentPath, files),
+        ),
+      );
+    },
+  );
+  for (const folder of stored) {
+    if (visited.has(folder.path)) continue;
+    acc.add(diffDirectoryFiles(store.folderEntries(folder.id), []));
+  }
+  return acc.finish();
 }
 
 /**
