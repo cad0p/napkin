@@ -6,8 +6,10 @@ import { afterEach, describe, expect, test } from "vitest";
 import { land } from "../commands/land.js";
 import {
   ABANDONED_STATE_AGE_MS,
+  canonicalPath,
   continueOptions,
   LandConflictError,
+  LandError,
   type LandOptions,
   type LandResult,
   landPaths,
@@ -463,6 +465,41 @@ describe("a --vault spelled through a symlink (#138)", () => {
     );
     // the landed run's own state goes with it, alias spelling and all
     expect(readState(options(w), "run-1")).toBeUndefined();
+  });
+});
+
+describe("canonicalPath", () => {
+  function dir(): string {
+    return fs.mkdtempSync(path.join(os.tmpdir(), "napkin-land-canonical-"));
+  }
+
+  test("a symlink loop is refused, not returned unresolved", () => {
+    const root = dir();
+    try {
+      const a = path.join(root, "a");
+      const b = path.join(root, "b");
+      fs.symlinkSync(b, a);
+      fs.symlinkSync(a, b);
+      expect(() => canonicalPath(a)).toThrow(LandError);
+      expect(() => canonicalPath(a)).toThrow(
+        /cannot resolve .* to its physical path \(ELOOP\)/,
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a file used as a directory is refused (ENOTDIR)", () => {
+    const root = dir();
+    try {
+      const file = path.join(root, "file.txt");
+      fs.writeFileSync(file, "note\n");
+      expect(() => canonicalPath(path.join(file, "leaf"))).toThrow(
+        /to its physical path \(ENOTDIR\)/,
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

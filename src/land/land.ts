@@ -235,6 +235,14 @@ export function landStatePath(
  * (`--show-toplevel` resolves the cwd's symlinks). A path that does not
  * exist yet — a scratch dir land will create — keeps its missing tail on top
  * of the deepest ancestor that does.
+ *
+ * Only ENOENT walks up: a missing tail is land's own ("a scratch dir it will
+ * create"). Every other `realpath` failure (a file used as a directory, a
+ * symlink loop, an unreadable ancestor) leaves the physical spelling unknown,
+ * and every caller compares this value with git's physical paths or
+ * `repoRoot` joins — the never-carried exclusion among them. Returning the
+ * lexical spelling there is fail-open (the scratch would read as a second
+ * directory and its ops file could ride commit (a)), so it fails closed.
  */
 export function canonicalPath(target: string): string {
   const absolute = path.resolve(target);
@@ -244,7 +252,12 @@ export function canonicalPath(target: string): string {
     try {
       return path.join(fs.realpathSync(current), ...missing.reverse());
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "ENOENT") return absolute;
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT") {
+        throw new LandError(
+          `cannot resolve ${current} to its physical path (${code ?? "unknown"}): ${target} is compared with git's physical paths, so an unresolved spelling is refused`,
+        );
+      }
       const parent = path.dirname(current);
       if (parent === current) return absolute;
       missing.push(path.basename(current));
