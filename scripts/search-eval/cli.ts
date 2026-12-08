@@ -873,7 +873,14 @@ async function main(): Promise<number> {
   // Clicks are scored at CLICK_DEPTH (30): a shorter list cannot show a
   // rank 11-30 click, and a longer one must not credit ranks past 30 to
   // R@30, so a --limit below the depth is clamped up for this mode only.
-  if (opts.clicks !== null) limit = Math.max(limit, CLICK_DEPTH);
+  if (opts.clicks !== null) {
+    if (limit < CLICK_DEPTH) {
+      console.error(
+        `--limit ${limit} raised to ${CLICK_DEPTH}: clicks are scored at @${CLICK_DEPTH}`,
+      );
+    }
+    limit = Math.max(limit, CLICK_DEPTH);
+  }
   let folder = opts.folder;
 
   // Read at call time, not now: compare mode takes limit/folder from the

@@ -96,9 +96,10 @@ describe("--clicks on the fixture vault", () => {
 
   test("--limit is clamped to the click depth, never deeper than it", () => {
     const reports: Array<Record<string, unknown>> = [];
+    const errors: string[] = [];
     for (const limit of ["10", "100"]) {
       const out = path.join(dir, `clicks-limit${limit}.json`);
-      run([
+      const { stderr } = runCapturingStderr([
         "--vault",
         vault,
         "--clicks",
@@ -108,8 +109,12 @@ describe("--clicks on the fixture vault", () => {
         "--json",
         out,
       ]);
+      errors.push(stderr);
       reports.push(readJson(out));
     }
+    // The clamp is said out loud, not applied under the run's feet.
+    expect(errors[0]).toMatch(/--limit 10 raised to 30/);
+    expect(errors[1]).not.toMatch(/raised to 30/);
     const [shallow, deep] = reports;
     const shallowOptions = shallow.options as Record<string, number>;
     const deepOptions = deep.options as Record<string, number>;
