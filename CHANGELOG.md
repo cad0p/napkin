@@ -35,6 +35,7 @@ All notable changes to this project will be documented in this file.
 - *(land)* A landed run keeps no state, abandoned states are reclaimed after 14 days (closes #136) ([#145](https://github.com/cad0p/napkin/pull/145))
 - *(land)* Resolve a symlinked --vault and scratch to physical paths (closes #138) ([#146](https://github.com/cad0p/napkin/pull/146))
 - *(land)* Read and write paths under a clean filter (git-lfs) through git's filters (closes #139) ([#147](https://github.com/cad0p/napkin/pull/147))
+- *(search)* Publish the build lock with its owner instead of creating it empty (closes #159)
 
 ### 💼 Other
 
