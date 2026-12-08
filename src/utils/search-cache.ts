@@ -74,10 +74,33 @@ export function statAllFiles(
   const files = listFiles(contentPath, { folder, ext: "md", ignore });
   const entries: FileMtimeEntry[] = [];
   for (const file of files) {
-    const stat = fs.statSync(path.join(contentPath, file));
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(path.join(contentPath, file));
+    } catch (error) {
+      if (isVanishedError(error)) continue;
+      throw error;
+    }
     entries.push({ file, mtime: stat.mtimeMs, size: stat.size });
   }
   return entries;
+}
+
+/**
+ * True when a stat failed because the note is gone, not because the vault is
+ * broken (#140, F2).
+ *
+ * `ENOENT`/`ENOTDIR` mean the note was deleted — or one of its parent
+ * directories was — between the listing and the stat, the same tolerance
+ * `statFile` gives a note read. Dropping the entry is not just cheap: the
+ * incremental diff then removes an indexed note, so the results equal a
+ * search run after the delete. Anything else (`EACCES`, `EIO`, a network
+ * filesystem error) still throws: a vault that cannot be read must keep the
+ * whole-vault fallback rather than silently answer from a partial walk.
+ */
+function isVanishedError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
 }
 
 /**
@@ -99,10 +122,21 @@ export async function statAllFilesAsync(
     ext: "md",
     ignore,
   });
-  return mapBounded(files, DEFAULT_CONCURRENCY, async (file) => {
-    const stat = await fsp.stat(path.join(contentPath, file));
-    return { file, mtime: stat.mtimeMs, size: stat.size };
-  });
+  const entries = await mapBounded(
+    files,
+    DEFAULT_CONCURRENCY,
+    async (file): Promise<FileMtimeEntry | null> => {
+      try {
+        const stat = await fsp.stat(path.join(contentPath, file));
+        return { file, mtime: stat.mtimeMs, size: stat.size };
+      } catch (error) {
+        // Deleted mid-walk, exactly like the sync walk (#140, F2).
+        if (isVanishedError(error)) return null;
+        throw error;
+      }
+    },
+  );
+  return entries.filter((entry): entry is FileMtimeEntry => entry !== null);
 }
 
 /**
