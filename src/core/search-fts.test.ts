@@ -1,12 +1,13 @@
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { DEFAULT_CONFIG, saveConfig } from "../utils/config.js";
-import { resolveBuildEntry } from "../utils/fts-build.js";
+import * as ftsBuild from "../utils/fts-build.js";
 import {
   currentGeneration,
   FTS_TOKENIZER,
+  readBuildLock,
   resetFts5DetectionForTests,
   resetWarningsForTests,
   searchDir,
@@ -21,6 +22,24 @@ import {
 import { createTempVault } from "../utils/test-helpers.js";
 import { resetSearchIndexForTests, searchVault } from "./search.js";
 import { searchVaultAsync } from "./search-async.js";
+
+/**
+ * Wrap the build's synchronous entry points (#155).
+ *
+ * Where a build ran — the host's loop or a child process — is a call-site
+ * property, so the test asserts it instead of timing it. The wrappers call the
+ * real functions: a test that legitimately builds inline (the sync engine
+ * tests below) behaves exactly as before, and only the calls are counted.
+ */
+vi.mock("../utils/fts-build.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../utils/fts-build.js")>();
+  return {
+    ...actual,
+    buildSearchGeneration: vi.fn(actual.buildSearchGeneration),
+    runBuildFromArgv: vi.fn(actual.runBuildFromArgv),
+    spawnFtsBuildSync: vi.fn(actual.spawnFtsBuildSync),
+  };
+});
 
 /**
  * The FTS5 engine (#142, #96 step 2), end to end: the index is built, the
@@ -88,6 +107,119 @@ function generationFiles(v: TempVault): string[] {
   } catch {
     return [];
   }
+}
+
+/**
+ * How long the parent's loop may be frozen before this test calls it frozen.
+ *
+ * A gross backstop, never a budget (#155). What the test proves about
+ * delegation is structural: it asserts the parent ran none of the build's
+ * synchronous entry points while a builder child held the lock. A wall clock
+ * cannot carry that claim. An in-process build of this fixture takes
+ * milliseconds (7 ms for its 3 notes, 26 ms for 600, measured 2026-12-08 on
+ * the owner's laptop), so any bound a shared runner's jitter cannot reach is
+ * also a bound an in-process build cannot reach — and the 200 ms bound this
+ * replaces was exactly that: it fired on 214 ms of scheduler jitter (PR #153,
+ * a rerun passed) and left a real in-process build of the fixture invisible.
+ *
+ * What is left for the clock is the property a real vault makes visible: a
+ * parent that froze for the length of a build sits here for seconds. 2 s is
+ * ~10x the 214 ms that broke CI: that is a deliberate trade — the delegation
+ * half above is strictly stronger than the old 200 ms bound, the freeze half
+ * is 10x looser.
+ */
+const LOOP_FREEZE_BACKSTOP_MS = 2_000;
+
+/** A builder child, as the test drives it. */
+interface BuilderChild {
+  child: ReturnType<typeof spawn>;
+  /** The child's own report, parsed from its last stdout line after it exits. */
+  report: Promise<{ gen?: string; notes?: number; skipped?: boolean }>;
+  exit: Promise<number | null>;
+  /** Everything the child wrote to stderr, for a failure message. */
+  stderr: () => string;
+}
+
+/**
+ * Spawn the builder the product spawns — same entry, same argv shape — and
+ * parse the report it prints: the generation it published and the notes it
+ * wrote.
+ */
+function spawnBuilder(v: TempVault): BuilderChild {
+  const entry = ftsBuild.resolveBuildEntry();
+  const child = spawn(
+    process.execPath,
+    [
+      ...entry.loader,
+      entry.file,
+      "--config",
+      v.vaultPath,
+      "--vault",
+      v.vaultPath,
+    ],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+  let stdout = "";
+  let stderr = "";
+  child.stdout?.on("data", (chunk: Buffer) => {
+    stdout += chunk.toString("utf-8");
+  });
+  child.stderr?.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf-8");
+  });
+  const exit = new Promise<number | null>((resolve) => {
+    child.on("exit", (code) => resolve(code));
+  });
+  const report = exit.then(() => {
+    const last = stdout.trim().split("\n").filter(Boolean).pop();
+    if (last === undefined) return {};
+    try {
+      return JSON.parse(last) as {
+        gen?: string;
+        notes?: number;
+        skipped?: boolean;
+      };
+    } catch {
+      // Not the build's JSON: the exit code and stderr say what happened.
+      return {};
+    }
+  });
+  return { child, report, exit, stderr: () => stderr };
+}
+
+/**
+ * The pid that created a generation, read from its id.
+ *
+ * A generation id is `<time36>-<pid>-<n>` (newGenerationId): sortable by age,
+ * unique per process and call. The pid is what this test needs — whether the
+ * published generation was built HERE or in a child process.
+ */
+function generationOwner(gen: string | null): number | null {
+  const match = gen === null ? null : /^[0-9a-z]+-(\d+)-[0-9a-z]+$/.exec(gen);
+  return match === null ? null : Number(match[1]);
+}
+
+/**
+ * Wait until `pid` holds the vault's build lock.
+ *
+ * The child takes the lock before it walks the vault and releases it when the
+ * build is over, so this is the deterministic "a build is in flight" gate a
+ * fixed sleep cannot be: on a fast host the sleep outlived the whole build
+ * (the child had published and exited before the search ran, so the test
+ * asserted nothing about waiting), and on a loaded one it is a guess.
+ */
+async function waitForBuildLock(
+  v: TempVault,
+  pid: number | undefined,
+): Promise<void> {
+  if (pid === undefined) throw new Error("the builder child did not start");
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    const lock = readBuildLock(v.vaultPath);
+    if (lock !== null && lock.pid === pid) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error("the builder child never took the build lock");
 }
 
 /** Capture stderr for the warning assertions. */
@@ -322,7 +454,7 @@ describe("the FTS5 engine (#142)", () => {
     const before = inspect(v);
     expect(before.ftsRows).toBe(3);
 
-    const entry = resolveBuildEntry();
+    const entry = ftsBuild.resolveBuildEntry();
     const child = spawn(
       process.execPath,
       [
@@ -353,49 +485,71 @@ describe("the FTS5 engine (#142)", () => {
 
   test("a search during a build waits for CURRENT, never a frozen loop", async () => {
     const v = ftsVault();
-    const entry = resolveBuildEntry();
-    const child = spawn(
-      process.execPath,
-      [
-        ...entry.loader,
-        entry.file,
-        "--config",
-        v.vaultPath,
-        "--vault",
-        v.vaultPath,
-      ],
-      { stdio: "ignore" },
-    );
-    // Let the child take the build lock before this process looks for it,
-    // otherwise the search starts its own build (a valid outcome, but not
-    // the one this test measures).
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    // Measure the longest synchronous block while the build runs: the child
-    // must do the work, not this process.
-    let maxBlockMs = 0;
-    let last = Date.now();
-    const ticker = setInterval(() => {
-      const now = Date.now();
-      maxBlockMs = Math.max(maxBlockMs, now - last);
-      last = now;
-    }, 10);
-    let results: { file: string }[] = [];
+    const build = spawnBuilder(v);
     try {
-      results = await searchVaultAsync(v.vaultPath, v.vaultPath, "documented");
+      // Gate on the build lock, not on a sleep: the child owns the lock for
+      // the whole build, so the search starts while a build is provably in
+      // flight. What the search then does is not pinned: it may wait for this
+      // child, find it already published, or (its own cold store being
+      // unusable) spawn a builder of its own — a child in every shape, which
+      // is what the assertions below hold to.
+      await waitForBuildLock(v, build.child.pid);
+
+      // THE REAL CHECK: this process runs none of the build's synchronous
+      // entry points — not the builder itself, not the argv entry the child
+      // uses, not the blocking spawn — so the work is the child's.
+      const inProcess = vi.mocked(ftsBuild.buildSearchGeneration);
+      const fromArgv = vi.mocked(ftsBuild.runBuildFromArgv);
+      const blocking = vi.mocked(ftsBuild.spawnFtsBuildSync);
+      inProcess.mockClear();
+      fromArgv.mockClear();
+      blocking.mockClear();
+      // Sampled every 10 ms, only for the backstop below: a gap this size is
+      // a frozen loop, never scheduler noise (see LOOP_FREEZE_BACKSTOP_MS).
+      let maxGapMs = 0;
+      let lastTick = Date.now();
+      const ticker = setInterval(() => {
+        const now = Date.now();
+        maxGapMs = Math.max(maxGapMs, now - lastTick);
+        lastTick = now;
+      }, 10);
+      let results: { file: string }[] = [];
+      try {
+        results = await searchVaultAsync(
+          v.vaultPath,
+          v.vaultPath,
+          "documented",
+        );
+      } finally {
+        clearInterval(ticker);
+      }
+      const built = await build.report;
+      expect(build.child.exitCode, build.stderr()).toBe(0);
+
+      expect(results.map((r) => r.file)).toContain("notes/camel.md");
+      // The CHILD built the index this search answered from: the fixture's
+      // three notes are the ones it reports, and this process never entered
+      // the build.
+      expect(built.notes).toBe(3);
+      expect(inProcess).not.toHaveBeenCalled();
+      expect(fromArgv).not.toHaveBeenCalled();
+      expect(blocking).not.toHaveBeenCalled();
+      const state = inspect(v);
+      expect(state.tokenizer).toBe(FTS_TOKENIZER);
+      expect(state.ftsRows).toBe(3);
+      // End to end: the generation CURRENT names was created by another
+      // process. A generation id is `<time36>-<pid>-<n>` (newGenerationId),
+      // so this fails if the host ever publishes a build of its own, even
+      // through an entry point the wrappers above do not know about.
+      const owner = generationOwner(state.generation);
+      expect(owner).toBeTypeOf("number");
+      expect(owner).not.toBe(process.pid);
+      // A gross backstop, not a budget: see LOOP_FREEZE_BACKSTOP_MS.
+      expect(maxGapMs).toBeLessThan(LOOP_FREEZE_BACKSTOP_MS);
     } finally {
-      clearInterval(ticker);
-      await new Promise((resolve) => {
-        if (child.exitCode !== null) return resolve(null);
-        child.on("exit", resolve);
-      });
+      if (build.child.exitCode === null) build.child.kill("SIGKILL");
+      await build.exit;
     }
-    expect(results.length).toBeGreaterThan(0);
-    // 200 ms, not the gate's 50 ms: this asserts that the CHILD does the work
-    // (an in-process build blocks for seconds), while a loaded CI host adds
-    // scheduler jitter to a 10 ms sampling interval. The gate itself is
-    // measured by scripts outside the suite.
-    expect(maxBlockMs).toBeLessThan(200);
-    expect(inspect(v).tokenizer).toBe(FTS_TOKENIZER);
   }, 40_000);
 
   test("a query FTS5 cannot express still answers from the scan engine", () => {
