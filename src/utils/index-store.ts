@@ -318,9 +318,7 @@ export function reportIndexStoreFailure(
   const corrupt = CORRUPTION.test(message);
   try {
     // The next search must not inherit a handle this one just failed on.
-    // (Narrow and not reproduced, R2-6: a store opened for the same path
-    // between this point and the last release shares the file, so the
-    // deferred `discard()` below can rename the database out from under it.)
+    // R2-6 (suspected, not reproduced): the deferred discard() below can rename the database out from under a store opened meanwhile.
     stores.delete(`${configPath}sqlite`);
     const lease = leases.get(store);
     if (lease !== undefined && lease.count > 0) {
