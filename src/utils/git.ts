@@ -395,10 +395,19 @@ export function readAttributes(
   const args = ["check-attr", "--stdin", "-z"];
   if (options.source !== undefined) args.push(`--source=${options.source}`);
   args.push("filter", "text", "eol");
-  const result = gitOrThrow(args, {
-    cwd,
-    input: unique.map((repoPath) => `${repoPath}\0`).join(""),
-  });
+  let result: GitResult;
+  try {
+    result = gitOrThrow(args, {
+      cwd,
+      input: unique.map((repoPath) => `${repoPath}\0`).join(""),
+    });
+  } catch (error) {
+    // Every attribute error is a land refusal with advice, never a bare
+    // GitError that exits with the internal-error code.
+    throw new LandError(
+      `cannot read the git attributes of ${unique.length} path(s)${options.source === undefined ? "" : ` at ${options.source.slice(0, 12)}`}: ${(error as Error).message}; check the .gitattributes files (GIT_ATTR_SOURCE needs git ${ATTR_SOURCE_GIT_FLOOR}), then land again`,
+    );
+  }
   // -z output is a flat <path> NUL <attribute> NUL <value> NUL stream.
   const fields = result.stdout.toString("utf-8").split("\0");
   for (let index = 0; index + 2 < fields.length; index += 3) {
