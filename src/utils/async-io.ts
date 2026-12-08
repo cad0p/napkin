@@ -39,6 +39,18 @@ export const CPU_SLICE_CHARS = 2_000_000;
  */
 export const CPU_SLICE_FILES = 32;
 
+/**
+ * Text re-scanned per snippet-extraction slice, in UTF-16 units.
+ *
+ * Smaller than `CPU_SLICE_CHARS`: snippet extraction is a second pass over a
+ * note (split into lines, lowercase each, search each term) and only the
+ * top-N hits are rendered, so a slice is worth keeping well under a frame.
+ */
+export const SNIPPET_SLICE_CHARS = 500_000;
+
+/** Hits rendered per slice when the notes are short. */
+export const SNIPPET_SLICE_FILES = 8;
+
 /** Yield to the event loop: one macrotask turn, timers and I/O included. */
 export function yieldToEventLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
