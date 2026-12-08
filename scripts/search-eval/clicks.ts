@@ -42,6 +42,25 @@
  * A read is resolved to a vault-relative path through the vault's own file
  * list (exact path, then any path suffix, then a unique basename), so reads
  * written as bare note names or absolute paths still match.
+ *
+ * ## Which search a read belongs to
+ *
+ * A codemode script often runs several searches in one tool call
+ * (`Promise.allSettled([kb_search(a), kb_search(b), kb_search(c)])`) and the
+ * reads come later, so "the last search wins" would charge every click to
+ * `c` and drop `a`/`b`. Each search in a script keeps its own rendered
+ * result list, split out of the script's output at the result markers
+ * (`HINT: …` / `No results found.`); a read is attributed to the most recent
+ * search of that script that rendered its path, and to the script's latest
+ * search only when none of them rendered it. When a script's output cannot
+ * be split (the script sliced or relabelled the renderings), its searches
+ * share the union of the parsed paths — the most recent one then takes those
+ * reads, and `sharedResultScripts` counts them.
+ *
+ * The attribution is scoped to one script on purpose: a native `kb_search`
+ * still replaces the window with itself, even when two of them sit in one
+ * message, because that is the rule the research used and
+ * `--clicks-direct-only` has to reproduce its click set exactly.
  */
 
 import * as fs from "node:fs";
@@ -80,6 +99,8 @@ export interface ClickMiningStats {
   unresolvedReads: number;
   /** Codemode scripts whose `kb_search`/kb_read call had no literal argument. */
   unparsedCalls: number;
+  /** Codemode scripts whose output could not be split per nested search. */
+  sharedResultScripts: number;
   /** Distinct queries with at least one click. */
   queriesWithClicks: number;
 }
@@ -118,7 +139,16 @@ export function listSessionFiles(dir: string, until?: Date | null): string[] {
   };
   walk(dir);
   const files = until
-    ? out.filter((file) => fs.statSync(file).mtime <= until)
+    ? out.filter((file) => {
+        try {
+          return fs.statSync(file).mtime <= until;
+        } catch {
+          // A session file can vanish between the walk and the stat (a live
+          // sessions dir, a pruned corpus): skip it instead of aborting a
+          // long run over one file.
+          return false;
+        }
+      })
     : out;
   return files.sort();
 }
@@ -309,6 +339,35 @@ export function parseResultPaths(text: string): string[] {
   return out;
 }
 
+/**
+ * Split a codemode script's output into one block per rendered search.
+ *
+ * Every `kb_search` rendering ends with its own marker: the `HINT: …` line,
+ * or `No results found.` when the search matched nothing. A script that
+ * returns several searches' renderings (`Promise.allSettled` then join)
+ * therefore leaves one marker per search, in the order the script wrote
+ * them. Anything after the last marker (a label, a summary) is not a
+ * rendering and is dropped. `null` means the output carries no marker at
+ * all, so it cannot be attributed per search.
+ */
+export function splitRenderedResults(text: string): string[] | null {
+  const blocks: string[] = [];
+  let current: string[] = [];
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    const endsBlock =
+      trimmed.startsWith("HINT: ") || trimmed === "No results found.";
+    if (!endsBlock) {
+      current.push(line);
+      continue;
+    }
+    current.push(line);
+    blocks.push(current.join("\n"));
+    current = [];
+  }
+  return blocks.length === 0 ? null : blocks;
+}
+
 // ── Vault resolution ─────────────────────────────────────────────
 
 export interface VaultIndex {
@@ -394,7 +453,9 @@ function assistantContent(entry: unknown): unknown | null {
   return msg.content ?? null;
 }
 
-function toolResultText(entry: unknown): { id: string; text: string } | null {
+function toolResultText(
+  entry: unknown,
+): { id: string; name: string | null; text: string } | null {
   if (entry === null || typeof entry !== "object") return null;
   const message = (entry as Record<string, unknown>).message;
   if (message === null || typeof message !== "object") return null;
@@ -411,7 +472,62 @@ function toolResultText(entry: unknown): { id: string; text: string } | null {
     })
     .filter((part) => part.length > 0)
     .join("\n");
-  return { id, text };
+  const name = typeof msg.toolName === "string" ? msg.toolName : null;
+  return { id, name, text };
+}
+
+/** One search in the click window, with the paths its rendering listed. */
+interface WindowSearch {
+  query: string;
+  rendered: string[];
+}
+
+/** A call, plus the rendered result paths when it stands for a search. */
+interface MinedCall extends SessionCall {
+  rendered?: string[];
+  /** True for a call nested in a codemode script (F1's attribution unit). */
+  script?: boolean;
+}
+
+/** Rendered paths per nested call, and whether they had to be shared. */
+function renderPerNestedSearch(
+  nested: SessionCall[],
+  text: string | null,
+): { lists: string[][]; shared: boolean } {
+  const lists: string[][] = nested.map(() => []);
+  const searchIndexes: number[] = [];
+  for (let i = 0; i < nested.length; i++) {
+    if (nested[i].name === "kb_search") searchIndexes.push(i);
+  }
+  if (searchIndexes.length === 0) return { lists, shared: false };
+  const blocks = text === null ? null : splitRenderedResults(text);
+  if (blocks !== null && blocks.length === searchIndexes.length) {
+    for (let ordinal = 0; ordinal < searchIndexes.length; ordinal++) {
+      lists[searchIndexes[ordinal]] = parseResultPaths(blocks[ordinal]);
+    }
+    return { lists, shared: false };
+  }
+  // The script sliced or relabelled its renderings, so no rendering can be
+  // assigned to one search: each of them shares the parsed union, and the
+  // most recent one owns the reads no search in the window can claim alone.
+  const union = text === null ? [] : parseResultPaths(text);
+  for (const index of searchIndexes) lists[index] = [...union];
+  // Only a multi-search script loses something here: a single search's union
+  // is its own rendering.
+  return { lists, shared: text !== null && searchIndexes.length > 1 };
+}
+
+/** The most recent search in the window whose rendering listed `readArg`. */
+function latestSearchReturning(
+  searches: WindowSearch[],
+  readArg: string,
+): WindowSearch | null {
+  for (let i = searches.length - 1; i >= 0; i--) {
+    if (readMatchesReturned(readArg, searches[i].rendered) !== null) {
+      return searches[i];
+    }
+  }
+  return null;
 }
 
 /**
@@ -437,29 +553,41 @@ export async function mineClicks(
     clicks: 0,
     unresolvedReads: 0,
     unparsedCalls: 0,
+    sharedResultScripts: 0,
     queriesWithClicks: 0,
   };
   const byQuery = new Map<string, Set<string>>();
 
   for (const file of files) {
-    // Pass 1: toolCallId -> rendered result paths.
-    const results = new Map<string, string[]>();
+    // Pass 1: toolCallId -> the text of a search rendering. Only the shapes
+    // that can carry one are kept: a bash result is not a rendering, and a
+    // session's large outputs would otherwise sit in memory for nothing.
+    const results = new Map<string, string>();
     for await (const entry of jsonLines(file)) {
       stats.scannedLines++;
       const result = toolResultText(entry);
-      if (result !== null) {
-        results.set(result.id, parseResultPaths(result.text));
+      if (
+        result !== null &&
+        (result.name === null ||
+          result.name === "codemode" ||
+          result.name === "kb_search")
+      ) {
+        results.set(result.id, result.text);
       }
     }
 
     // Pass 2: calls in order, with the click window.
     let current: string | null = null;
     let since = 0;
-    let returned: string[] = [];
+    // The searches a read can be charged to: a codemode script's nested
+    // searches, which stay here until a newer search replaces them, or the
+    // one search of a native call.
+    let windowSearches: WindowSearch[] = [];
+    let inScript = false;
     for await (const entry of jsonLines(file)) {
       const content = assistantContent(entry);
       if (content === null) continue;
-      const calls: SessionCall[] = [];
+      const calls: MinedCall[] = [];
       for (const call of toolCalls(content)) {
         if (call.name === "codemode") {
           const code =
@@ -473,8 +601,16 @@ export async function mineClicks(
           } else if (code !== null) {
             const nested = nestedCalls(code);
             if (nested.length > 0) {
-              for (const inner of nested) {
-                calls.push({ ...inner, id: call.id });
+              const text =
+                call.id === null ? null : (results.get(call.id) ?? null);
+              const rendered = renderPerNestedSearch(nested, text);
+              if (rendered.shared) stats.sharedResultScripts++;
+              for (let i = 0; i < nested.length; i++) {
+                calls.push({
+                  ...nested[i],
+                  rendered: rendered.lists[i],
+                  script: true,
+                });
               }
               continue;
             }
@@ -496,13 +632,36 @@ export async function mineClicks(
           stats.searches++;
           const query = call.args?.query;
           if (typeof query !== "string" || query.trim().length === 0) {
+            // An unparsed search is still a search: the previous query is no
+            // longer live, so a read that follows must not be charged to it.
             stats.unparsedCalls++;
+            current = null;
+            since = 0;
+            windowSearches = [];
+            inScript = false;
             continue;
           }
           stats.queries++;
           current = query.trim();
           since = 0;
-          returned = call.id ? (results.get(call.id) ?? []) : [];
+          const rendered =
+            call.rendered ??
+            (call.id === null
+              ? []
+              : parseResultPaths(results.get(call.id) ?? ""));
+          const entry: WindowSearch = { query: current, rendered };
+          if (call.script) {
+            // A script's searches share one window: the first starts it, the
+            // rest join, so the read that follows can pick the one that
+            // rendered its path.
+            if (!inScript) windowSearches = [];
+            inScript = true;
+            windowSearches.push(entry);
+          } else {
+            // A native call replaces the window: the research's rule.
+            windowSearches = [entry];
+            inScript = false;
+          }
           if (!byQuery.has(current)) byQuery.set(current, new Set());
           continue;
         }
@@ -516,17 +675,28 @@ export async function mineClicks(
           stats.reads++;
           since++;
           let file: string | null = null;
+          let target: string = current;
           if (options.returnedOnly) {
-            file = readMatchesReturned(read, returned);
+            const owner = latestSearchReturning(windowSearches, read);
+            if (owner !== null) {
+              file = readMatchesReturned(read, owner.rendered);
+              target = owner.query;
+            }
           } else {
             file = resolveVaultPath(read, index);
+            if (file !== null) {
+              // A read of a path an earlier search in the same script
+              // rendered is that search's click, not the latest one's.
+              const owner = latestSearchReturning(windowSearches, file);
+              if (owner !== null) target = owner.query;
+            }
           }
           if (file === null) {
             stats.unresolvedReads++;
             continue;
           }
-          const target = byQuery.get(current);
-          if (target) target.add(file);
+          const bucket = byQuery.get(target);
+          if (bucket) bucket.add(file);
         }
       }
       if (!touched) since++;

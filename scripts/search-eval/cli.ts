@@ -70,6 +70,7 @@ import {
   roundReport,
 } from "./beir.js";
 import {
+  CLICK_DEPTH,
   type ClickMiningResult,
   DEFAULT_CLICK_WINDOW,
   formatClickSummary,
@@ -599,11 +600,13 @@ async function runClicksMode(opts: Options, ctx: EvalContext): Promise<number> {
 
   const queries = mined.clicks.map((entry) => entry.query);
   console.error(
-    `scoring ${queries.length} clicked queries, limit ${ctx.limit}${ctx.folder ? `, folder ${ctx.folder}` : ""}`,
+    `scoring ${queries.length} clicked queries, limit ${ctx.limit}, depth ${CLICK_DEPTH}${ctx.folder ? `, folder ${ctx.folder}` : ""}`,
   );
   const records = await runInChunks(ctx, queries, "clicks");
   const latency = summariseLatency(records);
-  const summary = scoreClicks(mined.clicks, rankedLists(records), ctx.limit);
+  // Fixed depth, like the labels: MRR@30 / R@30 read rank 30 whatever
+  // --limit the run happened to use (main clamps the search limit up to it).
+  const summary = scoreClicks(mined.clicks, rankedLists(records), CLICK_DEPTH);
   console.log(formatClickSummary(summary));
   console.log(
     `clicks: MRR@30 ${summary.mrrAt30.toFixed(4)}, R@10 ${summary.recallAt10.toFixed(4)}, R@30 ${summary.recallAt30.toFixed(4)} (${summary.queries} queries, ${summary.clicks} clicks; p50 ${latency.p50Ms.toFixed(0)} ms)`,
@@ -639,7 +642,7 @@ async function runClicksMode(opts: Options, ctx: EvalContext): Promise<number> {
       window: opts.clicksWindow,
       napkin: { version: readPackageVersion(), ...readGitState() },
       vault: vaultFingerprint(ctx.napkin),
-      options: { limit: ctx.limit, folder: ctx.folder },
+      options: { limit: ctx.limit, folder: ctx.folder, depth: CLICK_DEPTH },
       mining: stats,
       metrics: {
         queries: summary.queries,
@@ -861,6 +864,10 @@ async function main(): Promise<number> {
   const config = napkin.config() as { search?: { limit?: number } };
   let limit =
     opts.limit ?? Math.max(config.search?.limit ?? MIN_LIMIT, MIN_LIMIT);
+  // Clicks are scored at CLICK_DEPTH (30): a shorter list cannot show a
+  // rank 11-30 click, and a longer one must not credit ranks past 30 to
+  // R@30, so a --limit below the depth is clamped up for this mode only.
+  if (opts.clicks !== null) limit = Math.max(limit, CLICK_DEPTH);
   let folder = opts.folder;
 
   // Read at call time, not now: compare mode takes limit/folder from the

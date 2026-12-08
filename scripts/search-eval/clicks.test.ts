@@ -13,6 +13,7 @@ import {
   readMatchesReturned,
   resolveVaultPath,
   scoreClicks,
+  splitRenderedResults,
 } from "./clicks.js";
 import { formatShareReport, topShare } from "./share.js";
 
@@ -21,6 +22,9 @@ import { formatShareReport, topShare } from "./share.js";
 // codemode-nested pair, a read outside the click window, a read of a path the
 // search never rendered, a read of a note outside the vault, and a codemode
 // script whose query is a variable (unparseable, so it must not count).
+// fixtures-d runs three searches in one script and then reads: each read must
+// be charged to the search that rendered its path (not to the latest), and
+// the read after the unparseable search must be charged to nothing at all.
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 const fixtureDir = path.join(repoRoot, "scripts/fixtures/search-eval");
 const fixtureVault = path.join(fixtureDir, "vault");
@@ -68,6 +72,13 @@ const EXPECTED_CLICKS = [
     files: ["architecture/search-pipeline.md"],
   },
   { query: "alpha marker", files: ["notes/alpha.md"] },
+  // fixture-d: three searches in one codemode script.
+  {
+    query: "cache layers",
+    files: ["decisions/2026-01-05-search-cache-layers.md"],
+  },
+  { query: "alpha beta", files: ["notes/beta.md"] },
+  { query: "gamma outline", files: ["notes/gamma.md"] },
 ];
 
 describe("click mining on the committed session fixtures", () => {
@@ -78,15 +89,51 @@ describe("click mining on the committed session fixtures", () => {
     });
     expect(mined.clicks).toEqual(EXPECTED_CLICKS);
     expect(mined.stats).toMatchObject({
-      sessionFiles: 3,
-      searches: 8,
-      queries: 7,
-      reads: 9,
-      clicks: 8,
+      sessionFiles: 4,
+      searches: 12,
+      queries: 10,
+      reads: 12,
+      clicks: 11,
       unresolvedReads: 1,
-      unparsedCalls: 1,
-      queriesWithClicks: 6,
+      unparsedCalls: 2,
+      sharedResultScripts: 0,
+      queriesWithClicks: 9,
     });
+  });
+
+  test("a script's reads are charged to the search that rendered them", async () => {
+    const mined = await mineClicks({
+      sessionsDir: fixtureSessions,
+      vaultFiles: fixtureVaultFiles(),
+    });
+    const gamma = mined.clicks.find((entry) => entry.query === "gamma outline");
+    // The latest search of the script is "gamma outline"; the read that
+    // follows the reads of beta and the decision note is not its click.
+    expect(gamma?.files).toEqual(["notes/gamma.md"]);
+    const beta = mined.clicks.find((entry) => entry.query === "alpha beta");
+    expect(beta?.files).toEqual(["notes/beta.md"]);
+    // The first search of the script keeps its click: before the per-search
+    // result lists it lost every read to the last query.
+    const layers = mined.clicks.find((entry) => entry.query === "cache layers");
+    expect(layers?.files).toEqual([
+      "decisions/2026-01-05-search-cache-layers.md",
+    ]);
+  });
+
+  test("an unparseable search closes the previous query's window", async () => {
+    const mined = await mineClicks({
+      sessionsDir: fixtureSessions,
+      vaultFiles: fixtureVaultFiles(),
+    });
+    // fixture-d: the unparseable search follows "gamma outline", and the
+    // read after it is of notes/alpha.md. Charged to the previous query it
+    // would show up there; the read has no live query and belongs to nothing.
+    const alpha = mined.clicks.find((entry) => entry.query === "alpha beta");
+    expect(alpha?.files).not.toContain("notes/alpha.md");
+    const gamma = mined.clicks.find((entry) => entry.query === "gamma outline");
+    expect(gamma?.files).not.toContain("notes/alpha.md");
+    expect(mined.stats.reads).toBe(12);
+    expect(mined.stats.unparsedCalls).toBe(2);
   });
 
   test("--clicks-direct-only reproduces the research rule", async () => {
@@ -118,8 +165,8 @@ describe("click mining on the committed session fixtures", () => {
       returnedOnly: true,
     });
     expect(mined.stats).toMatchObject({
-      reads: 9,
-      clicks: 7,
+      reads: 12,
+      clicks: 10,
       unresolvedReads: 2,
     });
     const benchmark = mined.clicks.find(
@@ -146,7 +193,7 @@ describe("click mining on the committed session fixtures", () => {
     const sessions = path.join(scratch, "sessions");
     fs.cpSync(fixtureSessions, sessions, { recursive: true });
     const files = listSessionFiles(sessions);
-    expect(files.length).toBe(3);
+    expect(files.length).toBe(4);
     const stamp = (file: string, iso: string): void => {
       const when = new Date(iso);
       fs.utimesSync(file, when, when);
@@ -183,6 +230,37 @@ describe("session parsing", () => {
     ].join("\n");
     expect(parseResultPaths(text)).toEqual(["notes/a.md", "folder/notes/b.md"]);
     expect(parseResultPaths("No results found.")).toEqual([]);
+  });
+
+  test("splitRenderedResults cuts one block per rendered search", () => {
+    const hint =
+      "HINT: Use kb_read <file> to open a full file. Use kb_outline <file> to see its structure.";
+    const text = [
+      "Script completed",
+      "Output:",
+      "",
+      "**notes/a.md**",
+      "  … (a.md match)",
+      "",
+      hint,
+      "",
+      "**notes/b.md**",
+      "",
+      hint,
+      "",
+      "No results found.",
+      "",
+      "--- done ---",
+    ].join("\n");
+    const blocks = splitRenderedResults(text);
+    expect(blocks?.length).toBe(3);
+    expect(blocks?.map((block) => parseResultPaths(block))).toEqual([
+      ["notes/a.md"],
+      ["notes/b.md"],
+      [],
+    ]);
+    // Output with no rendering marker cannot be attributed per search.
+    expect(splitRenderedResults("Script completed\nOutput:\n42")).toBeNull();
   });
 
   test("nestedCalls parses codemode scripts and skips variables", () => {
@@ -227,8 +305,9 @@ describe("vault path resolution", () => {
   test("exact path, suffix and bare basename", () => {
     expect(resolveVaultPath("notes/alpha.md", index)).toBe("notes/alpha.md");
     expect(
+      // An absolute read of the vault: the longest path suffix matches.
       resolveVaultPath(
-        "/home/pier/personal/github/Goldmine/open-source/guides/running-benchmarks.md",
+        "/srv/vault/open-source/guides/running-benchmarks.md",
         index,
       ),
     ).toBe("open-source/guides/running-benchmarks.md");

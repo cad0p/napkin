@@ -63,16 +63,44 @@ describe("--clicks on the fixture vault", () => {
     const report = readJson(out);
     expect(report.mode).toBe("clicks");
     expect(report.mining).toMatchObject({
-      sessionFiles: 3,
-      searches: 8,
-      queriesWithClicks: 6,
-      clicks: 8,
+      sessionFiles: 4,
+      searches: 12,
+      queriesWithClicks: 9,
+      clicks: 11,
     });
     const metrics = report.metrics as Record<string, number>;
-    expect(metrics.queries).toBe(6);
-    expect(metrics.clicks).toBe(8);
+    expect(metrics.queries).toBe(9);
+    expect(metrics.clicks).toBe(11);
     expect(metrics.mrrAt30).toBeGreaterThan(0);
     expect(metrics.recallAt10).toBeLessThanOrEqual(1);
+  }, 120_000);
+
+  test("--limit is clamped to the click depth, never deeper than it", () => {
+    const reports: Array<Record<string, unknown>> = [];
+    for (const limit of ["10", "100"]) {
+      const out = path.join(dir, `clicks-limit${limit}.json`);
+      run([
+        "--vault",
+        vault,
+        "--clicks",
+        path.join(fixtureDir, "sessions"),
+        "--limit",
+        limit,
+        "--json",
+        out,
+      ]);
+      reports.push(readJson(out));
+    }
+    const [shallow, deep] = reports;
+    const shallowOptions = shallow.options as Record<string, number>;
+    const deepOptions = deep.options as Record<string, number>;
+    // Both report the fixed @30 depth; --limit 10 is clamped up to 30
+    // results so a rank 11-30 click can still be seen.
+    expect(shallowOptions.depth).toBe(30);
+    expect(deepOptions.depth).toBe(30);
+    expect(shallowOptions.limit).toBe(30);
+    expect(deepOptions.limit).toBe(100);
+    expect(deep.metrics).toEqual(shallow.metrics);
   }, 120_000);
 });
 
