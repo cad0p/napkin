@@ -282,6 +282,8 @@ function prepareAll(db: DatabaseSync): Stmts {
         "ON CONFLICT(path) DO UPDATE SET gen = excluded.gen " +
         "RETURNING id",
     ),
+    // RETURNING id: one round trip per note instead of an upsert plus a
+    // lookup, which a 36k-note build pays 36k times (#142).
     fileUpsert: db.prepare(
       "INSERT INTO files(" +
         "path, folder_id, basename, basename_lc, depth, mtime, size, ino, gen, name_len" +
@@ -290,7 +292,8 @@ function prepareAll(db: DatabaseSync): Stmts {
         "folder_id = excluded.folder_id, basename = excluded.basename, " +
         "basename_lc = excluded.basename_lc, depth = excluded.depth, " +
         "mtime = excluded.mtime, size = excluded.size, gen = excluded.gen, " +
-        "name_len = excluded.name_len",
+        "name_len = excluded.name_len " +
+        "RETURNING id",
     ),
     fileIdByPath: db.prepare("SELECT id FROM files WHERE path = ?"),
     fileDelete: db.prepare("DELETE FROM files WHERE path = ?"),
@@ -452,6 +455,17 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
   private lastUsedAt = Date.now();
   /** This process wrote a lease file for `gen` (#142). */
   private holdsLease = false;
+  /**
+   * Folder ids resolved during a build (#142): a folder is touched once
+   * instead of once per note in it, which is one avoided upsert per note.
+   */
+  private bulkFolders: Map<string, number> | null = null;
+  /**
+   * Link-count deltas accumulated across a build's transactions and applied
+   * once at finalize (#142): 174k upserts on a text primary key, spread over
+   * 72 transactions, was seconds of the build budget.
+   */
+  private bulkCounts: Map<string, number> | null = null;
 
   private constructor(
     private readonly configPath: string,
@@ -879,7 +893,7 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
    * between the old and new link sets. Deletes write a tombstone and drop
    * the file's basename postings.
    */
-  saveDiff(diff: IndexDiff): void {
+  saveDiff(diff: IndexDiff, opts: { bulk?: boolean } = {}): void {
     this.ensureOpen();
     const db = this.db;
     // The FTS rows are written whenever the table exists and the caller has
@@ -889,6 +903,9 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     // below) instead of serving a stale hit.
     const claimsComplete = this.ftsPopulated();
     const fts = this.prepareFtsWrites();
+    const bulk = opts.bulk === true;
+    if (bulk && this.bulkCounts === null) this.bulkCounts = new Map();
+    if (bulk && this.bulkFolders === null) this.bulkFolders = new Map();
     db.exec("BEGIN IMMEDIATE");
     try {
       const gen = this.bumpGen();
@@ -911,18 +928,29 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
       }
       let missingContent = false;
       for (const doc of diff.upsert) {
-        this.upsertDoc(gen, doc, doc.outgoingLinks, countDeltas, fts);
+        this.upsertDoc(gen, doc, doc.outgoingLinks, countDeltas, fts, bulk);
         if (fts !== null && doc.content === undefined) missingContent = true;
       }
       runWrite(this.stmts.setMeta, "ignore_fp", diff.ignoreFingerprint);
       if (claimsComplete && missingContent) this.setTokenizer("");
-      this.applyCountDeltas(countDeltas);
+      if (bulk && this.bulkCounts !== null) {
+        // Deferred: finalizeBuild applies the whole build's tallies in one
+        // pass over the keys instead of one upsert per link per transaction.
+        for (const [key, delta] of countDeltas) {
+          this.bulkCounts.set(key, (this.bulkCounts.get(key) ?? 0) + delta);
+        }
+      } else {
+        this.applyCountDeltas(countDeltas);
+      }
       db.exec("COMMIT");
     } catch (err) {
       this.rollback();
       throw err;
     }
-    this.shrinkMemoryAfterWrite();
+    // A bulk write (the builder's 500-note chunk) does not shrink: releasing
+    // the page cache between chunks re-reads every b-tree page from disk, and
+    // the whole build is ONE write. finalizeBuild shrinks once at the end.
+    if (!bulk) this.shrinkMemoryAfterWrite();
   }
 
   /**
@@ -1075,10 +1103,36 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
       // Optimization is an optimization: the counts below still gate the
       // publish.
     }
+    // Apply the tallies the build deferred, in one transaction per build.
+    if (this.bulkCounts !== null && this.bulkCounts.size > 0) {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        this.applyCountDeltas(this.bulkCounts);
+        this.db.exec("COMMIT");
+      } catch (error) {
+        this.rollback();
+        throw error;
+      }
+      this.bulkCounts.clear();
+    }
+    // Build the vocabulary from the postings: one statement for the whole
+    // vault, instead of one insert per basename term.
+    try {
+      this.db.exec(
+        "INSERT OR IGNORE INTO name_vocab(term) SELECT DISTINCT term FROM name_terms",
+      );
+    } catch {
+      // An empty build has nothing to derive; the table is already right.
+    }
     const notes = this.ftsPresent ? this.markFtsComplete() : this.fileCount();
+    // One shrink for the whole build (see saveDiff's bulk flag): the b-tree
+    // pages the write touched are not needed again by this process.
+    this.shrinkMemoryAfterWrite();
     // The journal mode is a property of the FILE, so this is the last
     // structural step before the caller renames it into place.
     this.db.exec("PRAGMA journal_mode = WAL");
+    this.bulkFolders = null;
+    this.bulkCounts = null;
     return { notes, fts: this.ftsPresent };
   }
 
@@ -1411,9 +1465,11 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     fileId: number,
     file: string,
     content: string,
+    /** A fresh generation: no row exists, so no delete is needed. */
+    fresh = false,
   ): void {
     const columns = ftsColumns(content, file);
-    runFtsWrite(fts.delete, fileId);
+    if (!fresh) runFtsWrite(fts.delete, fileId);
     runFtsWrite(
       fts.insert,
       fileId,
@@ -1432,13 +1488,16 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     targets: string[],
     countDeltas: Map<string, number>,
     fts: FtsWrites | null = null,
+    /** Every doc in this write is new (a build): skip the old-row probes. */
+    bulk = false,
   ): void {
     const dir = parentDir(doc.file);
     const folderId = this.touchFolder(dir, gen);
-    const existed = this.stmts.fileIdByPath.get(doc.file) !== undefined;
+    const existed = bulk
+      ? false
+      : this.stmts.fileIdByPath.get(doc.file) !== undefined;
     const analysis = analyzeName(doc.basename);
-    runWrite(
-      this.stmts.fileUpsert,
+    const row = this.stmts.fileUpsert.get(
       doc.file,
       folderId,
       doc.basename,
@@ -1448,10 +1507,7 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
       doc.size,
       gen,
       analysis.length,
-    );
-    const row = this.stmts.fileIdByPath.get(doc.file) as
-      | { id: number }
-      | undefined;
+    ) as { id: number } | undefined;
     if (row === undefined) {
       throw new Error(`files row missing after upsert: ${doc.file}`);
     }
@@ -1460,13 +1516,20 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     if (!existed) {
       for (const [term, tf] of analysis.terms) {
         runWrite(this.stmts.nameInsert, term, row.id, tf);
-        runWrite(this.stmts.vocabInsert, term);
+        // The vocabulary is derived from name_terms, so a build fills it with
+        // ONE `SELECT DISTINCT` at the end instead of an insert per term —
+        // ~290k statements over the owner vault (#142).
+        if (!bulk) runWrite(this.stmts.vocabInsert, term);
       }
     }
-    for (const { target } of this.linksOf(row.id)) {
-      bumpDelta(countDeltas, linkCountKey(linkTarget(target)), -1);
+    if (!bulk) {
+      // A fresh row has no links to retract, and a fresh generation has no
+      // tombstones: the build skips two round trips per note.
+      for (const { target } of this.linksOf(row.id)) {
+        bumpDelta(countDeltas, linkCountKey(linkTarget(target)), -1);
+      }
+      runWrite(this.stmts.linksDelete, row.id);
     }
-    runWrite(this.stmts.linksDelete, row.id);
     for (const target of targets) {
       runWrite(this.stmts.linkInsert, row.id, target);
       bumpDelta(countDeltas, linkCountKey(linkTarget(target)), 1);
@@ -1474,17 +1537,20 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
     // One row per note, keyed by files.id: the metadata and the FTS columns
     // of a note commit in the same transaction (#142).
     if (fts !== null && doc.content !== undefined) {
-      this.writeFtsRow(fts, row.id, doc.file, doc.content);
+      this.writeFtsRow(fts, row.id, doc.file, doc.content, bulk);
     }
-    runWrite(this.stmts.tombDelete, doc.file);
+    if (!bulk) runWrite(this.stmts.tombDelete, doc.file);
   }
 
   /** Upsert a folder row and bump its generation; returns the folder id. */
   private touchFolder(dir: string, gen: number): number {
+    const cached = this.bulkFolders?.get(dir);
+    if (cached !== undefined) return cached;
     const depth = dir === "" ? 0 : dir.split("/").length;
     const row = this.stmts.folderUpsert.get(dir, depth, gen) as
       | { id: number }
       | undefined;
+    if (row !== undefined) this.bulkFolders?.set(dir, row.id);
     if (row === undefined) {
       throw new Error(`folders row missing after upsert: ${dir}`);
     }
@@ -1500,10 +1566,17 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
   }
 
   private applyCountDeltas(deltas: Map<string, number>): void {
+    let negative = false;
     for (const [key, delta] of deltas) {
-      if (delta !== 0) runWrite(this.stmts.countBump, key, delta);
+      if (delta === 0) continue;
+      if (delta < 0) negative = true;
+      runWrite(this.stmts.countBump, key, delta);
     }
-    runWrite(this.stmts.countPrune);
+    // Prune only after a retraction: `DELETE ... WHERE n <= 0` cannot use an
+    // index, so it scans every target — 40k rows per transaction, 72 times in
+    // a build, for a predicate that cannot hold when every delta was positive
+    // (#142's build budget).
+    if (negative) runWrite(this.stmts.countPrune);
   }
 
   private rollback(): void {

@@ -172,7 +172,10 @@ function flushBatch(
   docs: BatchDoc[],
   ignoreFingerprint: string,
 ): void {
-  store.saveDiff({ upsert: docs, remove: [], ignoreFingerprint });
+  store.saveDiff(
+    { upsert: docs, remove: [], ignoreFingerprint },
+    { bulk: true },
+  );
 }
 
 /**

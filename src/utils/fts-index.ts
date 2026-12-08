@@ -162,8 +162,26 @@ export interface FtsColumns {
 
 /** Letters, numbers, marks and private-use code points: what a token is. */
 const TOKEN_RE = /[\p{L}\p{N}\p{M}\p{Co}]+/gu;
-/** An identifier with an internal capital: the camelCase signal in a note. */
-const CAMEL_RE = /[A-Za-z][A-Za-z0-9]*[A-Z][A-Za-z0-9]*/g;
+/**
+ * A lowercase letter or digit directly followed by a capital: the only place
+ * a camelCase identifier can be split.
+ *
+ * The scan is driven by SIGNALS, not by words. Iterating every word of a
+ * note allocates a match array per word (1,300 per note on the owner vault),
+ * which measured 5 s for 36,000 notes; a signal appears a few dozen times per
+ * note, and the identifier around it is then sliced directly.
+ */
+const CAMEL_SIGNAL_RE = /[a-z0-9](?=[A-Z])/g;
+
+/** True for the characters an identifier is made of (A-Z, a-z, 0-9, _). */
+function isIdentChar(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95
+  );
+}
 /** Bound on the parts column of ONE note, in characters. */
 const PARTS_MAX_CHARS = 64 * 1024;
 /**
@@ -197,12 +215,19 @@ export function ftsColumns(content: string, file: string): FtsColumns {
   const { meta, body } = splitFrontmatter(content);
   const h1 = firstHeading(body);
   const title = h1 === null ? basename : basename + " " + h1;
+  // Collected in two passes instead of one concatenation: 'basename dir body'
+  // would COPY the note (2.9 GB over an owner vault) just to run a regex over
+  // it, which is the builder's largest avoidable allocation.
+  const seen = new Set<string>();
+  const tokens: string[] = [];
+  const headingChars = collectCamel(basename + " " + folder, seen, tokens);
+  collectCamel(body, seen, tokens, PARTS_MAX_CHARS - headingChars);
   return {
     title,
     path: folder,
     meta,
     body,
-    parts: camelParts(basename + " " + folder + " " + body),
+    parts: tokens.join(" "),
   };
 }
 
@@ -217,20 +242,24 @@ export function splitFrontmatter(content: string): {
   if (content.slice(0, firstBreak).trimEnd() !== "---") {
     return { meta: "", body: content };
   }
-  const lines = content.slice(firstBreak + 1).split("\n");
-  let end = -1;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trimEnd();
+  // Scanned by index, not by splitting the note into lines: an 80 KB note is
+  // 1,000 line strings, and the builder does this 36,000 times.
+  let lineStart = firstBreak + 1;
+  while (lineStart <= content.length) {
+    const lineEnd = content.indexOf("\n", lineStart);
+    const end = lineEnd === -1 ? content.length : lineEnd;
+    const line = content.slice(lineStart, end).trimEnd();
     if (line === "---" || line === "...") {
-      end = i;
-      break;
+      const metaEnd = Math.max(firstBreak + 1, lineStart - 1);
+      return {
+        meta: content.slice(firstBreak + 1, metaEnd),
+        body: content.slice(end + 1),
+      };
     }
+    if (lineEnd === -1) break;
+    lineStart = end + 1;
   }
-  if (end < 0) return { meta: "", body: content };
-  return {
-    meta: lines.slice(0, end).join("\n"),
-    body: lines.slice(end + 1).join("\n"),
-  };
+  return { meta: "", body: content };
 }
 
 /** The note's first H1 line, or null. Scans at most H1_SCAN_LINES lines. */
@@ -255,11 +284,34 @@ export function firstHeading(body: string): string | null {
 export function camelParts(text: string): string {
   const seen = new Set<string>();
   const out: string[] = [];
+  collectCamel(text, seen, out);
+  return out.length === 0 ? "" : out.join(" ");
+}
+
+/**
+ * Append the split identifiers of `text` to `out`, deduplicated through
+ * `seen`, stopping once `maxChars` characters have been collected. Returns
+ * the number of characters added, so a caller can share one budget across
+ * several strings.
+ */
+function collectCamel(
+  text: string,
+  seen: Set<string>,
+  out: string[],
+  maxChars: number = PARTS_MAX_CHARS,
+): number {
   let chars = 0;
-  let full = false;
-  for (const match of text.matchAll(CAMEL_RE)) {
+  let full = maxChars <= 0;
+  for (const match of text.matchAll(CAMEL_SIGNAL_RE)) {
     if (full) break;
-    const ident = match[0];
+    const at = match.index;
+    // Widen the signal to the identifier that contains it.
+    let start = at;
+    while (start > 0 && isIdentChar(text.charCodeAt(start - 1))) start--;
+    let end = at + 1;
+    while (end < text.length && isIdentChar(text.charCodeAt(end))) end++;
+    const ident = text.slice(start, end);
+    if (ident.length < 2) continue;
     if (seen.has(ident)) continue;
     seen.add(ident);
     const parts = splitIdentifier(ident);
@@ -268,7 +320,7 @@ export function camelParts(text: string): string {
       if (part.length > MAX_PART_CHARS) continue;
       // The budget is checked per part: one long identifier must not blow the
       // bound before the outer loop can stop.
-      if (chars >= PARTS_MAX_CHARS) {
+      if (chars >= maxChars) {
         full = true;
         break;
       }
@@ -276,7 +328,7 @@ export function camelParts(text: string): string {
       chars += part.length + 1;
     }
   }
-  return out.length === 0 ? "" : out.join(" ");
+  return chars;
 }
 
 /**
@@ -394,11 +446,7 @@ let generationCounter = 0;
 export function newGenerationId(now: number = Date.now()): string {
   generationCounter = (generationCounter + 1) % 0x100000;
   return (
-    now.toString(36) +
-    "-" +
-    process.pid +
-    "-" +
-    generationCounter.toString(36)
+    now.toString(36) + "-" + process.pid + "-" + generationCounter.toString(36)
   );
 }
 
