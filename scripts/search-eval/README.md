@@ -46,9 +46,23 @@ What counts:
   codemode shape is the majority of the corpus today. `--clicks-direct-only`
   mines the native shape only — that is the rule the #96 research used, and the
   only one that reproduces its numbers.
-- **Window.** A read counts as the click of the search before it when at most
-  `--clicks-window` (default 4) tool calls separate them, and a later search
-  resets the window.
+- **Which search a read belongs to.** A native call keeps the research's
+  rule: the read is charged to the latest search. A `codemode` script can run
+  several searches in one tool call (`Promise.allSettled` of three literal
+  searches is common), so each of its searches keeps the result list its own
+  rendering produced and a read is charged to the most recent one that
+  rendered the path — otherwise every click of the script lands on its last
+  query. When a script's output cannot be split per search (it sliced or
+  relabelled the renderings) its searches share the parsed union, the latest
+  one takes those reads as before, and `stats.sharedResultScripts` counts
+  those scripts.
+- **Window.** A read counts as the click of the search before it while fewer
+  than `--clicks-window` (default 4) units have passed since that search. A
+  unit is one read inside the window, or one message that carried tool calls
+  and neither a search nor a read (one unit per message, however many calls it
+  made); a prose-only message says nothing about the search and is not
+  counted. A later search resets the count, and a search whose query is not a
+  literal closes the window instead of leaving the previous query live.
 - **Resolution.** A read is mapped to the vault's own file list: exact path,
   then the longest matching path suffix (absolute reads of the vault), then a
   unique basename (bare `kb_read some-note`). Reads outside the window, of
@@ -60,10 +74,13 @@ What counts:
   discards the queries where the agent read a note it already knew.
 - **Metrics**, with `best` the best rank of any clicked note:
   `MRR@30 = 1/(best+1)` when `best < 30`, else `0`; `R@10` and `R@30` are the
-  share of the query's clicked notes found in the top 10 / the recorded list
-  (30 by default); a query whose clicked notes are all missing contributes 0.
-  The harness draws the ranked lists at `--limit` (minimum 30), so `R@30` is
-  really "inside the recorded list".
+  share of the query's clicked notes found in the top 10 / in the top 30; a
+  query whose clicked notes are all missing contributes 0. The depth is fixed
+  at 30 whatever `--limit` says: the ranked lists are drawn at `--limit` but
+  never shorter than 30 (a smaller `--limit` is raised to 30 for this mode,
+  so a rank 11-30 click can still be seen), and a rank past 30 is a miss for
+  both `MRR@30` and `R@30` — `--limit 10` and `--limit 100` report the same
+  numbers. The JSON records both (`options.limit`, `options.depth`).
 - `--session-until <iso>` ignores session files modified after an instant, so
   a number can be pinned to a fixed corpus instead of a growing directory.
 
@@ -142,6 +159,17 @@ mirrors, and the recommended five include non-commercial sources. The
 `workflow_dispatch` workflow `.github/workflows/search-eval-beir.yml`
 downloads SciFact and NFCorpus (~5 MB) at run time and uploads only scores.
 
+Both ends treat the dataset name and the ids as untrusted, because they become
+paths. The directory must be named after a dataset `beir.ts` lists in
+`BEIR_DATASETS` (the converter refuses anything else), the workflow checks its
+`datasets` input against the same list and builds the URL and the vault path
+only from a validated name, every archive is fetched with
+`curl --proto '=https'` and verified against a pinned sha256 before it is
+unzipped (the mirror is not content-addressed), and a document id goes through
+`sanitiseDocId` — separators and anything outside `[A-Za-z0-9._-]`
+percent-encoded, runs of dots collapsed, leading dots dropped — with the
+resolved note path asserted to stay inside the vault.
+
 ## Reproducing a run
 
 The numbers below were taken on a copy of the maintainer's vault — never on the
@@ -174,19 +202,21 @@ explained instead of guessed at.
 
 ## Recorded numbers
 
-Measured 2026-12-08 on a copy of the maintainer's vault (`/data/tmp/fts-research/vault`, 35,857 notes, fingerprint `sha256:45664a2c…`) with the engine at napkin 0.14.0, commit `57a2536`; this harness working tree differs from that commit (no `src/` change, so the engine is main's). Every query ran at `--limit 30` with the vault's freshness window (0: walk on every search). The "#96 today" column is what the issue quotes from the research snapshot (`62a81ca`); "this run" is what the commands above print now.
+Measured 2026-12-08 on a copy of the maintainer's vault (`/data/tmp/fts-research/vault`, 35,857 notes, fingerprint `sha256:45664a2c…`) with the engine at napkin 0.14.0. Every query ran at `--limit 30` with the vault's freshness window (0: walk on every search). The "#96 today" column is what the issue quotes from the research snapshot (`62a81ca`); "this run" is what the commands above print now.
 
 | report | #96 today | this run | why it differs |
 | --- | --- | --- | --- |
 | click MRR@30 / R@10 / R@30, native calls only (the #96 rule) | 0.137 / 0.374 / 0.535 | **0.1378 / 0.3785 / 0.5433** | reproduced; the corpus grew (182 → 181 queries, 246 → 243 clicks, and two queries' click sets changed), which is the whole of the ±0.01 |
-| same, native + codemode calls | — | 0.1812 / 0.5073 / 0.6334 (423 queries, 581 clicks) | informational, not comparable to the issue: a bigger, different query set (mined from 1,200 session files), which scores higher because a read after a codemode search is more often a read of a ranked result |
-| largest one-file share of top-10s | 96.4% | **96.4%** (1,665/1,728) | reproduced, and the same note holds it: `personal/github/pc-control/guides/2026-10-28-audit-an-absorb-main-merge.md` |
+| same, native + codemode calls | — | 0.1812 / 0.5073 / 0.6334 (423 queries, 581 clicks) — **pre-F1 attribution** | informational, not comparable to the issue: a bigger, different query set (mined from 1,200 session files), which scores higher because a read after a codemode search is more often a read of a ranked result. The click mining has since changed (each script's searches keep their own rendered results), so this row is the pre-fix attribution and will be re-measured |
+| largest one-file share of top-10s | 96.4% | **96.4%** (1,665/1,728) | reproduced, and the same note holds it both times (a 1.7 MB project-history note; the run JSON names it) |
 | RSS / anon / heapUsed after 20 searches | ~300 / 251 / 118 MB | **261.3 / 212.3 / 73.4 MB** | the engine, measured: the baseline commit reads 327 / 278 / 131 with the same probe minutes apart — see below |
 | RSS growth, search 1 → 20 | +206 MB | +179.5 MB | |
 | peak RSS over 20 searches | 394.7 MB | 342.7 MB | |
 | search p50 | 2,322 ms | 1,980 ms | |
 | SciFact nDCG@10 / R@100 | 0.345 / 0.590 | **0.3450 / 0.5903** | reproduced (MRR@10 0.3259, 0 empty results, 5,183 notes, p50 261 ms) |
 | NFCorpus nDCG@10 / R@100 / empty results | 0.246 / 0.212 / 15 | **0.2454 / 0.2117 / 15** | within 0.0002 nDCG@10 and 0.0001 R@100: the same conversion, a different tie order in the fresh index |
+
+**What each row was stamped with.** Every JSON records the harness HEAD it was written at (`napkin.gitSha`) and whether that tree was dirty (`napkin.gitDirty`), and the engine under test is whatever `src/` built there. `src/` has not changed since `57a2536` (`git diff 57a2536 -- src/` is empty), so every row measures that engine; the harness trees were not all clean, and the stamps differ per row. `clicks-direct`, `share-vault` and `rss-vault-snippets` are stamped `69b54fc4` with `gitDirty: true`; `beir-scifact` and `beir-nfcorpus` are stamped `69b54fc4`, clean; the repeats quoted in the RSS section are `rss-vault` at `57a2536`, also dirty. So no row comes from a clean `57a2536` tree — the engine is that commit's, the harness is not — and a row re-measured later should be quoted with the stamp it carries rather than as a reproduction of the research's conditions.
 
 Inputs, for anyone re-running: the native-shape click run saw 1,199 session files / 1,346,549 lines (549 searches, 264 in-window reads, 243 clicks over 181 queries); the both-shapes run saw 1,200 files (1,626 searches, 630 reads, 581 clicks over 423 queries, and 62 codemode calls whose query is not a literal); the share run covered the full 1,728-query set in ~75 minutes; the load average at probe time was 1.93/3.77/6.76 on 10 cores.
 
