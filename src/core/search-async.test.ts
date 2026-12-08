@@ -2,6 +2,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import { Napkin } from "../sdk.js";
+import {
+  peakInFlightBytes,
+  READ_BUDGET_ENV,
+  resetReadBudgetForTests,
+} from "../utils/async-io.js";
 import { listFiles, listFilesAsync } from "../utils/files.js";
 import { loadIgnorer } from "../utils/ignore.js";
 import { statAllFiles, statAllFilesAsync } from "../utils/search-cache.js";
@@ -240,6 +245,71 @@ describe("searchAsync identity (#102)", () => {
     expect(() =>
       searchVaultPaginated(v.vaultPath, v.vaultPath, "project", { page: 99 }),
     ).toThrow("Page 99 exceeds total pages");
+  });
+});
+
+describe("overlapping searches and the read budget (#140)", () => {
+  const MiB = 1024 * 1024;
+
+  test("a write made while another search walks is visible to the next (F1)", async () => {
+    const v = vault(corpus(200));
+    const n = new Napkin(v.path, { searchFreshnessMs: 600_000 });
+    resetSearchIndexForTests();
+    dropSearchStoreFiles(v.vaultPath);
+    // Warm store and an open freshness window.
+    expect((await n.searchAsync("alpha")).length).toBeGreaterThan(0);
+
+    // The write happens while the window is open, then two searches start
+    // together: A forces a walk and takes the dirty set; B overlaps A.
+    // Without per-vault serialization B takes an empty set, sees the window
+    // open and skips — 0 hits for a note created before B started.
+    n.create({
+      path: "Inbox/race-note.md",
+      content: "# race\nracemarkeronly\n",
+    });
+    const a = n.searchAsync("alpha", { freshnessMs: 0 });
+    const b = n.searchAsync("racemarkeronly");
+    const [aResults, bResults] = await Promise.all([a, b]);
+
+    expect(aResults.length).toBeGreaterThan(0);
+    expect(bResults.map((r) => r.file)).toContain("Inbox/race-note.md");
+    expect(n.search("racemarkeronly").map((r) => r.file)).toContain(
+      "Inbox/race-note.md",
+    );
+  });
+
+  test("the refresh, content scan and snippets stay inside the read budget (F3)", async () => {
+    const note = (i: number) =>
+      `# big ${i}\nneedle\n${"filler ".repeat((2 * MiB) / 7)}`;
+    const files: Record<string, string> = {};
+    for (let i = 0; i < 6; i++) files[`Notes/big-${i}.md`] = note(i);
+    const v = vault(files);
+    const opts = { limit: 10 };
+
+    process.env[READ_BUDGET_ENV] = "5";
+    resetReadBudgetForTests();
+    try {
+      resetSearchIndexForTests();
+      dropSearchStoreFiles(v.vaultPath);
+      const cold = await searchVaultAsync(
+        v.vaultPath,
+        v.vaultPath,
+        "needle",
+        opts,
+      );
+      expect(cold).toHaveLength(6);
+      // 6 x 2 MiB notes, a 5 MiB budget: at most two resident at a time for
+      // the cold build, the content scan and snippet rendering alike.
+      expect(peakInFlightBytes()).toBeGreaterThan(0);
+      expect(peakInFlightBytes()).toBeLessThanOrEqual(5 * MiB);
+      // The bound is not a different answer.
+      expect(cold).toEqual(
+        searchVault(v.vaultPath, v.vaultPath, "needle", opts),
+      );
+    } finally {
+      delete process.env[READ_BUDGET_ENV];
+      resetReadBudgetForTests();
+    }
   });
 });
 

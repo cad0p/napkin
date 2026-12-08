@@ -84,19 +84,22 @@ import {
   CPU_SLICE_FILES,
   DEFAULT_CONCURRENCY,
   mapBounded,
+  readFileWithBudget,
+  readFileWithIndexedSize,
+  SliceMeter,
   SNIPPET_SLICE_CHARS,
   SNIPPET_SLICE_FILES,
-  yieldToEventLoop,
 } from "../utils/async-io.js";
 import { loadConfig } from "../utils/config.js";
 import { listFilesAsync } from "../utils/files.js";
 import { type Ignorer, loadIgnorer } from "../utils/ignore.js";
 import {
+  acquireQueryStore,
   createIndexStore,
   type IndexDiffDoc,
   type IndexStore,
-  isQueryableIndexStore,
   type QueryableIndexStore,
+  releaseQueryStore,
   reportIndexStoreFailure,
 } from "../utils/index-store.js";
 import { JsonStore } from "../utils/json-store.js";
@@ -130,87 +133,49 @@ import {
   type SearchResult,
 } from "./search.js";
 
-/** One note's text plus the stat its index row needs. */
-interface RawDoc {
-  file: string;
-  content: string;
-  mtime: number;
-  size: number;
-}
-
-/** Read one note's text and stat, or throw (the caller treats it as vanished). */
-async function readRawDoc(vaultPath: string, file: string): Promise<RawDoc> {
-  const fullPath = path.join(vaultPath, file);
-  const [content, stat] = await Promise.all([
-    fsp.readFile(fullPath, "utf-8"),
-    fsp.stat(fullPath),
-  ]);
-  return { file, content, mtime: stat.mtimeMs, size: stat.size };
-}
-
-/** Read a note's text for the content scan; null when it vanished mid-search. */
-async function readNoteContentAsync(
+/** Read one note and turn it into the index row it needs. */
+async function readRawDoc(
   vaultPath: string,
   file: string,
-): Promise<string | null> {
-  try {
-    return await fsp.readFile(path.join(vaultPath, file), "utf-8");
-  } catch {
-    return null;
-  }
+): Promise<IndexDiffDoc> {
+  return readFileWithBudget(
+    path.join(vaultPath, file),
+    ({ content, mtime, size }) => ({
+      file,
+      basename: path.basename(file, ".md"),
+      mtime,
+      size,
+      // Own the targets: see ownString — sliced strings retain content.
+      outgoingLinks: extractLinks(content).wikilinks.map(ownString),
+    }),
+  );
 }
 
 /**
- * Turn a batch of read notes into index rows — the CPU half of the read, the
- * link extraction and the string copy `ownString` explains (a sliced regex
- * capture would retain the whole note text in the index, defeating #85).
+ * Read and index `files` as a per-file pipeline inside the process read
+ * budget (#140): read → extract links → drop the text → release the permit.
  *
- * Sliced and yielding: this is the per-note work whose cost grows with vault
- * size, and it is the reason a batch is converted before the next is read
- * (holding every note's text would reintroduce the memory #85 removed).
- */
-async function rawDocsToDocs(
-  raw: readonly (RawDoc | null)[],
-): Promise<IndexDiffDoc[]> {
-  const docs: IndexDiffDoc[] = [];
-  for (let start = 0; start < raw.length; start += CPU_SLICE_FILES) {
-    const end = Math.min(raw.length, start + CPU_SLICE_FILES);
-    for (let i = start; i < end; i++) {
-      const item = raw[i];
-      if (item === null) continue;
-      const { wikilinks } = extractLinks(item.content);
-      docs.push({
-        file: item.file,
-        basename: path.basename(item.file, ".md"),
-        mtime: item.mtime,
-        size: item.size,
-        // Own the targets: see ownString — sliced strings retain content.
-        outgoingLinks: wikilinks.map(ownString),
-      });
-    }
-    await yieldToEventLoop();
-  }
-  return docs;
-}
-
-/**
- * Read and index `files` in batches, dropping notes that vanished between the
- * walk and the read — the same tolerance `tryReadDoc` gives the sync path.
- * Docs keep the listing order, which decides the store's file ids.
+ * Notes that vanished between the walk and the read are dropped — the same
+ * tolerance `tryReadDoc` gives the sync path. Docs keep the listing order,
+ * which decides the store's file ids, and the shared slice meter yields every
+ * `CPU_SLICE_CHARS` of note text (or `CPU_SLICE_FILES` notes), so link
+ * extraction cannot run as one unbroken microtask chain.
  */
 async function readDocs(
   vaultPath: string,
   files: readonly string[],
 ): Promise<IndexDiffDoc[]> {
-  const docs: IndexDiffDoc[] = [];
-  for (let start = 0; start < files.length; start += DEFAULT_CONCURRENCY) {
-    const batch = files.slice(start, start + DEFAULT_CONCURRENCY);
-    const raw = await Promise.all(
-      batch.map((file) => readRawDoc(vaultPath, file).catch(() => null)),
-    );
-    for (const doc of await rawDocsToDocs(raw)) docs.push(doc);
-  }
-  return docs;
+  const slices = new SliceMeter(CPU_SLICE_CHARS, CPU_SLICE_FILES);
+  const rows = await mapBounded(files, DEFAULT_CONCURRENCY, async (file) => {
+    try {
+      const doc = await readRawDoc(vaultPath, file);
+      await slices.charge(doc.size);
+      return doc;
+    } catch {
+      return null;
+    }
+  });
+  return rows.filter((doc): doc is IndexDiffDoc => doc !== null);
 }
 
 /**
@@ -222,9 +187,19 @@ async function readDocs(
  * between reads is sliced by characters: one note can be megabytes, so a
  * slice budget in files alone would not bound it.
  */
+/**
+ * One note the content scan will read, with the size the index knows for it.
+ * The size is the read-budget admission; a note larger than the index said is
+ * topped up after the read (see `readFileWithIndexedSize`).
+ */
+export interface ScanTarget {
+  file: string;
+  size: number;
+}
+
 export async function contentScanAsync(
   contentPath: string,
-  files: Iterable<string>,
+  files: Iterable<ScanTarget>,
   terms: string[],
 ): Promise<Map<string, number>> {
   const tf = new Map<string, number>();
@@ -232,33 +207,33 @@ export async function contentScanAsync(
   const lowerTerms = terms.map((t) => t.toLowerCase());
   const all = [...files];
   const counts = new Array<number>(all.length).fill(0);
+  // Shared by every worker: "chars since the last yield" is a property of the
+  // pipeline, so the loop turns every CPU_SLICE_CHARS over all notes rather
+  // than once per worker.
+  const slices = new SliceMeter(CPU_SLICE_CHARS);
 
-  for (let start = 0; start < all.length; start += DEFAULT_CONCURRENCY) {
-    const batch = all.slice(start, start + DEFAULT_CONCURRENCY);
-    const contents = await Promise.all(
-      batch.map((file) => readNoteContentAsync(contentPath, file)),
-    );
-
-    // Count in character-budgeted slices; the map is filled afterwards, in
-    // candidate order, never in slice order.
-    let sliceStart = 0;
-    let sliceChars = 0;
-    for (let i = 0; i < contents.length; i++) {
-      sliceChars += contents[i]?.length ?? 0;
-      if (sliceChars < CPU_SLICE_CHARS && i !== contents.length - 1) continue;
-      for (let j = sliceStart; j <= i; j++) {
-        const content = contents[j];
-        if (content === null) continue;
-        counts[start + j] = countTermHits(content, lowerTerms);
-      }
-      sliceStart = i + 1;
-      sliceChars = 0;
-      await yieldToEventLoop();
+  // Per-file pipeline (#140): read one note, count it into its own index,
+  // drop the text and release the permit before the next read. counts[i] is
+  // written by index, so the term map below is filled in candidate order —
+  // never in completion order — and tie-breaking is unchanged.
+  await mapBounded(all, DEFAULT_CONCURRENCY, async (target, index) => {
+    try {
+      await readFileWithIndexedSize(
+        path.join(contentPath, target.file),
+        target.size,
+        async (content) => {
+          counts[index] = countTermHits(content, lowerTerms);
+          await slices.charge(content.length);
+        },
+      );
+    } catch {
+      // A note deleted or made unreadable mid-search is skipped silently,
+      // exactly like the sync scan's readNoteContent returning null.
     }
-  }
+  });
 
   for (let i = 0; i < all.length; i++) {
-    if (counts[i] > 0) tf.set(all[i], counts[i]);
+    if (counts[i] > 0) tf.set(all[i].file, counts[i]);
   }
   return tf;
 }
@@ -338,6 +313,44 @@ async function applyStoreDiffAsync(
     })),
     ignoreFingerprint: ignoreFp,
   });
+}
+
+/**
+ * Per-vault refresh mutex (#140, F1).
+ *
+ * Two overlapping searches used to race on the one destructive piece of
+ * process state a vault has: `takeSearchFreshness` pops the dirty set, and
+ * B could take it (or see an open window with an empty set) while A was still
+ * walking, so a note created before B started was invisible to B — the async
+ * API exists precisely so a host can overlap calls.
+ *
+ * Serialize, do not coalesce: B waits for A's refresh and then runs its OWN,
+ * so B applies every path written before B started. Joining A's refresh would
+ * be wrong — A may have taken the dirty set before the write. Content scans
+ * stay concurrent; only the refresh is per-vault exclusive, and the cold
+ * build is included (it writes the store A and B share).
+ */
+const refreshTails = new Map<string, Promise<void>>();
+
+async function withVaultRefreshLock<T>(
+  contentPath: string,
+  refresh: () => Promise<T>,
+): Promise<T> {
+  const previous = refreshTails.get(contentPath) ?? Promise.resolve();
+  // A failed refresh must not poison the next waiter: B runs its own and
+  // reports its own outcome, exactly as if A had not overlapped it.
+  const run = previous.catch(() => {}).then(refresh);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  refreshTails.set(contentPath, tail);
+  try {
+    return await run;
+  } finally {
+    if (refreshTails.get(contentPath) === tail)
+      refreshTails.delete(contentPath);
+  }
 }
 
 /**
@@ -422,31 +435,26 @@ async function renderHitsAsync(
 ): Promise<SearchResult[]> {
   if (hits.length === 0) return [];
   const contextLines = opts?.contextLines ?? config.search.contextLines;
-  const contents = await mapBounded(hits, DEFAULT_CONCURRENCY, (hit) =>
-    readNoteContentAsync(contentPath, hit.file),
-  );
+  const results = new Array<SearchResult>(hits.length);
+  const slices = new SliceMeter(SNIPPET_SLICE_CHARS, SNIPPET_SLICE_FILES);
 
-  const results: SearchResult[] = [];
-  let sliceStart = 0;
-  let sliceChars = 0;
-  for (let i = 0; i < hits.length; i++) {
-    sliceChars += contents[i]?.length ?? 0;
-    if (
-      sliceChars < SNIPPET_SLICE_CHARS &&
-      i - sliceStart + 1 < SNIPPET_SLICE_FILES &&
-      i !== hits.length - 1
-    ) {
-      continue;
-    }
-    for (let j = sliceStart; j <= i; j++) {
-      results.push(
-        renderHit(hits[j], contents[j] ?? "", query, opts, contextLines),
+  // Per-hit pipeline under the same process read budget (#140, F5): a large
+  // `limit` no longer holds the whole top-N in memory at once, and a note is
+  // released as soon as its snippet is rendered.
+  await mapBounded(hits, DEFAULT_CONCURRENCY, async (hit, index) => {
+    try {
+      await readFileWithBudget(
+        path.join(contentPath, hit.file),
+        async ({ content }) => {
+          results[index] = renderHit(hit, content, query, opts, contextLines);
+          await slices.charge(content.length);
+        },
       );
+    } catch {
+      // Vanished since the scan: rendered with no text, like the sync path.
+      results[index] = renderHit(hit, "", query, opts, contextLines);
     }
-    sliceStart = i + 1;
-    sliceChars = 0;
-    await yieldToEventLoop();
-  }
+  });
   return results;
 }
 
@@ -469,9 +477,11 @@ async function searchViaStoreAsync(
   query: string,
   opts: SearchOptions | undefined,
 ): Promise<SearchResult[]> {
-  await refreshStoreAsync(store, contentPath, ignorer, ignoreFp, freshnessMs);
+  await withVaultRefreshLock(contentPath, () =>
+    refreshStoreAsync(store, contentPath, ignorer, ignoreFp, freshnessMs),
+  );
 
-  const { basenameScores, scanFiles } = store.readSnapshot(() => {
+  const { basenameScores, scanTargets } = store.readSnapshot(() => {
     // Basename BM25 over the SQL postings. Statistics (document count, mean
     // field length, document frequency) stay whole-vault; only the hits are
     // restricted to the folder scope, exactly like the in-memory path.
@@ -484,13 +494,13 @@ async function searchViaStoreAsync(
     }
     return {
       basenameScores: scores,
-      scanFiles: [...store.scanPaths(folderScope)],
+      scanTargets: [...store.scanEntries(folderScope)],
     };
   });
 
   const contentTf = await contentScanAsync(
     contentPath,
-    scanFiles,
+    scanTargets,
     contentTerms(query),
   );
   if (basenameScores.size === 0 && contentTf.size === 0) return [];
@@ -536,9 +546,14 @@ async function searchInMemoryAsync(
     folderScope,
     query,
   );
+  // Same admission as the store path: the in-memory docs carry the size.
+  const scanTargets: ScanTarget[] = scanFiles.map((file) => ({
+    file,
+    size: view.docs.get(file)?.size ?? 0,
+  }));
   const contentTf = await contentScanAsync(
     contentPath,
-    scanFiles,
+    scanTargets,
     contentTerms(query),
   );
   const hits = rankHits(
@@ -581,8 +596,10 @@ export async function searchVaultAsync(
   );
   const folderScope = normalizeFolderScope(contentPath, opts?.path);
 
-  const store = createIndexStore(configPath);
-  if (isQueryableIndexStore(store)) {
+  // A lease, not a bare handle (#140, F4): overlapping searches share the
+  // process-wide store, and it must not be closed under a live call.
+  const store = acquireQueryStore(configPath);
+  if (store !== null) {
     try {
       return await searchViaStoreAsync(
         store,
@@ -615,7 +632,7 @@ export async function searchVaultAsync(
         true,
       );
     } finally {
-      store.release();
+      releaseQueryStore(store);
     }
   }
 
@@ -629,7 +646,9 @@ export async function searchVaultAsync(
     ignoreFp,
     freshnessMs,
     folderScope,
-    store,
+    // Not queryable: the vault's store is `JsonStore`, and the in-memory
+    // resolution loads its snapshot through the same cached instance.
+    createIndexStore(configPath),
     false,
   );
 }

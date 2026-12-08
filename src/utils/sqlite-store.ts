@@ -705,19 +705,30 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
 
   /** Stream indexed paths in order, optionally within a folder scope. */
   *scanPaths(folderScope: string | null): IterableIterator<string> {
+    for (const entry of this.scanEntries(folderScope)) yield entry.file;
+  }
+
+  /**
+   * {@link scanPaths} plus each file's indexed size (#140): the async content
+   * scan takes its read-budget permit from this column instead of paying a
+   * stat per note.
+   */
+  *scanEntries(
+    folderScope: string | null,
+  ): IterableIterator<{ file: string; size: number }> {
     this.ensureOpen();
     const stmt =
       folderScope === null
-        ? this.db.prepare("SELECT path FROM files ORDER BY path")
+        ? this.db.prepare("SELECT path, size FROM files ORDER BY path")
         : this.db.prepare(
-            "SELECT path FROM files WHERE path >= ? AND path < ? ORDER BY path",
+            "SELECT path, size FROM files WHERE path >= ? AND path < ? ORDER BY path",
           );
     const rows = (
       folderScope === null
         ? stmt.iterate()
         : stmt.iterate(`${folderScope}/`, `${folderScope}0`)
-    ) as Iterable<{ path: string }>;
-    for (const row of rows) yield row.path;
+    ) as Iterable<{ path: string; size: number }>;
+    for (const row of rows) yield { file: row.path, size: row.size };
     holdUntilHere(stmt);
   }
 

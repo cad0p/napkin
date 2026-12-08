@@ -5,12 +5,13 @@ import { loadConfig } from "../utils/config.js";
 import { listFiles, SKIP_DIRS } from "../utils/files.js";
 import { type Ignorer, loadIgnorer } from "../utils/ignore.js";
 import {
+  acquireQueryStore,
   createIndexStore,
   type IndexDiffDoc,
   type IndexSnapshot,
   type IndexStore,
-  isQueryableIndexStore,
   type QueryableIndexStore,
+  releaseQueryStore,
   reportIndexStoreFailure,
   resetIndexStoresForTests,
 } from "../utils/index-store.js";
@@ -226,16 +227,19 @@ export function getCachedDocForTests(
   }
   // SQLite-backed (#109): nothing is cached in memory, the signature lives
   // in the store. Test vaults use the content path as their config dir.
-  const store = createIndexStore(contentPath);
-  if (isQueryableIndexStore(store) && "fileForTests" in store) {
-    const row = (store as unknown as SqliteStoreTestView).fileForTests(file);
-    store.release();
-    if (row) {
-      return {
-        ...row,
-        basename: path.basename(file, ".md"),
-        outgoingLinks: [],
-      };
+  const store = acquireQueryStore(contentPath);
+  if (store !== null && "fileForTests" in store) {
+    try {
+      const row = (store as unknown as SqliteStoreTestView).fileForTests(file);
+      if (row) {
+        return {
+          ...row,
+          basename: path.basename(file, ".md"),
+          outgoingLinks: [],
+        };
+      }
+    } finally {
+      releaseQueryStore(store);
     }
   }
   return undefined;
@@ -272,13 +276,13 @@ export function getBasenameScoresForTests(
   const config = loadConfig(configPath);
   const { ignorer, fingerprint } = loadIgnorer(contentPath, configPath);
   const freshnessMs = resolveFreshnessMs(config.search.freshnessMs, undefined);
-  const store = createIndexStore(configPath);
-  if (isQueryableIndexStore(store)) {
+  const store = acquireQueryStore(configPath);
+  if (store !== null) {
     try {
       refreshStore(store, contentPath, ignorer, fingerprint, freshnessMs);
       return searchNames(store, query);
     } finally {
-      store.release();
+      releaseQueryStore(store);
     }
   }
   const { basenameIndex } = resolveVaultIndex(
@@ -308,8 +312,8 @@ export function getCachedBacklinkCountsForTests(
     }
   }
   // SQLite-backed (#109): resolve every file's count from link_counts.
-  const store = createIndexStore(contentPath);
-  if (!isQueryableIndexStore(store)) return undefined;
+  const store = acquireQueryStore(contentPath);
+  if (store === null) return undefined;
   try {
     const files = [...store.scanPaths(null)];
     const counts = new Map<string, number>();
@@ -323,7 +327,7 @@ export function getCachedBacklinkCountsForTests(
     }
     return counts;
   } finally {
-    store.release();
+    releaseQueryStore(store);
   }
 }
 
@@ -582,6 +586,20 @@ function recomputeAllLinks(
 
 // ── Snippet extraction ───────────────────────────────────────────
 
+/**
+ * Copy a snippet line so it does not retain the whole note text (#140).
+ *
+ * `String.prototype.split` yields sliced strings that keep the parent alive:
+ * a 6 MB note represented by a 20-character snippet still pins all 6 MB for as
+ * long as the caller holds the result, so the top 30 hits of a large-note
+ * vault retained ~180 MB after the search and after a GC. The UTF-16
+ * round-trip copies the code units unchanged, so a lone surrogate (which a
+ * vault's notes can contain) survives — a UTF-8 round-trip would replace it.
+ */
+function ownSnippet(value: string): string {
+  return Buffer.from(value, "utf16le").toString("utf16le");
+}
+
 function extractSnippets(
   content: string,
   query: string,
@@ -622,7 +640,7 @@ function extractSnippets(
     for (let i = start; i <= end; i++) {
       const line = lines[i];
       if (line.trim() === "") continue;
-      snippets.push({ line: i + 1, text: line });
+      snippets.push({ line: i + 1, text: ownSnippet(line) });
       if (maxSnippetLines && snippets.length >= maxSnippetLines) {
         const shownMatches = new Set<number>();
         for (const s of snippets) {
@@ -1493,9 +1511,9 @@ export function searchVault(
   // yields no in-scope files — same empty result listFiles produced.
   const folderScope = normalizeFolderScope(contentPath, opts?.path);
 
-  const store = createIndexStore(configPath);
+  const store = acquireQueryStore(configPath);
   let fallback: IndexStore | undefined;
-  if (isQueryableIndexStore(store)) {
+  if (store !== null) {
     // #109: the SQLite store is queried per search; nothing of the index is
     // held in this process afterwards. Any failure (locked, corrupt, I/O)
     // answers THIS search from the in-memory path below — never a crash.
@@ -1520,7 +1538,7 @@ export function searchVault(
       // can be arbitrarily old), so the fallback walks the vault.
       markSearchWalkStale(contentPath);
     } finally {
-      store.release();
+      releaseQueryStore(store);
     }
   }
 
