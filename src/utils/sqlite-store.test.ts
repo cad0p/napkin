@@ -10,8 +10,8 @@ import { JsonStore } from "./json-store.js";
 import {
   loadSqlite,
   prefixUpperBound,
-  searchStoreDbPath,
   SqliteStore,
+  searchStoreDbPath,
 } from "./sqlite-store.js";
 import { createTempVault } from "./test-helpers.js";
 
