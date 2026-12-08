@@ -1,7 +1,58 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { EXIT_USER_ERROR } from "../utils/exit-codes.js";
 import { buildSearchGeneration } from "../utils/fts-build.js";
-import { acquireBuildLock, hasFts5, warnOnce } from "../utils/fts-index.js";
-import { bold, dim, type OutputOptions, output } from "../utils/output.js";
-import { findVault } from "../utils/vault.js";
+import {
+  acquireBuildLock,
+  hasFts5,
+  ownsBuildLock,
+  warnOnce,
+} from "../utils/fts-index.js";
+import {
+  bold,
+  dim,
+  error,
+  type OutputOptions,
+  output,
+} from "../utils/output.js";
+import { findVault, NAPKIN_MARKER } from "../utils/vault.js";
+
+/**
+ * Resolve the vault a WRITE command was pointed at, never the default one
+ * (#149 F10).
+ *
+ * `findVault --vault <dir>` walks UP from the directory, and falls back to
+ * the user's global vault when it finds nothing — so a typo'd path built an
+ * index into an unrelated vault. A write command must see the marker under
+ * the path it was given.
+ */
+function requireVaultAt(dir: string) {
+  const resolved = path.resolve(dir);
+  const marker = path.join(resolved, NAPKIN_MARKER);
+  const isVaultDir = fs.existsSync(marker) && fs.statSync(marker).isDirectory();
+  // --vault may also name the .napkin dir itself.
+  const isMarkerDir =
+    path.basename(resolved) === NAPKIN_MARKER &&
+    fs.existsSync(path.join(resolved, "config.json"));
+  if (!isVaultDir && !isMarkerDir) {
+    error(
+      `No napkin vault at ${resolved}: expected ${path.join(resolved, NAPKIN_MARKER)}. ` +
+        "A build writes the vault's cache, so it will not fall back to another vault.",
+    );
+    process.exit(EXIT_USER_ERROR);
+  }
+  const vault = findVault(resolved);
+  // findVault walks up: refuse a result that is not the vault we were given.
+  const vaultDir = path.dirname(vault.configPath);
+  if (
+    path.resolve(vaultDir) !== resolved &&
+    path.resolve(vault.configPath) !== resolved
+  ) {
+    error(`${resolved} is not a napkin vault root (${vault.configPath} is)`);
+    process.exit(EXIT_USER_ERROR);
+  }
+  return vault;
+}
 
 /**
  * \`napkin index build\` (#142, #96 step 2): build and publish the FTS5
@@ -16,7 +67,10 @@ import { findVault } from "../utils/vault.js";
 export async function indexBuild(
   opts: OutputOptions & { vault?: string; chunk?: string },
 ) {
-  const vault = findVault(opts.vault || process.cwd());
+  const vault =
+    opts.vault === undefined
+      ? findVault(process.cwd())
+      : requireVaultAt(opts.vault);
   const fts5 = hasFts5();
   if (!fts5) {
     warnOnce(
@@ -45,13 +99,19 @@ export async function indexBuild(
       configPath: vault.configPath,
       vaultPath: vault.contentPath,
       chunk: Number.isFinite(chunk) ? chunk : undefined,
+      // The build is one synchronous stage: a timer cannot heartbeat the lock
+      // inside it, so the loop does (#149 A1).
+      heartbeat: () => lock.heartbeat(),
+      isLockOwner: () => ownsBuildLock(vault.configPath),
     });
     output(opts, {
       json: () => ({ built: true, fts5, ...result }),
       human: () => {
+        const truncated =
+          result.truncated > 0 ? `, ${result.truncated} truncated` : "";
         console.log(
           `${bold("built")} ${result.gen} ${dim(
-            `${result.notes} notes, ${Math.round(result.bytes / 1024 / 1024)} MB, ${result.durationMs} ms`,
+            `${result.notes} notes${truncated}, ${Math.round(result.bytes / 1024 / 1024)} MB, ${result.durationMs} ms`,
           )}`,
         );
         if (!fts5) {

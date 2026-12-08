@@ -1,7 +1,7 @@
 import { JsonStore } from "./json-store.js";
 import type { NameSource } from "./name-search.js";
 import type { FileDiff, FileMtimeEntry, FileStatSig } from "./search-cache.js";
-import { SqliteStore } from "./sqlite-store.js";
+import { lastOpenWasBusy, SqliteStore } from "./sqlite-store.js";
 
 /**
  * Persistence seam for the vault search index (#94).
@@ -263,13 +263,27 @@ export function createIndexStore(configPath: string): IndexStore {
   const key = `${configPath}${kind}`;
   const cached = stores.get(key);
   if (cached) return cached;
-  const store =
-    kind === "sqlite"
-      ? (SqliteStore.open(configPath) ?? new JsonStore(configPath))
-      : new JsonStore(configPath);
-  stores.set(key, store);
-  return store;
+  if (kind === "json") {
+    const store = new JsonStore(configPath);
+    stores.set(key, store);
+    return store;
+  }
+  const sqlite = SqliteStore.open(configPath);
+  if (sqlite !== null) {
+    stores.set(key, sqlite);
+    return sqlite;
+  }
+  const fallback = new JsonStore(configPath);
+  // A busy database is TRANSIENT contention, not "this vault cannot use
+  // SQLite" (#149 F1): caching the JSON store under the sqlite key would pin
+  // the whole process to the slow path over a millisecond of lock. The next
+  // call retries the database instead.
+  if (!lastOpenWasBusy()) stores.set(key, fallback);
+  return fallback;
 }
+
+/** How long the async path waits for a database another pid is writing. */
+export const STORE_BUSY_BACKOFF_MS = 2_000;
 
 const stores = new Map<string, IndexStore>();
 
@@ -314,6 +328,30 @@ export function acquireQueryStore(
   lease.count += 1;
   leases.set(store, lease);
   return store;
+}
+
+/**
+ * Take a lease, waiting out a contended open on a timer (#149 F1).
+ *
+ * `acquireQueryStore` opens synchronously: with the in-process
+ * `busy_timeout=0` an ordinary concurrent writer makes that open fail, and
+ * the honest answer inside an event loop is to wait a few milliseconds and
+ * retry — never to spin, and never to fall back to a whole-vault scan for a
+ * lock that lives one millisecond.
+ */
+export async function acquireQueryStoreAsync(
+  configPath: string,
+  maxMs: number = STORE_BUSY_BACKOFF_MS,
+): Promise<QueryableIndexStore | null> {
+  const deadline = Date.now() + maxMs;
+  let delay = 5;
+  for (;;) {
+    const store = acquireQueryStore(configPath);
+    if (store !== null) return store;
+    if (!lastOpenWasBusy() || Date.now() >= deadline) return null;
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    delay = Math.min(delay * 2, 100);
+  }
 }
 
 /**

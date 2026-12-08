@@ -3,8 +3,19 @@ import * as path from "node:path";
 import MiniSearch from "minisearch";
 import { loadConfig, resolveSearchEngine } from "../utils/config.js";
 import { listFiles, SKIP_DIRS } from "../utils/files.js";
-import { buildSearchGeneration } from "../utils/fts-build.js";
-import { acquireBuildLock, hasFts5, warnOnce } from "../utils/fts-index.js";
+import {
+  buildBackoffActive,
+  buildSearchGeneration,
+  inProcessBuildsAllowed,
+  noteBuildFailure,
+  spawnFtsBuildSync,
+} from "../utils/fts-build.js";
+import {
+  acquireBuildLock,
+  hasFts5,
+  ownsBuildLock,
+  warnOnce,
+} from "../utils/fts-index.js";
 import { ftsQuery, roundFtsScore } from "../utils/fts-search.js";
 import { type Ignorer, loadIgnorer } from "../utils/ignore.js";
 import {
@@ -1861,26 +1872,45 @@ function renderRankedHits(
 }
 
 /**
- * Build the FTS index in THIS process (the CLI's path, #142's design: the
- * sync API builds in process, the async one spawns a child).
+ * Build the FTS index for a synchronous search (#142, #149 A5).
  *
- * The lock makes it a no-op when another process is already building: the
- * caller then serves whatever CURRENT holds. A failed build keeps the
- * previous generation — the scan engine answers this search either way.
+ * The sync API is the CLI's path AND the SDK's, so "build here" cannot be the
+ * only answer: a one-shot CLI builds in process (nothing to protect, it is
+ * about to exit), while a long-lived host gets the same CHILD the async path
+ * spawns — heap-capped, OOM-isolated, and blocking only because its caller is.
+ *
+ * The lock makes an in-process build a no-op when another process is already
+ * building: the caller then serves whatever CURRENT holds. A failed build is
+ * remembered for {@link BUILD_FAILURE_BACKOFF_MS}, so a vault that cannot
+ * build is not re-walked on every search. Either way the scan engine answers.
  */
-function buildFtsInProcess(
+function buildFtsForSyncSearch(
   store: QueryableIndexStore,
   contentPath: string,
   configPath: string,
 ): void {
-  const lock = acquireBuildLock(configPath);
-  if (lock !== null) {
-    try {
-      buildSearchGeneration({ configPath, vaultPath: contentPath });
-    } catch {
-      // Keep the previous generation; the caller falls back per search.
-    } finally {
-      lock.release();
+  if (!buildBackoffActive()) {
+    if (inProcessBuildsAllowed()) {
+      const lock = acquireBuildLock(configPath);
+      if (lock !== null) {
+        try {
+          buildSearchGeneration({
+            configPath,
+            vaultPath: contentPath,
+            heartbeat: () => lock.heartbeat(),
+            isLockOwner: () => ownsBuildLock(configPath),
+          });
+        } catch {
+          noteBuildFailure();
+        } finally {
+          lock.release();
+        }
+      }
+    } else {
+      // No lock here: the child takes it itself, and a parent holding it
+      // would make its own child skip the build.
+      const result = spawnFtsBuildSync({ configPath, vaultPath: contentPath });
+      if (!result.built && !result.skipped) noteBuildFailure();
     }
   }
   try {
@@ -1924,7 +1954,7 @@ function searchViaStore(
     );
   }
   if (ftsUsable && (!store.isReady(ignoreFp) || !store.ftsPopulated())) {
-    buildFtsInProcess(store, contentPath, configPath);
+    buildFtsForSyncSearch(store, contentPath, configPath);
   }
 
   refreshStore(store, contentPath, ignorer, ignoreFp, freshnessMs);

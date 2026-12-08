@@ -60,10 +60,25 @@ export const BUILD_LOCK_FILE = "build.lock";
 /** Subdirectory of SEARCH_DIR holding per-generation leases. */
 export const LEASE_DIR = "leases";
 
-/** A build lock untouched for this long is stale even if its pid looks alive. */
-export const BUILD_LOCK_STALE_MS = 30_000;
-/** Heartbeat interval of a live build lock. */
+/**
+ * Heartbeat interval of a live build lock.
+ *
+ * The heartbeat is a courtesy, not the staleness rule: the build is one
+ * synchronous stage, so a timer can never fire inside it (#149 A1). The lock
+ * is touched from inside the build loop instead, and staleness is decided by
+ * pid liveness alone — an owner that is alive owns the lock, however long the
+ * build takes on a loaded machine.
+ */
 export const BUILD_LOCK_HEARTBEAT_MS = 2_000;
+/**
+ * A .partial file untouched for this long is the debris of a killed build.
+ *
+ * A live builder's .partial is written on every committed batch, so it is
+ * never this old; a takeover must never delete one that is.
+ */
+export const PARTIAL_STALE_MS = 5 * 60 * 1000;
+/** A parked (`.corrupt-*`) database is collected after this long. */
+export const CORRUPT_TTL_MS = 24 * 60 * 60 * 1000;
 
 /** index-v2.db (and search-cache.json) survive this long untouched. */
 export const LEGACY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -304,14 +319,38 @@ function collectCamel(
 ): number {
   let chars = 0;
   let full = maxChars <= 0;
+  // End of the identifier the previous signal resolved to: every signal
+  // inside it is the same identifier, and re-widening it was quadratic
+  // (#149 F2: 105 s on a 200 KB base64 blob, on the host's loop).
+  let consumedUntil = 0;
   for (const match of text.matchAll(CAMEL_SIGNAL_RE)) {
     if (full) break;
     const at = match.index;
-    // Widen the signal to the identifier that contains it.
+    if (at < consumedUntil) continue;
+    // Widen the signal to the identifier that contains it, at most
+    // MAX_PART_CHARS either way: an identifier longer than that is a blob,
+    // not a name, and the bound is what keeps one huge run linear.
     let start = at;
-    while (start > 0 && isIdentChar(text.charCodeAt(start - 1))) start--;
+    let steps = 0;
+    while (
+      start > 0 &&
+      steps < MAX_PART_CHARS &&
+      isIdentChar(text.charCodeAt(start - 1))
+    ) {
+      start--;
+      steps++;
+    }
     let end = at + 1;
-    while (end < text.length && isIdentChar(text.charCodeAt(end))) end++;
+    steps = 0;
+    while (
+      end < text.length &&
+      steps < MAX_PART_CHARS &&
+      isIdentChar(text.charCodeAt(end))
+    ) {
+      end++;
+      steps++;
+    }
+    consumedUntil = end;
     const ident = text.slice(start, end);
     if (ident.length < 2) continue;
     if (seen.has(ident)) continue;
@@ -368,6 +407,43 @@ const MAX_QUERY_GROUPS = 32;
 /** Shortest token that gets a prefix * on the last group. */
 const MIN_PREFIX_TOKEN = 4;
 
+/** One group of a query: a bare word, or a "quoted span" kept whole. */
+export interface QueryGroup {
+  text: string;
+  quoted: boolean;
+}
+
+/**
+ * Split a query into groups: whitespace-separated words, with a "quoted
+ * span" kept as ONE group even when it holds spaces (#149 F5).
+ *
+ * An unbalanced quote is tolerated — the rest of the query becomes one quoted
+ * group — because a search box must answer something rather than throw.
+ */
+export function splitQueryGroups(query: string): QueryGroup[] {
+  const groups: QueryGroup[] = [];
+  let i = 0;
+  const n = query.length;
+  while (i < n) {
+    while (i < n && /\s/.test(query[i])) i++;
+    if (i >= n) break;
+    if (query[i] === '"') {
+      const end = query.indexOf('"', i + 1);
+      if (end === -1) {
+        groups.push({ text: query.slice(i + 1), quoted: true });
+        break;
+      }
+      groups.push({ text: query.slice(i + 1, end), quoted: true });
+      i = end + 1;
+      continue;
+    }
+    const start = i;
+    while (i < n && !/\s/.test(query[i])) i++;
+    groups.push({ text: query.slice(start, i), quoted: false });
+  }
+  return groups;
+}
+
 /**
  * Translate a user query into an FTS5 MATCH expression, or null when it has
  * no token to search for.
@@ -382,20 +458,15 @@ const MIN_PREFIX_TOKEN = 4;
  * FTS5 operator, so a user query can never inject MATCH syntax.
  */
 export function translateFtsQuery(query: string): string | null {
-  const groups = query
-    .trim()
-    .split(/\s+/)
-    .filter((g) => g !== "");
+  const groups = splitQueryGroups(query);
   const phrases: string[] = [];
   let lastTokens: RegExpMatchArray | null = null;
   let lastQuoted = false;
   for (let i = 0; i < groups.length && phrases.length < MAX_QUERY_GROUPS; i++) {
-    const tokens = groups[i].match(TOKEN_RE);
+    const tokens = groups[i].text.match(TOKEN_RE);
     if (tokens === null || tokens.length === 0) continue;
     lastTokens = tokens;
-    // A quote at either end marks a phrase: the user typed "quoted words",
-    // which the whitespace split cut in two.
-    lastQuoted = groups[i].startsWith('"') || groups[i].endsWith('"');
+    lastQuoted = groups[i].quoted;
     phrases.push(tokens.map((t) => '"' + t + '"').join(" "));
   }
   if (lastTokens === null) return null;
@@ -467,13 +538,38 @@ export function currentGeneration(configPath: string): string | null {
   }
   if (!/^[A-Za-z0-9._-]{1,128}$/.test(raw)) return null;
   if (raw.startsWith(".") || raw.includes("..")) return null;
+  return resolveGenerationDb(configPath, raw) === null ? null : raw;
+}
+
+/**
+ * The absolute path of a generation's database, or null when that name is
+ * not a regular file inside the generation directory.
+ *
+ * The name check in {@link currentGeneration} cannot stop a SYMLINK: the name
+ * is legal, but following it opened (and WAL-ified, and migrated) a database
+ * outside the cache dir (#149 A3). Every path that opens a generation file
+ * goes through here: lstat (never stat, which follows), a regular-file test,
+ * and a realpath containment check.
+ */
+export function resolveGenerationDb(
+  configPath: string,
+  gen: string,
+): string | null {
+  const dir = searchDir(configPath);
+  let realDir: string;
   try {
-    const stat = fs.statSync(generationDbPath(configPath, raw));
-    if (!stat.isFile()) return null;
+    realDir = fs.realpathSync(dir);
   } catch {
     return null;
   }
-  return raw;
+  const file = path.join(dir, gen + ".db");
+  try {
+    if (!fs.lstatSync(file).isFile()) return null;
+    if (path.dirname(fs.realpathSync(file)) !== realDir) return null;
+  } catch {
+    return null;
+  }
+  return file;
 }
 
 /** Ensure the generation directory exists and the cache ignores itself. */
@@ -544,22 +640,37 @@ export function publishGeneration(
   cleanupLegacyFiles(configPath);
 }
 
-/** Delete leftover .partial files: only one builder runs at a time. */
-export function removeStalePartials(configPath: string): void {
+/**
+ * Delete the debris of killed builds: .partial files nobody has written for
+ * PARTIAL_STALE_MS.
+ *
+ * A live builder writes its .partial on every committed batch, so a fresh one
+ * belongs to a build in progress — deleting it killed the owner at its rename
+ * (#149 A1). Only a build that could prove the lock stale runs this at all.
+ */
+export function removeStalePartials(
+  configPath: string,
+  now: number = Date.now(),
+): string[] {
   let names: string[];
   try {
     names = fs.readdirSync(searchDir(configPath));
   } catch {
-    return;
+    return [];
   }
+  const removed: string[] = [];
   for (const name of names) {
     if (!name.includes(".db.partial")) continue;
+    const file = path.join(searchDir(configPath), name);
     try {
-      fs.rmSync(path.join(searchDir(configPath), name), { force: true });
+      if (now - fs.statSync(file).mtimeMs < PARTIAL_STALE_MS) continue;
+      fs.rmSync(file, { force: true });
+      removed.push(name);
     } catch {
       // A transient ENOENT or another process's file: nothing to do.
     }
   }
+  return removed;
 }
 
 /** True when pid is a live process (EPERM still means alive). */
@@ -584,6 +695,28 @@ function leasePath(configPath: string, gen: string, pid: number): string {
 }
 
 /**
+ * A process's start time (Linux `/proc/<pid>/stat` field 22), or null when
+ * the platform has no procfs.
+ *
+ * A bare pid is not an identity: pids are reused, and a lease left by a dead
+ * holder must not protect its generation forever once an unrelated process
+ * inherits the number (#149 A6).
+ */
+export function processStartTime(pid: number): string | null {
+  try {
+    const stat = fs.readFileSync("/proc/" + pid + "/stat", "utf-8");
+    // The comm field may contain spaces and parentheses: count from the LAST
+    // ')' and skip the state field, which is field 3.
+    const close = stat.lastIndexOf(")");
+    if (close === -1) return null;
+    const fields = stat.slice(close + 2).split(" ");
+    return fields[19] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Record that this process holds gen open, so a publisher does not unlink a
  * database with a live reader. Idempotent; best effort (a read-only cache dir
  * must not fail a search).
@@ -591,9 +724,10 @@ function leasePath(configPath: string, gen: string, pid: number): string {
 export function createLease(configPath: string, gen: string): void {
   try {
     fs.mkdirSync(leaseDir(configPath), { recursive: true });
+    const start = processStartTime(process.pid) ?? "";
     fs.writeFileSync(
       leasePath(configPath, gen, process.pid),
-      process.pid + " " + Date.now() + "\n",
+      process.pid + " " + Date.now() + " " + start + "\n",
     );
   } catch {
     // No lease: a generation may be deleted later than ideal, never sooner.
@@ -606,6 +740,16 @@ export function releaseLease(configPath: string, gen: string): void {
     fs.rmSync(leasePath(configPath, gen, process.pid), { force: true });
   } catch {
     // Already gone.
+  }
+}
+
+/** The process start time a lease file recorded, or null. */
+function readLeaseStartTime(file: string): string | null {
+  try {
+    const fields = fs.readFileSync(file, "utf-8").trim().split(/\s+/);
+    return fields[2] ?? null;
+  } catch {
+    return null;
   }
 }
 
@@ -622,6 +766,17 @@ export function liveLeasePids(configPath: string, gen: string): number[] {
     if (!name.startsWith(gen + ".")) continue;
     const pid = Number(name.slice(gen.length + 1));
     if (!Number.isInteger(pid)) continue;
+    // Reused pid: the lease recorded another process's start time.
+    const recorded = readLeaseStartTime(path.join(leaseDir(configPath), name));
+    const current = processStartTime(pid);
+    if (recorded !== null && current !== null && recorded !== current) {
+      try {
+        fs.rmSync(path.join(leaseDir(configPath), name), { force: true });
+      } catch {
+        // Another process reaped it first.
+      }
+      continue;
+    }
     if (!isPidAlive(pid)) {
       // Reap the stale lease along the way.
       try {
@@ -636,8 +791,14 @@ export function liveLeasePids(configPath: string, gen: string): number[] {
   return alive;
 }
 
-/** Generations younger than this are never deleted without a lease. */
-const YOUNG_GENERATION_MS = 5 * 60 * 1000;
+/**
+ * Generations younger than this are never deleted without a lease.
+ *
+ * A reader creates its lease BEFORE it opens the database (see
+ * SqliteStore.open), so this only covers the instant between resolving
+ * CURRENT and writing the lease — no longer the whole open (#149 A6).
+ */
+const YOUNG_GENERATION_MS = 60 * 1000;
 
 /**
  * Delete every generation except keep that no live pid holds.
@@ -659,22 +820,55 @@ export function cleanupGenerations(
     return [];
   }
   const removed: string[] = [];
+  // One generation = one database AND its sidecars. The lease has to protect
+  // all of them: unlinking the -wal of a database another process has open
+  // loses the frames it has not checkpointed, which is the corruption the
+  // lease exists to prevent (#149 A2).
+  const byGeneration = new Map<string, string[]>();
   for (const name of names) {
+    // Parked databases are collected by age, not by generation (see below).
+    if (/\.corrupt-\d+$/.test(name)) continue;
     const match = /^([A-Za-z0-9._-]+)\.db(-wal|-shm)?$/.exec(name);
     if (match === null) continue;
-    const gen = match[1];
+    const list = byGeneration.get(match[1]);
+    if (list === undefined) byGeneration.set(match[1], [name]);
+    else list.push(name);
+  }
+  for (const [gen, files] of byGeneration) {
     if (gen === keep) continue;
+    if (liveLeasePids(configPath, gen).length > 0) continue;
+    let youngest = Number.POSITIVE_INFINITY;
+    for (const name of files) {
+      try {
+        youngest = Math.min(
+          youngest,
+          fs.statSync(path.join(dir, name)).mtimeMs,
+        );
+      } catch {
+        // A vanished sidecar cannot be young.
+      }
+    }
+    if (now - youngest < YOUNG_GENERATION_MS) continue;
+    for (const name of files) {
+      try {
+        fs.rmSync(path.join(dir, name), { force: true });
+        removed.push(name);
+      } catch {
+        // Vanished or unreadable: the next publish retries.
+      }
+    }
+  }
+  // Parked databases (#149 F8): a busy open used to leave a `.corrupt-*` copy
+  // of the whole index behind, and nothing ever collected it.
+  for (const name of names) {
+    if (!/\.corrupt-\d+$/.test(name)) continue;
     const full = path.join(dir, name);
     try {
-      const stat = fs.statSync(full);
-      if (now - stat.mtimeMs < YOUNG_GENERATION_MS) continue;
-      if (match[2] === undefined && liveLeasePids(configPath, gen).length > 0) {
-        continue;
-      }
+      if (now - fs.statSync(full).mtimeMs < CORRUPT_TTL_MS) continue;
       fs.rmSync(full, { force: true });
       removed.push(name);
     } catch {
-      // Vanished or unreadable: the next publish retries.
+      // Vanished: nothing to collect.
     }
   }
   return removed;
@@ -770,7 +964,11 @@ export function readBuildLock(
     // A torn write: treated as stale below.
   }
   const ageMs = Math.max(0, now - stat.mtimeMs);
-  const stale = pid <= 0 || !isPidAlive(pid) || ageMs > BUILD_LOCK_STALE_MS;
+  // Liveness, not age: the build is one synchronous stage, so a heartbeat
+  // timer cannot fire inside it and an age rule declared a healthy 40 s build
+  // (an E-core, #142's own measurement) stale and took the lock over — which
+  // then deleted the live builder's .partial (#149 A1).
+  const stale = pid <= 0 || !isPidAlive(pid);
   return { path: file, pid, startedAt, ageMs, stale };
 }
 
@@ -833,6 +1031,15 @@ export function acquireBuildLock(
     }
   }
   return null;
+}
+
+/** True when the build lock is still ours (nothing took it over). */
+export function ownsBuildLock(
+  configPath: string,
+  pid: number = process.pid,
+): boolean {
+  const info = readBuildLock(configPath);
+  return info !== null && info.pid === pid && !info.stale;
 }
 
 /** Test seam: drop the build lock file. */

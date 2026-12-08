@@ -95,18 +95,24 @@ import {
 } from "../utils/async-io.js";
 import { loadConfig, resolveSearchEngine } from "../utils/config.js";
 import { listFilesAsync } from "../utils/files.js";
-import { spawnFtsBuild, spawnFtsBuildDetached } from "../utils/fts-build.js";
+import {
+  buildBackoffActive,
+  noteBuildFailure,
+  spawnFtsBuild,
+  spawnFtsBuildDetached,
+} from "../utils/fts-build.js";
 import { hasFts5, readBuildLock, warnOnce } from "../utils/fts-index.js";
 import { ftsQuery, roundFtsScore } from "../utils/fts-search.js";
 import { type Ignorer, loadIgnorer } from "../utils/ignore.js";
 import {
-  acquireQueryStore,
+  acquireQueryStoreAsync,
   createIndexStore,
   type IndexDiffDoc,
   type IndexStore,
   type QueryableIndexStore,
   releaseQueryStore,
   reportIndexStoreFailure,
+  STORE_BUSY_BACKOFF_MS,
 } from "../utils/index-store.js";
 import { JsonStore } from "../utils/json-store.js";
 import { extractLinks } from "../utils/markdown.js";
@@ -118,7 +124,10 @@ import {
   recordSearchWalk,
   takeSearchFreshness,
 } from "../utils/search-freshness.js";
-import { setBusyTimeoutProfile } from "../utils/sqlite-store.js";
+import {
+  StoreBusyError,
+  setBusyTimeoutProfile,
+} from "../utils/sqlite-store.js";
 import {
   contentTerms,
   countTermHits,
@@ -361,6 +370,13 @@ export function setStoreDiffHookForTests(
 
 /** Notes written per transaction when the FTS columns are maintained. */
 export const FTS_DIFF_CHUNK = 200;
+/** The chunk size in force (tests shrink it: 200 notes is a slow fixture). */
+let ftsDiffChunk = FTS_DIFF_CHUNK;
+
+/** Test seam: shrink the incremental batch size (0 restores the default). */
+export function setFtsDiffChunkForTests(notes: number): void {
+  ftsDiffChunk = notes > 0 ? notes : FTS_DIFF_CHUNK;
+}
 
 /** A diff at or above this many notes goes to the builder (#142). */
 export const BIG_DIFF_NOTES = 1_000;
@@ -370,6 +386,33 @@ export const BIG_DIFF_FRACTION = 0.05;
 
 /** How long an async search waits for another process's build (#142). */
 export const COLD_BUILD_WAIT_MS = 20_000;
+
+/**
+ * Retry an operation that hit SQLITE_BUSY, on a timer (#149 F1).
+ *
+ * The in-process profile sets `busy_timeout = 0`, so node:sqlite returns
+ * SQLITE_BUSY immediately instead of freezing the loop inside SQLite. The
+ * caller waits a real macrotask (5, 10, 20... up to 100 ms) and tries again;
+ * after `STORE_BUSY_BACKOFF_MS` the error is the caller's.
+ */
+async function withStoreBusyRetry<T>(
+  fn: () => Promise<T>,
+  maxMs: number = STORE_BUSY_BACKOFF_MS,
+): Promise<T> {
+  const deadline = Date.now() + maxMs;
+  let delay = 5;
+  for (;;) {
+    try {
+      return await fn();
+    } catch (error) {
+      if (!(error instanceof StoreBusyError) || Date.now() >= deadline) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      delay = Math.min(delay * 2, 100);
+    }
+  }
+}
 
 /** Poll interval while waiting for CURRENT to move. */
 const BUILD_WAIT_POLL_MS = 100;
@@ -395,7 +438,7 @@ export function isBigDiff(diff: FileDiff, indexed: number): boolean {
  * and a yield between batches keeps the loop moving. Removals go in one
  * final transaction.
  */
-async function applyFtsDiffAsync(
+export async function applyFtsDiffAsync(
   store: QueryableIndexStore,
   contentPath: string,
   ignoreFp: string,
@@ -403,14 +446,17 @@ async function applyFtsDiffAsync(
 ): Promise<void> {
   const files = diff.toAdd.map((entry) => entry.file);
   const read = new Set<string>();
-  for (let start = 0; start < files.length; start += FTS_DIFF_CHUNK) {
-    const batch = files.slice(start, start + FTS_DIFF_CHUNK);
+  for (let start = 0; start < files.length; start += ftsDiffChunk) {
+    const batch = files.slice(start, start + ftsDiffChunk);
     const docs = await readDocs(contentPath, batch, true);
     for (const doc of docs) read.add(doc.file);
     if (docs.length > 0) {
+      // Materialised on purpose: retryOnBusy may run the call twice, and a
+      // generator would commit an empty batch the second time (#149 F9).
+      const upsert = docs;
       await retryOnBusy(() =>
         store.saveDiff({
-          upsert: docs,
+          upsert,
           remove: [],
           ignoreFingerprint: ignoreFp,
         }),
@@ -671,7 +717,24 @@ async function searchViaStoreAsync(
       freshnessMs,
     ),
   );
+  return queryScanAsync(store, contentPath, config, folderScope, query, opts);
+}
 
+/**
+ * The scan engine's query half, on an ALREADY refreshed store.
+ *
+ * Split out so the FTS path can reuse it without refreshing twice: when the
+ * query has no token FTS5 can search for, that search is answered by the scan
+ * engine — one walk, not two (#149 F11).
+ */
+async function queryScanAsync(
+  store: QueryableIndexStore,
+  contentPath: string,
+  config: ReturnType<typeof loadConfig>,
+  folderScope: string | null,
+  query: string,
+  opts: SearchOptions | undefined,
+): Promise<SearchResult[]> {
   const { basenameScores, scanTargets } = store.readSnapshot(() => {
     // Basename BM25 over the SQL postings. Statistics (document count, mean
     // field length, document frequency) stay whole-vault; only the hits are
@@ -733,11 +796,13 @@ async function ensureFtsReadyAsync(
     await sleep(BUILD_WAIT_POLL_MS);
     store.refreshGeneration();
   }
+  if (!ready() && buildBackoffActive()) return false;
   if (!ready()) {
     const result = await spawnFtsBuild({
       configPath,
       vaultPath: contentPath,
     });
+    if (!result.built && !result.skipped) noteBuildFailure();
     store.refreshGeneration();
     if (!result.built && !result.skipped) {
       warnOnce(
@@ -800,7 +865,12 @@ async function searchViaFtsAsync(
       rows === null ? null : store.hitInfo(rows.map((row) => row.file));
     return { rows, info };
   });
-  if (view.rows === null) return null;
+  if (view.rows === null) {
+    // No token to search for (or a MATCH this database rejected): the store
+    // is already refreshed above, so answer from the scan engine here instead
+    // of walking the vault a second time (#149 F11).
+    return queryScanAsync(store, contentPath, config, folderScope, query, opts);
+  }
   const hits: RankedHit[] = view.rows.map((row) => ({
     file: row.file,
     score: roundFtsScore(row.score),
@@ -898,10 +968,12 @@ export async function searchVaultAsync(
   const folderScope = normalizeFolderScope(contentPath, opts?.path);
 
   // A lease, not a bare handle (#140, F4): overlapping searches share the
-  // process-wide store, and it must not be closed under a live call.
-  const store = acquireQueryStore(configPath);
+  // process-wide store, and it must not be closed under a live call. A
+  // contended open is waited out on a timer here, never in a busy loop
+  // (#149 F1).
+  const store = await acquireQueryStoreAsync(configPath);
   if (store !== null) {
-    try {
+    const run = async (): Promise<SearchResult[]> => {
       // #142: the engine switch. "fts" answers from the FTS5 index; a host
       // without FTS5, a failed build or a query FTS5 cannot express all
       // fall through to the same scan engine below.
@@ -941,7 +1013,28 @@ export async function searchVaultAsync(
         query,
         opts,
       );
+    };
+    try {
+      return await withStoreBusyRetry(run);
     } catch (error) {
+      // A database another pid was writing is not a failed store: retry later
+      // rather than report (and pin) the vault as broken (#149 F1).
+      if (error instanceof StoreBusyError) {
+        markSearchWalkStale(contentPath);
+        return await searchInMemoryAsync(
+          contentPath,
+          configPath,
+          query,
+          opts,
+          config,
+          ignorer,
+          ignoreFp,
+          freshnessMs,
+          folderScope,
+          new JsonStore(configPath),
+          true,
+        );
+      }
       // Same recovery as the sync path: answer THIS search from the in-memory
       // index, never a crash, and never a stale freshness window opened by a
       // half-applied store diff.

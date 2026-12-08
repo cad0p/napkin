@@ -42,8 +42,14 @@ napkin config set --key search.limit --value 50
 rename, built in a child process (`napkin index build`, 256 MB heap cap,
 niced) and kept fresh incrementally while searches run. A search reads the
 index instead of scanning every note, so it costs milliseconds and holds no
-note text. A query that matches nothing, a query FTS5 cannot express, and a
-failed build all fall back to the scan engine for that search.
+note text. A query FTS5 cannot express (it has no word to search for) and a
+failed build both fall back to the scan engine for that search.
+
+A query that has words but matches no note returns **no results** — it does
+not silently re-run the scan engine, which would read the whole vault for a
+query that has none. The prefix retry, the fuzzy basename fallback and the
+bm25 weights are #96 step 3's; this step is the store, the build and the
+switch.
 
 Requirements: FTS5 in the host's SQLite, i.e. Node 22.16 or later. On an older
 Node, or a build without FTS5, napkin keeps the scan engine and prints one

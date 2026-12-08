@@ -12,6 +12,7 @@ import {
   newGenerationId,
   publishGeneration,
   releaseLease,
+  resolveGenerationDb,
   SEARCH_DIR,
 } from "./fts-index.js";
 import type {
@@ -367,15 +368,43 @@ function prepareAll(db: DatabaseSync): Stmts {
   };
 }
 
+/**
+ * Failures that another journal mode can plausibly fix: a filesystem where
+ * shared-memory WAL cannot mmap, a locked or unreadable file.
+ *
+ * A wrong schema version or a non-database file is NOT one of them, and
+ * retrying it with DELETE made things worse: with a live WAL reader in the
+ * same process the DELETE attempt said "database is locked", which masked the
+ * real reason and made `open` treat a schema mismatch as contention
+ * (#149 F1 follow-up).
+ */
+function isJournalModeProblem(message: string): boolean {
+  return /unable to open database|disk i\/o|database is locked|locked|wal|shm|mmap|not authorized|readonly|read-only/i.test(
+    message,
+  );
+}
+
 /** Open an existing database: WAL first, then DELETE (see `open`). */
 function openExisting(
   sqlite: SqliteModule,
   dbPath: string,
 ): DatabaseSync | null {
-  for (const mode of ["WAL", "DELETE"] as const) {
-    const db = tryOpen(sqlite, dbPath, mode);
-    if (db !== null) return db;
+  const db = tryOpen(sqlite, dbPath, "WAL");
+  if (db !== null) return db;
+  const firstError = lastOpenError;
+  const firstBusy = lastOpenBusy;
+  if (!isJournalModeProblem(firstError)) {
+    // Report the WAL attempt's reason, not a retry's noise.
+    lastOpenError = firstError;
+    lastOpenBusy = firstBusy;
+    return null;
   }
+  const retried = tryOpen(sqlite, dbPath, "DELETE");
+  if (retried !== null) return retried;
+  // Both failed: the FIRST failure describes the file; the second only says
+  // the chosen journal mode did not help.
+  lastOpenError = firstError;
+  lastOpenBusy = firstBusy;
   return null;
 }
 
@@ -400,6 +429,7 @@ function tryOpen(
   withFts: boolean = hasFts5(),
 ): DatabaseSync | null {
   let db: DatabaseSync | undefined;
+  lastOpenBusy = false;
   try {
     db = new sqlite.DatabaseSync(dbPath, { timeout: busyTimeoutMs });
     db.exec(`PRAGMA journal_mode = ${journalMode}`);
@@ -430,9 +460,17 @@ function tryOpen(
         `index schema version ${version}, expected ${SCHEMA_VERSION}`,
       );
     }
+    // The DDL below is IF NOT EXISTS: on a schema that is already right it
+    // reads, it does not write. The version stamp is the only WRITE an open
+    // performed, and stamping the value the file already holds bought
+    // nothing except the write lock — which, with the in-process
+    // busy_timeout=0, made a plain open fail while any other process was
+    // writing (#149 F1). Skip it when it is already correct.
     db.exec(SCHEMA_DDL);
     if (withFts) db.exec(FTS_DDL);
-    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    if (version !== SCHEMA_VERSION) {
+      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    }
     // Probe the tables a schema-skewed file might be missing columns on.
     db.prepare(
       "SELECT id, path, folder_id, basename, basename_lc, depth, mtime, size, ino, gen, name_len FROM files LIMIT 0",
@@ -448,6 +486,7 @@ function tryOpen(
     return db;
   } catch (error) {
     lastOpenError = error instanceof Error ? error.message : String(error);
+    lastOpenBusy = isStoreBusyError(error);
     try {
       db?.close();
     } catch {
@@ -459,6 +498,48 @@ function tryOpen(
 
 /** Why the last `tryOpen` failed, so a reopen failure can say corrupt vs busy. */
 let lastOpenError = "";
+/**
+ * The last `tryOpen` failed on SQLITE_BUSY / SQLITE_LOCKED — contention with
+ * another process, never evidence that the file is unusable (#149 F1).
+ */
+let lastOpenBusy = false;
+
+/**
+ * True when an error is SQLite's "locked/busy": another process holds the
+ * write lock for a moment.
+ *
+ * The recovery ladder treats a failed open as corruption and parks the
+ * database aside, which is right for `SQLITE_NOTADB` and catastrophic for
+ * contention — it replaced a healthy 200 MB index with an empty one on any
+ * ordinary overlap (#149 F1). Everything that decides "park or retry" asks
+ * this first.
+ */
+export function isStoreBusyError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/SQLITE_BUSY|SQLITE_LOCKED|database (table )?is locked/i.test(message)) {
+    return true;
+  }
+  const errcode = (error as { errcode?: unknown } | null)?.errcode;
+  // 5 = SQLITE_BUSY, 6 = SQLITE_LOCKED.
+  return errcode === 5 || errcode === 6;
+}
+
+/** True when the last open attempt failed on contention, not corruption. */
+export function lastOpenWasBusy(): boolean {
+  return lastOpenBusy;
+}
+
+/**
+ * The store could not be opened (or reopened) because another process holds
+ * the write lock. Transient by definition (#149 F1): the caller waits on a
+ * timer and retries, and nothing on disk is touched meanwhile.
+ */
+export class StoreBusyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StoreBusyError";
+  }
+}
 
 export class SqliteStore implements QueryableIndexStore, NameSource {
   /**
@@ -544,6 +625,13 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
       db = openExisting(sqlite, this.dbPath);
     }
     if (db === null) {
+      if (lastOpenWasBusy()) {
+        // Transient: the caller retries on a timer instead of falling back to
+        // a whole-vault scan or parking the generation (#149 F1).
+        throw new StoreBusyError(
+          `index db busy: ${this.dbPath}: ${lastOpenError}`,
+        );
+      }
       throw new Error(
         `cannot reopen index db ${this.dbPath}: ${lastOpenError}`,
       );
@@ -684,52 +772,96 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
       return null;
     }
 
-    let gen = currentGeneration(configPath);
-    if (gen === null) {
-      // Nothing published yet: create the first generation and point CURRENT
-      // at it, so a second process opens the same file instead of racing a
-      // second generation. The database is empty — no ignore fingerprint —
-      // which is exactly what makes the first search build it.
-      gen = newGenerationId();
-      const fresh = tryOpen(sqlite, generationDbPath(configPath, gen), "WAL");
-      if (fresh === null) return null;
-      try {
-        fresh.close();
-      } catch {
-        // Nothing was written yet.
+    // Resolve → lease → open, then re-check CURRENT: a publish can land in
+    // between, and the lease must exist BEFORE the file is opened (#149 A6).
+    // Two rounds cover that race; a pointer flapping faster than that is the
+    // caller's retry, not a reason to serve a doomed generation.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let gen = currentGeneration(configPath);
+      if (gen === null) {
+        // Nothing published yet: create the first generation and point
+        // CURRENT at it, so a second process opens the same file instead of
+        // racing a second generation. The database is empty — no ignore
+        // fingerprint — which is exactly what makes the first search build it.
+        gen = newGenerationId();
+        const fresh = tryOpen(sqlite, generationDbPath(configPath, gen), "WAL");
+        // Contention on the first create: retry later, never park what we
+        // just half-created.
+        if (fresh === null) return null;
+        try {
+          fresh.close();
+        } catch {
+          // Nothing was written yet.
+        }
+        try {
+          // No cleanup: the legacy files are still the fastest way to fill
+          // this generation (see migrateFromJson), and #142 deletes them after
+          // the first real build publishes.
+          publishGeneration(configPath, gen, { cleanup: false });
+        } catch {
+          return null;
+        }
       }
-      try {
-        // No cleanup: the legacy files are still the fastest way to fill
-        // this generation (see migrateFromJson), and #142 deletes them after
-        // the first real build publishes.
-        publishGeneration(configPath, gen, { cleanup: false });
-      } catch {
+
+      const dbPath = resolveGenerationDb(configPath, gen);
+      // Not a regular file inside the generation directory — a symlink, a
+      // directory, or a vanished file: refuse rather than open through it
+      // (#149 A3).
+      if (dbPath === null) return null;
+
+      // The lease comes FIRST: after a publish, cleanupGenerations may delete
+      // an unleased generation at any moment, including between this resolve
+      // and the open below.
+      createLease(configPath, gen);
+      let db = openExisting(sqlite, dbPath);
+      if (db === null && lastOpenWasBusy()) {
+        // Contention, not corruption: the generation is intact and stays. The
+        // caller retries (async on a timer, sync on its next search) instead
+        // of replacing a healthy index (#149 F1).
+        releaseLease(configPath, gen);
         return null;
       }
-    }
+      if (db === null) {
+        // Corrupt, not-a-database, or wrong schema — park it and recreate.
+        // The -wal/-shm sidecars must move with it: an orphaned WAL replays
+        // into the fresh database and resurrects the very rows we parked.
+        parkAside(dbPath);
+        db = openExisting(sqlite, dbPath);
+        if (db === null) {
+          releaseLease(configPath, gen);
+          return null;
+        }
+      }
 
-    const dbPath = generationDbPath(configPath, gen);
-    let db = openExisting(sqlite, dbPath);
-    if (db === null) {
-      // Corrupt, not-a-database, or wrong schema — park it and recreate.
-      // The -wal/-shm sidecars must move with it: an orphaned WAL replays
-      // into the fresh database and resurrects the very rows we parked.
-      parkAside(dbPath);
-      db = openExisting(sqlite, dbPath);
-      if (db === null) return null;
-    }
+      const published = currentGeneration(configPath);
+      if (published !== null && published !== gen) {
+        // Another process published while this one opened. Keep the lease on
+        // the file that is open (it is still on disk and safe to read) but
+        // serve the published generation instead of one about to be deleted.
+        try {
+          db.close();
+        } catch {
+          // Already closed.
+        }
+        releaseLease(configPath, gen);
+        continue;
+      }
 
-    const store = new SqliteStore(
-      configPath,
-      dbPath,
-      gen,
-      db,
-      prepareAll(db),
-      true,
-    );
-    store.afterOpen();
-    store.migrateFromJson();
-    return store;
+      const store = new SqliteStore(
+        configPath,
+        dbPath,
+        gen,
+        db,
+        prepareAll(db),
+        true,
+      );
+      // The lease was written above, before the open.
+      store.holdsLease = true;
+      store.afterOpen();
+      store.migrateFromJson();
+      return store;
+    }
+    return null;
   }
 
   /**
@@ -744,7 +876,7 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
   static openAt(
     configPath: string,
     dbPath: string,
-    journal: "OFF" | "WAL" = "OFF",
+    journal: "OFF" | "WAL",
   ): SqliteStore | null {
     const sqlite = loadSqlite();
     if (sqlite === null) return null;

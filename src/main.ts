@@ -65,11 +65,17 @@ import { update } from "./commands/update.js";
 import { vault } from "./commands/vault.js";
 import { wordcount } from "./commands/wordcount.js";
 import { rewriteLandHelpArgv } from "./utils/argv.js";
+import { allowInProcessBuilds } from "./utils/fts-build.js";
 import { VaultNotFoundError } from "./utils/vault.js";
 
 const { version } = packageJson;
 
 const program = new Command();
+
+// This process exits after one command, so an inline FTS index build costs it
+// nothing it was not already paying for. Long-lived hosts (the SDK) must not
+// do this: they spawn the builder child instead (#149 A5).
+allowInProcessBuilds();
 
 program
   .name("napkin")

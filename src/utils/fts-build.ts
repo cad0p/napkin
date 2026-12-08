@@ -21,7 +21,7 @@
  * seconds of I/O and CPU the host should lose to, not win against.
  */
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -30,28 +30,101 @@ import { listFiles } from "./files.js";
 import {
   acquireBuildLock,
   BUILD_LOCK_HEARTBEAT_MS,
+  currentGeneration,
   ensureSearchDir,
   generationDbPath,
   generationPartialPath,
   newGenerationId,
+  ownsBuildLock,
   publishGeneration,
   removeStalePartials,
+  resolveGenerationDb,
 } from "./fts-index.js";
 import { loadIgnorer } from "./ignore.js";
 import { extractLinks } from "./markdown.js";
+import { loadSqlite } from "./sqlite-loader.js";
 import { SqliteStore } from "./sqlite-store.js";
 
 /** Notes written per transaction (the design's 500). */
 export const BUILD_CHUNK = 500;
 
+/**
+ * Note text held by one transaction, in UTF-16 units (~2 bytes/char).
+ *
+ * The note cap alone does not bound a batch: 500 notes of a few MB are a GB.
+ * A batch closes on whichever bound is hit first, so the build's peak is one
+ * batch plus the note being read (#149 A4).
+ */
+export const BUILD_CHUNK_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Largest slice of one note that reaches the index.
+ *
+ * A note can be a generated dump or an embedded blob; indexing it whole put
+ * the child's peak at 1.8 GB on a 400 MB note (#149 A4). The head plus a
+ * marker keeps such a note findable by its title and opening text, and the
+ * metadata row (mtime, size) is unchanged — the note still appears in results.
+ */
+export const FTS_MAX_NOTE_BYTES = 4 * 1024 * 1024;
+
 /** Heap cap of the builder child, in MB. */
 export const BUILD_MAX_OLD_SPACE_MB = 256;
+
+/**
+ * How long a failed build is remembered, in ms.
+ *
+ * A vault that cannot build (a permission problem, a broken note, no disk)
+ * must not be re-walked on every search: the scan engine answers meanwhile
+ * and the next attempt is a minute later (#149 A5).
+ */
+export const BUILD_FAILURE_BACKOFF_MS = 60_000;
+
+let lastBuildFailureAt = 0;
+let inProcessBuilds = false;
+
+/** Record that a build attempt failed (see {@link buildBackoffActive}). */
+export function noteBuildFailure(now: number = Date.now()): void {
+  lastBuildFailureAt = now;
+}
+
+/** True while a recent failed build suppresses another attempt. */
+export function buildBackoffActive(now: number = Date.now()): boolean {
+  return (
+    lastBuildFailureAt !== 0 &&
+    now - lastBuildFailureAt < BUILD_FAILURE_BACKOFF_MS
+  );
+}
+
+/**
+ * Allow builds in THIS process — the one-shot CLI only.
+ *
+ * A CLI exits after its command, so an in-process build costs nothing it was
+ * not already paying for. A long-lived host (the SDK, pi-napkin) must never
+ * build inline: the walk and the note text land in the host's heap and freeze
+ * its loop for the length of a build (#149 A5). Opt-in, from main.ts.
+ */
+export function allowInProcessBuilds(): void {
+  inProcessBuilds = true;
+}
+
+/** True when this process may build inline (see {@link allowInProcessBuilds}). */
+export function inProcessBuildsAllowed(): boolean {
+  return inProcessBuilds;
+}
+
+/** Test seam: restore the default policy and forget a recorded failure. */
+export function resetBuildPolicyForTests(): void {
+  inProcessBuilds = false;
+  lastBuildFailureAt = 0;
+}
 
 /** A finished build. */
 export interface BuildResult {
   gen: string;
   dbPath: string;
   notes: number;
+  /** Notes whose indexed text was capped at {@link FTS_MAX_NOTE_BYTES}. */
+  truncated: number;
   bytes: number;
   durationMs: number;
 }
@@ -64,6 +137,20 @@ export interface BuildOptions {
   chunk?: number;
   /** Progress callback, called after each committed chunk. */
   onProgress?: (progress: { notes: number; total: number }) => void;
+  /**
+   * Touch the build lock. Called after every committed batch because the
+   * build is one synchronous stage: a setInterval can never fire inside it,
+   * so an idle timer would let a takeover believe the build died (#149 A1).
+   */
+  heartbeat?: () => void;
+  /**
+   * Still the lock owner? Checked after every batch and before the publish,
+   * so a build that lost a (correctly or incorrectly) reclaimed lock never
+   * publishes over the winner (#149 A1).
+   */
+  isLockOwner?: () => boolean;
+  /** Publish even when the walk found no notes (tests, an empty vault). */
+  allowEmpty?: boolean;
 }
 
 /**
@@ -81,8 +168,12 @@ export function buildSearchGeneration(opts: BuildOptions): BuildResult {
 
   ensureSearchDir(configPath);
   // Only one builder runs at a time (the caller holds build.lock), so any
-  // .partial still on disk is the debris of a killed build.
+  // .partial still on disk is the debris of a killed build — and a stale one
+  // is old, because a live builder writes its own on every batch. Deleting a
+  // young .partial killed the live owner at its rename (#149 A1).
   removeStalePartials(configPath);
+  // What the generation being replaced holds, for the empty-walk guard.
+  const published = publishedNoteCount(configPath);
 
   const { ignorer, fingerprint } = loadIgnorer(vaultPath, configPath);
   const files = listFiles(vaultPath, { ext: "md", ignore: ignorer });
@@ -93,32 +184,62 @@ export function buildSearchGeneration(opts: BuildOptions): BuildResult {
     throw new Error("cannot create the search index database");
 
   let notes = 0;
+  let truncated = 0;
   try {
-    let docs: BatchDoc[] = [];
-    for (const file of files) {
-      const doc = readNote(vaultPath, file);
-      if (doc === null) continue;
-      docs.push(doc);
-      if (docs.length >= chunkSize) {
-        flushBatch(store, docs, fingerprint);
-        notes += docs.length;
-        docs = [];
-        opts.onProgress?.({ notes, total: files.length });
+    // One batch at a time, read as the loop reaches it: the walk never holds
+    // the vault, only the batch being written (#149 A4, A11).
+    for (const batch of noteBatches(vaultPath, files, chunkSize)) {
+      store.saveDiff(
+        { upsert: batch.docs, remove: [], ignoreFingerprint: fingerprint },
+        { bulk: true },
+      );
+      notes += batch.docs.length;
+      truncated += batch.truncated;
+      opts.onProgress?.({ notes, total: files.length });
+      // The lock heartbeat and the ownership check live HERE: a timer cannot
+      // run inside this loop (#149 A1).
+      opts.heartbeat?.();
+      if (opts.isLockOwner !== undefined && !opts.isLockOwner()) {
+        throw new Error("lost the build lock: another process took it over");
       }
     }
-    if (docs.length > 0) {
-      flushBatch(store, docs, fingerprint);
-      notes += docs.length;
+    if (
+      notes === 0 &&
+      !opts.allowEmpty &&
+      published !== null &&
+      published > 0
+    ) {
+      // A walk that found nothing must not replace a generation that holds
+      // notes: a wrong --vault or a broken ignore rule would otherwise wipe
+      // every result the vault has (#149 F4).
+      throw new Error(
+        "refusing to publish an empty index over " +
+          published +
+          " indexed notes: the vault walk found no notes",
+      );
     }
     // Verify, then claim: markFtsComplete refuses to publish when a note is
     // missing its FTS row, so a build that silently skipped notes can never
     // be served as complete.
     store.finalizeBuild();
-  } finally {
+  } catch (error) {
     store.close();
+    // Our own debris, not the next build's: remove the partial we just wrote.
+    try {
+      fs.rmSync(partial, { force: true });
+    } catch {
+      // A leftover partial is collected by age on the next build.
+    }
+    throw error;
+  } finally {
+    try {
+      store.close();
+    } catch {
+      // Already closed by the catch above.
+    }
   }
 
-  commitGeneration(configPath, partial, gen);
+  commitGeneration(configPath, partial, gen, opts.isLockOwner);
   const dbPath = generationDbPath(configPath, gen);
   let bytes = 0;
   try {
@@ -126,7 +247,45 @@ export function buildSearchGeneration(opts: BuildOptions): BuildResult {
   } catch {
     // A vanished file is reported by the caller's own stat.
   }
-  return { gen, dbPath, notes, bytes, durationMs: Date.now() - startedAt };
+  return {
+    gen,
+    dbPath,
+    notes,
+    truncated,
+    bytes,
+    durationMs: Date.now() - startedAt,
+  };
+}
+
+/**
+ * The published generation's note count, or null when it cannot be read.
+ *
+ * Used only to refuse publishing an empty walk over a generation that has
+ * notes; an unreadable CURRENT is not a reason to block a build.
+ */
+function publishedNoteCount(configPath: string): number | null {
+  const gen = currentGeneration(configPath);
+  if (gen === null) return null;
+  const dbPath = resolveGenerationDb(configPath, gen);
+  if (dbPath === null) return null;
+  const sqlite = loadSqlite();
+  if (sqlite === null) return null;
+  let db: import("node:sqlite").DatabaseSync | undefined;
+  try {
+    db = new sqlite.DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
+    const row = db.prepare("SELECT COUNT(*) AS n FROM files").get() as
+      | { n: number }
+      | undefined;
+    return typeof row?.n === "number" ? row.n : null;
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Read-only handle.
+    }
+  }
 }
 
 /** One note's row, held only until its chunk commits. */
@@ -137,6 +296,45 @@ interface BatchDoc {
   size: number;
   outgoingLinks: string[];
   content: string;
+  /** The indexed text is the note's head, not the whole note. */
+  truncated: boolean;
+}
+
+/** One transaction's worth of notes, produced lazily by the walk. */
+interface NoteBatch {
+  docs: BatchDoc[];
+  truncated: number;
+}
+
+/**
+ * Read the vault one batch at a time.
+ *
+ * The batch is the unit a transaction needs, and it closes on notes OR bytes:
+ * the note cap alone would still let 500 links-of-a-few-MB make a batch of a
+ * gigabyte (#149 A4).
+ */
+function* noteBatches(
+  vaultPath: string,
+  files: readonly string[],
+  maxNotes: number,
+): Generator<NoteBatch> {
+  let docs: BatchDoc[] = [];
+  let bytes = 0;
+  let truncated = 0;
+  for (const file of files) {
+    const doc = readNote(vaultPath, file);
+    if (doc === null) continue;
+    docs.push(doc);
+    bytes += doc.content.length;
+    if (doc.truncated) truncated += 1;
+    if (docs.length >= maxNotes || bytes >= BUILD_CHUNK_BYTES) {
+      yield { docs, truncated };
+      docs = [];
+      bytes = 0;
+      truncated = 0;
+    }
+  }
+  if (docs.length > 0) yield { docs, truncated };
 }
 
 /** Read one note and its stat, or null when it vanished mid-build. */
@@ -145,7 +343,7 @@ function readNote(vaultPath: string, file: string): BatchDoc | null {
   try {
     const stat = fs.statSync(full);
     if (!stat.isFile()) return null;
-    const content = fs.readFileSync(full, { encoding: "utf-8" });
+    const { content, truncated } = readNoteText(full, stat.size);
     return {
       file,
       basename: path.basename(file, ".md"),
@@ -155,9 +353,42 @@ function readNote(vaultPath: string, file: string): BatchDoc | null {
       // slice keeps the whole note alive (see ownString in search.ts).
       outgoingLinks: extractLinks(content).wikilinks.map(detach),
       content,
+      truncated,
     };
   } catch {
     return null;
+  }
+}
+
+/**
+ * The note's text, capped at {@link FTS_MAX_NOTE_BYTES}.
+ *
+ * An oversized note is read from the head only — never whole — and marked, so
+ * the indexed text says why it stops. The marker is also what a search for
+ * "truncated" would find; it is not a user-visible value.
+ */
+function readNoteText(
+  fullPath: string,
+  size: number,
+): { content: string; truncated: boolean } {
+  if (size <= FTS_MAX_NOTE_BYTES) {
+    return {
+      content: fs.readFileSync(fullPath, { encoding: "utf-8" }),
+      truncated: false,
+    };
+  }
+  const fd = fs.openSync(fullPath, "r");
+  try {
+    const buffer = Buffer.allocUnsafe(FTS_MAX_NOTE_BYTES);
+    const read = fs.readSync(fd, buffer, 0, FTS_MAX_NOTE_BYTES, 0);
+    return {
+      content:
+        buffer.subarray(0, read).toString("utf-8") +
+        "\n[note truncated for the search index]\n",
+      truncated: true,
+    };
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
@@ -166,28 +397,24 @@ function detach(value: string): string {
   return (" " + value).slice(1);
 }
 
-/** One transaction: the chunk's metadata rows and FTS rows together. */
-function flushBatch(
-  store: SqliteStore,
-  docs: BatchDoc[],
-  ignoreFingerprint: string,
-): void {
-  store.saveDiff(
-    { upsert: docs, remove: [], ignoreFingerprint },
-    { bulk: true },
-  );
-}
-
 /**
  * Switch to WAL and fsync, rename the .partial file into place, then swap
  * CURRENT. Separate so the failure modes stay readable: everything before
  * the rename leaves a .partial the next build deletes.
+ *
+ * The lock ownership is re-checked HERE, the last moment before the swap: a
+ * builder that lost its lock (a takeover decided the pid was dead, or a human
+ * removed the file) must not publish over whoever holds it now (#149 A1).
  */
 function commitGeneration(
   configPath: string,
   partial: string,
   gen: string,
+  isLockOwner?: () => boolean,
 ): void {
+  if (isLockOwner !== undefined && !isLockOwner()) {
+    throw new Error("lost the build lock: refusing to publish");
+  }
   const dbPath = generationDbPath(configPath, gen);
   const fd = fs.openSync(partial, "r+");
   try {
@@ -227,11 +454,18 @@ export function niceSelf(priority = 10): boolean {
 export function runBuildFromArgv(argv: readonly string[]): number {
   niceSelf();
   const args = new Map<string, string>();
-  for (let i = 0; i < argv.length; i += 2) {
+  const flags = new Set<string>();
+  for (let i = 0; i < argv.length; i++) {
     const key = argv[i];
+    if (!key.startsWith("--")) continue;
     const value = argv[i + 1];
-    if (!key.startsWith("--") || value === undefined) continue;
+    // A flag has no value: `--progress` before another `--` (or at the end).
+    if (value === undefined || value.startsWith("--")) {
+      flags.add(key.slice(2));
+      continue;
+    }
     args.set(key.slice(2), value);
+    i++;
   }
   const configPath = args.get("config");
   const vaultPath = args.get("vault");
@@ -255,10 +489,23 @@ export function runBuildFromArgv(argv: readonly string[]): number {
   heartbeat.unref();
   try {
     const chunkArg = args.get("chunk");
+    const progress = flags.has("progress");
     const result = buildSearchGeneration({
       configPath,
       vaultPath,
       chunk: chunkArg === undefined ? undefined : Number(chunkArg),
+      // One line per committed batch: a parent that watches the build (or a
+      // test that must kill it BETWEEN batches) needs to know that a
+      // transaction landed, not guess from a file's size.
+      onProgress: progress
+        ? ({ notes }) => {
+            process.stdout.write(JSON.stringify({ progress: notes }) + "\n");
+          }
+        : undefined,
+      // The timer above cannot fire inside the synchronous build; the loop
+      // touches the lock per batch (#149 A1).
+      heartbeat: () => lock.heartbeat(),
+      isLockOwner: () => ownsBuildLock(configPath),
     });
     process.stdout.write(JSON.stringify(result) + "\n");
     return 0;
@@ -298,6 +545,8 @@ export interface SpawnBuildOptions {
   maxOldSpaceMb?: number;
   /** Give up after this long (default 5 minutes: a 40k-note build is ~10 s). */
   timeoutMs?: number;
+  /** Notes per transaction (tests shrink it so a kill lands mid-build). */
+  chunk?: number;
 }
 
 /** What a spawned build produced. */
@@ -336,7 +585,35 @@ export function buildChildArgv(opts: SpawnBuildOptions): string[] {
     opts.configPath,
     "--vault",
     opts.vaultPath,
+    ...(opts.chunk === undefined ? [] : ["--chunk", String(opts.chunk)]),
   ];
+}
+
+/**
+ * Spawn the builder child and BLOCK until it exits — the sync API's fallback
+ * when this process is not allowed to build inline (#149 A5).
+ *
+ * Blocking is inherent to a synchronous call; what it must not be is the
+ * host's OWN memory and OOM. The child keeps the heap cap and the isolation,
+ * and `timeoutMs` bounds it so a hostile vault cannot hang the caller.
+ */
+export function spawnFtsBuildSync(opts: SpawnBuildOptions): SpawnBuildResult {
+  const result = spawnSync(process.execPath, buildChildArgv(opts), {
+    stdio: "pipe",
+    encoding: "utf-8",
+    timeout: opts.timeoutMs ?? 5 * 60 * 1000,
+    maxBuffer: MAX_CHILD_OUTPUT,
+  });
+  const output =
+    (result.stdout ?? "") +
+    (result.stderr ?? "") +
+    (result.error === undefined ? "" : String(result.error));
+  return {
+    code: result.status,
+    output,
+    built: result.status === 0,
+    skipped: result.status === 3,
+  };
 }
 
 /** Spawn the builder child and wait for it. */

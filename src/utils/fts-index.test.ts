@@ -4,7 +4,9 @@ import { afterEach, describe, expect, test } from "vitest";
 import {
   acquireBuildLock,
   BUILD_LOCK_FILE,
+  CORRUPT_TTL_MS,
   camelParts,
+  cleanupGenerations,
   cleanupLegacyFiles,
   createLease,
   currentGeneration,
@@ -16,15 +18,19 @@ import {
   LEGACY_TTL_MS,
   liveLeasePids,
   newGenerationId,
+  PARTIAL_STALE_MS,
   publishGeneration,
   readBuildLock,
   releaseLease,
+  removeStalePartials,
   resetFts5DetectionForTests,
   resetWarningsForTests,
+  resolveGenerationDb,
   searchDir,
   setFts5AvailableForTests,
   splitFrontmatter,
   splitIdentifier,
+  splitQueryGroups,
   translateFtsQuery,
   warnOnce,
 } from "./fts-index.js";
@@ -117,9 +123,23 @@ describe("note to FTS columns", () => {
     expect(parts).toBe("search Vault Async URL Parser");
     // Only identifiers with an internal capital are copied.
     expect(camelParts("plain lowercase words")).toBe("");
+    const started = Date.now();
     expect(
       camelParts("x".repeat(10) + "Y".repeat(200_000)).length,
     ).toBeLessThanOrEqual(64 * 1024 + 200);
+    // The widening used to be O(n^2): this run took 73 s (#149 F2).
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  test("a 1 MB single-case token stays linear (#149 F2)", () => {
+    const blob = "Aa".repeat(500_000);
+    const started = Date.now();
+    const parts = camelParts(blob);
+    const elapsed = Date.now() - started;
+    expect(parts.length).toBeLessThanOrEqual(64 * 1024 + 200);
+    // 105 s for a 200 KB blob before the fix; a bound that only catches
+    // "minutes" would have passed that at 1 MB too.
+    expect(elapsed).toBeLessThan(1_000);
   });
 
   test("splitIdentifier keeps acronyms and digits with their word", () => {
@@ -149,10 +169,13 @@ describe("query translation", () => {
     expect(translateFtsQuery("foo 123")).toBe('("foo") OR ("123")');
   });
 
-  test("a quoted group is a phrase and gets no prefix", () => {
-    expect(translateFtsQuery('"alpha roadmap"')).toBe(
-      '("alpha") OR ("roadmap")',
+  test("a quoted span is ONE phrase group and gets no prefix (#149 F5)", () => {
+    expect(translateFtsQuery('"alpha roadmap"')).toBe('("alpha" "roadmap")');
+    expect(translateFtsQuery('"exact phrase" other')).toBe(
+      '("exact" "phrase") OR ("other"*)',
     );
+    // An unbalanced quote takes the rest of the query as one phrase.
+    expect(translateFtsQuery('"alpha roadmap')).toBe('("alpha" "roadmap")');
   });
 
   test("no token means no query", () => {
@@ -170,6 +193,12 @@ describe("query translation", () => {
     expect(match as string).toContain('"body" "x"');
     expect(match as string).toContain('"NEAR" "2"');
     expect(match as string).toContain('"beta"');
+    // The quoted span stayed ONE phrase: the group splitter respects quotes.
+    expect(splitQueryGroups('a "b c" d')).toEqual([
+      { text: "a", quoted: false },
+      { text: "b c", quoted: true },
+      { text: "d", quoted: false },
+    ]);
   });
 });
 
@@ -261,17 +290,37 @@ describe("build lock", () => {
     lock?.release();
   });
 
-  test("a lock without a heartbeat for 30 s is stale even if the pid lives", () => {
+  test("a LIVE owner is never stale, however old the heartbeat (#149 A1)", () => {
+    // The build is one synchronous stage, so its heartbeat timer cannot fire
+    // inside it: an age rule declared a healthy 40 s build (an E-core) stale,
+    // took the lock over and deleted the live builder's .partial.
     const v = vault();
-    fs.mkdirSync(searchDir(v.vaultPath), { recursive: true });
-    const file = path.join(searchDir(v.vaultPath), BUILD_LOCK_FILE);
-    fs.writeFileSync(file, JSON.stringify({ pid: process.pid, startedAt: 1 }));
-    const old = new Date(Date.now() - 31_000);
-    fs.utimesSync(file, old, old);
-    expect(readBuildLock(v.vaultPath)?.stale).toBe(true);
     const lock = acquireBuildLock(v.vaultPath);
     expect(lock).not.toBeNull();
+    const file = path.join(searchDir(v.vaultPath), BUILD_LOCK_FILE);
+    const old = new Date(Date.now() - 31_000);
+    fs.utimesSync(file, old, old);
+    const info = readBuildLock(v.vaultPath);
+    expect(info?.ageMs).toBeGreaterThan(30_000);
+    expect(info?.stale).toBe(false);
+    // A second build refuses instead of taking over.
+    expect(acquireBuildLock(v.vaultPath)).toBeNull();
     lock?.release();
+  });
+
+  test("a young .partial survives a start; an abandoned one does not (#149 A1)", () => {
+    const v = vault();
+    const dir = searchDir(v.vaultPath);
+    fs.mkdirSync(dir, { recursive: true });
+    const young = path.join(dir, "a.db.partial");
+    const old = path.join(dir, "b.db.partial");
+    fs.writeFileSync(young, "x");
+    fs.writeFileSync(old, "x");
+    const past = new Date(Date.now() - PARTIAL_STALE_MS - 60_000);
+    fs.utimesSync(old, past, past);
+    removeStalePartials(v.vaultPath);
+    expect(fs.existsSync(young)).toBe(true);
+    expect(fs.existsSync(old)).toBe(false);
   });
 
   test("an unparseable lock file does not block the vault forever", () => {
@@ -316,6 +365,84 @@ describe("leases", () => {
     fs.writeFileSync(path.join(leases, gen + "." + DEAD_PID), "x");
     expect(liveLeasePids(v.vaultPath, gen)).toEqual([process.ppid]);
     expect(fs.existsSync(path.join(leases, gen + "." + DEAD_PID))).toBe(false);
+  });
+});
+
+describe("generation safety (#149)", () => {
+  test("a leased generation keeps its WAL and SHM (A2)", () => {
+    const v = vault();
+    const dir = searchDir(v.vaultPath);
+    fs.mkdirSync(dir, { recursive: true });
+    const leased = "gA";
+    const other = "gB";
+    for (const gen of [leased, other]) {
+      for (const suffix of [".db", ".db-wal", ".db-shm"]) {
+        fs.writeFileSync(path.join(dir, gen + suffix), "x");
+      }
+    }
+    const old = new Date(Date.now() - 10 * 60 * 1000);
+    for (const name of fs.readdirSync(dir)) {
+      fs.utimesSync(path.join(dir, name), old, old);
+    }
+    // Another LIVE process (the test runner's parent, a real second pid)
+    // holds gA — through a lease, exactly as a reader would.
+    fs.mkdirSync(path.join(dir, "leases"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "leases", leased + "." + process.ppid),
+      process.ppid + " " + Date.now(),
+    );
+    const removed = cleanupGenerations(v.vaultPath, "keep", Date.now());
+    // The leased generation keeps every file; the unleased one goes.
+    expect(fs.existsSync(path.join(dir, leased + ".db"))).toBe(true);
+    expect(fs.existsSync(path.join(dir, leased + ".db-wal"))).toBe(true);
+    expect(fs.existsSync(path.join(dir, leased + ".db-shm"))).toBe(true);
+    expect(removed).toContain("gB.db");
+    expect(removed).toContain("gB.db-wal");
+  });
+
+  test("a reused pid does not keep a dead process's lease alive (A6)", () => {
+    const v = vault();
+    const gen = "gen-reuse";
+    const leases = path.join(searchDir(v.vaultPath), "leases");
+    fs.mkdirSync(leases, { recursive: true });
+    // Our own pid, but a start time that is not this process's.
+    fs.writeFileSync(
+      path.join(leases, gen + "." + process.pid),
+      process.pid + " 1 999999999",
+    );
+    expect(liveLeasePids(v.vaultPath, gen)).toEqual([]);
+    expect(fs.existsSync(path.join(leases, gen + "." + process.pid))).toBe(
+      false,
+    );
+  });
+
+  test("a symlinked generation database is refused (A3)", () => {
+    const v = vault();
+    const dir = searchDir(v.vaultPath);
+    fs.mkdirSync(dir, { recursive: true });
+    const outside = path.join(v.path, "outside.db");
+    fs.writeFileSync(outside, "not ours");
+    const gen = newGenerationId();
+    fs.symlinkSync(outside, path.join(dir, gen + ".db"));
+    expect(resolveGenerationDb(v.vaultPath, gen)).toBeNull();
+    // CURRENT refuses to resolve through it, so nothing opens it.
+    fs.writeFileSync(path.join(dir, "CURRENT"), gen + "\n");
+    expect(currentGeneration(v.vaultPath)).toBeNull();
+  });
+
+  test("parked corrupt databases are collected after a day (F8)", () => {
+    const v = vault();
+    const dir = searchDir(v.vaultPath);
+    fs.mkdirSync(dir, { recursive: true });
+    const fresh = path.join(dir, "g.db.corrupt-1");
+    const old = path.join(dir, "g.db.corrupt-2");
+    fs.writeFileSync(fresh, "x");
+    fs.writeFileSync(old, "x");
+    const past = new Date(Date.now() - CORRUPT_TTL_MS - 60_000);
+    fs.utimesSync(old, past, past);
+    cleanupGenerations(v.vaultPath, "current", Date.now());
+    expect(fs.existsSync(fresh)).toBe(true);
+    expect(fs.existsSync(old)).toBe(false);
   });
 });
 
