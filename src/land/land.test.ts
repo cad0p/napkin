@@ -311,6 +311,112 @@ describe("a vault whose content root is .napkin", () => {
   });
 });
 
+describe("a --vault spelled through a symlink (#138)", () => {
+  /** <root>/link -> <root>: the vault reached by a path outside the repo. */
+  function linked(w: World): { vault: string; config: string } {
+    const link = path.join(w.root, "link");
+    fs.symlinkSync(w.root, link);
+    return {
+      vault: path.join(link, "checkout"),
+      config: path.join(link, "checkout", ".napkin"),
+    };
+  }
+
+  function linkedOptions(
+    w: World,
+    overrides: Partial<LandOptions> = {},
+  ): LandOptions {
+    const { vault, config } = linked(w);
+    return { ...options(w, overrides), ...landPaths(vault, config) };
+  }
+
+  test("the prefix is computed from the physical vault", () => {
+    const w = world();
+    const { vault, config } = linked(w);
+    const paths = landPaths(vault, config);
+    // git reports --show-toplevel physically, so the caller's spelling is
+    // resolved first: otherwise the prefix climbs out through the link.
+    expect(paths.vaultRoot).toBe(fs.realpathSync(w.checkout));
+    expect(paths.configPath).toBe(
+      fs.realpathSync(path.join(w.checkout, ".napkin")),
+    );
+    expect(paths.repoRoot).toBe(fs.realpathSync(w.checkout));
+    expect(paths.prefix).toBe("");
+  });
+
+  test("an append op lands", () => {
+    const w = world();
+    writeOps(w, appendOps("notes/a.md", "- through a link"));
+    const result = runLand(linkedOptions(w));
+    expect(result.status).toBe("landed");
+    expect(show(w.origin as string, "main", "notes/a.md")).toContain(
+      "- through a link",
+    );
+  });
+
+  test("a create op lands instead of dying on an invalid git path", () => {
+    const w = world();
+    writeOps(w, {
+      version: 1,
+      ops: [
+        {
+          op: "create",
+          path: "notes/new.md",
+          body: "# New\n\nthrough a link\n",
+        },
+      ],
+    });
+    const result = runLand(linkedOptions(w));
+    expect(result.status).toBe("landed");
+    expect(show(w.origin as string, "main", "notes/new.md")).toContain(
+      "through a link",
+    );
+  });
+
+  test("commit (a) reports a real conflict on a dirty note", () => {
+    const w = world();
+    const other = session(w, "session-other");
+    write(other, "notes/b.md", "# B\nmoved on origin\n");
+    pushFrom(w, other, "upstream moves b");
+    write(w.checkout, "notes/b.md", "# B\nedited through a link\n");
+    writeOps(w, { version: 1, ops: [] });
+    // A conflict outside the prefix is skipped as "outside the vault" and
+    // land says nothing-to-land: the local edit is never reported.
+    let blocked: LandConflictError | undefined;
+    try {
+      runLand(linkedOptions(w));
+    } catch (e) {
+      blocked = e as LandConflictError;
+    }
+    expect(blocked?.conflicts.map((conflict) => conflict.path)).toEqual([
+      "notes/b.md",
+    ]);
+    expect(blocked?.conflicts[0]?.reason).toBe("merge");
+  });
+
+  test("a --scratch spelled through a symlink is never carried", () => {
+    const w = world();
+    const realScratch = path.join(w.checkout, "run-scratch");
+    fs.mkdirSync(realScratch, { recursive: true });
+    const scratch = path.join(w.root, "scratch-link");
+    fs.symlinkSync(realScratch, scratch);
+    const ops = path.join(scratch, "ops.json");
+    fs.writeFileSync(ops, JSON.stringify({ version: 1, ops: [] }));
+    const result = runLand({
+      ...options(w),
+      scratchDir: scratch,
+      opsPath: ops,
+    });
+    // Nothing else is dirty, so excluding the scratch is the whole land.
+    expect(result.status).toBe("nothing-to-land");
+    expect(result.carried).toEqual([]);
+    expect(result.skipped).toContainEqual({
+      path: "run-scratch/ops.json",
+      reason: "inside the run's scratch",
+    });
+  });
+});
+
 describe("a git common dir without a .git segment", () => {
   test("is refused: the fence would not keep the private state safe", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "napkin-land-gitdir-"));

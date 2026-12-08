@@ -230,10 +230,53 @@ export function landStatePath(
   return path.join(landStateDir(paths, run), STATE_FILE);
 }
 
+/**
+ * The physical spelling of a path, as git reports every path it hands back
+ * (`--show-toplevel` resolves the cwd's symlinks). A path that does not
+ * exist yet — a scratch dir land will create — keeps its missing tail on top
+ * of the deepest ancestor that does.
+ */
+export function canonicalPath(target: string): string {
+  const absolute = path.resolve(target);
+  const missing: string[] = [];
+  let current = absolute;
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync(current), ...missing.reverse());
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") return absolute;
+      const parent = path.dirname(current);
+      if (parent === current) return absolute;
+      missing.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+/** True when a repo-relative path leaves the checkout (or is absolute). */
+function escapesRepo(relative: string): boolean {
+  return (
+    path.isAbsolute(relative) ||
+    relative === ".." ||
+    relative.startsWith(`..${path.sep}`)
+  );
+}
+
 /** Resolve the vault-in-checkout geometry from the vault root. */
 export function landPaths(vaultRoot: string, configPath: string): LandPaths {
-  const repo = resolveRepo(vaultRoot);
-  const relative = path.relative(repo.root, vaultRoot);
+  // #138: git's paths are physical, so the caller's spelling is resolved
+  // before the prefix is computed from it. A --vault that reaches the vault
+  // through a symlink otherwise yields a prefix that climbs out of the repo
+  // and back in through the link ("../../link/vault/"), which no op path and
+  // no checkout path can ever match.
+  const root = canonicalPath(vaultRoot);
+  const repo = resolveRepo(root);
+  const relative = path.relative(repo.root, root);
+  if (escapesRepo(relative)) {
+    throw new LandError(
+      `the vault ${root} is not inside the checkout ${repo.root}: land commits a vault only from the repository that holds it`,
+    );
+  }
   const prefix =
     relative === "" ? "" : `${relative.split(path.sep).join("/")}/`;
   // The private state's guarantee is the #171 fence: it refuses a write
@@ -248,8 +291,8 @@ export function landPaths(vaultRoot: string, configPath: string): LandPaths {
     );
   }
   return {
-    vaultRoot,
-    configPath,
+    vaultRoot: root,
+    configPath: canonicalPath(configPath),
     repoRoot: repo.root,
     prefix,
     commonDir,
@@ -712,9 +755,13 @@ function insideVault(prefix: string, repoPath: string): boolean {
  * config file is metadata, not the whole dir.
  */
 function neverCarried(options: LandOptions): string[] {
-  const scratch = path.resolve(options.scratchDir);
-  const configDir = path.resolve(options.configPath);
-  const vaultRoot = path.resolve(options.vaultRoot);
+  // Every root here is compared with physical repoRoot joins, so every one
+  // of them is canonicalized: a --scratch (or a vault) spelled through a
+  // symlink would otherwise never match its checkout path and the scratch
+  // would ride commit (a) (#138).
+  const scratch = canonicalPath(options.scratchDir);
+  const configDir = canonicalPath(options.configPath);
+  const vaultRoot = canonicalPath(options.vaultRoot);
   return [
     scratch,
     configDir === vaultRoot ? path.join(configDir, "config.json") : configDir,
