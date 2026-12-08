@@ -59,6 +59,7 @@ All notable changes to this project will be documented in this file.
 ### 🧪 Testing
 
 - Keep the suite and the eval harness off the developer's global vault (closes #152) ([#153](https://github.com/cad0p/napkin/pull/153))
+- *(search)* Assert the FTS build leaves the parent's loop free without a tight wall-clock bound (closes #155) ([#156](https://github.com/cad0p/napkin/pull/156))
 
 ### ⚙️ Miscellaneous Tasks
 
