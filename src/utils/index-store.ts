@@ -101,6 +101,14 @@ export interface QueryableIndexStore extends IncrementalIndexStore, NameSource {
   diffAgainst(current: FileMtimeEntry[]): FileDiff;
   /** Stream indexed paths in order, optionally inside a folder scope. */
   scanPaths(folderScope: string | null): IterableIterator<string>;
+  /**
+   * Stream indexed paths with their indexed size, in the same order.
+   * The async content scan admits each note into the read budget at this
+   * size, so it needs no stat per note (#140).
+   */
+  scanEntries(
+    folderScope: string | null,
+  ): IterableIterator<{ file: string; size: number }>;
   /** Recency and resolved backlink count per path. */
   hitInfo(files: string[]): Map<string, { mtime: number; links: number }>;
   /** Run one search's reads against a single committed state. */
@@ -229,31 +237,104 @@ const CORRUPTION =
   /malformed|not a database|corrupt|disk image|file is encrypted/i;
 
 /**
+ * A lease on a cached queryable store, so a close waits for the last user.
+ *
+ * Ref-counted (#140, F4): the store is process-wide and async searches
+ * overlap, so closing it at the end of one call used to pull the connection
+ * out from under another (`ensureOpen` survived it, but a reopen that lost
+ * its lock failed the other search). The connection is closed — or discarded,
+ * after a corruption — only when the last lease releases.
+ */
+interface StoreLease {
+  count: number;
+  /** A corruption was reported: park the file aside on the last release. */
+  discardOnRelease: boolean;
+}
+
+let leases = new WeakMap<IndexStore, StoreLease>();
+/** Stores that already produced one query-path failure (#140). */
+let struck = new WeakSet<IndexStore>();
+
+/**
+ * Take a lease on the vault's queryable store, or null when the vault is on
+ * `JsonStore`. Every caller must pair it with `releaseQueryStore` in a
+ * `finally`.
+ */
+export function acquireQueryStore(
+  configPath: string,
+): QueryableIndexStore | null {
+  const store = createIndexStore(configPath);
+  if (!isQueryableIndexStore(store)) return null;
+  const lease = leases.get(store) ?? { count: 0, discardOnRelease: false };
+  lease.count += 1;
+  leases.set(store, lease);
+  return store;
+}
+
+/**
+ * Release one lease; the last one closes the connection (#140).
+ *
+ * A store this process never leased is left alone (#140, R2-5): the old code
+ * closed it, so a second release after a fresh `acquireQueryStore` — which
+ * creates a NEW lease on a possibly re-opened handle — would close the
+ * connection the new lease is using. Closing is the last lease's job, and
+ * every caller pairs acquire with release.
+ */
+export function releaseQueryStore(store: QueryableIndexStore): void {
+  const lease = leases.get(store);
+  if (lease === undefined) return;
+  lease.count -= 1;
+  if (lease.count > 0) return;
+  leases.delete(store);
+  try {
+    if (lease.discardOnRelease) store.discard();
+    else store.release();
+  } catch {
+    // Cleanup is best-effort; the search already has its answer.
+  }
+}
+
+/**
  * A query against the store threw (locked, corrupt, I/O). The caller answers
  * that search from the in-memory path; here the store is cleaned up for the
- * next one: a corrupt file is parked aside and the cached handle dropped, so
- * the next open rebuilds. After `PIN_AFTER` failures this process pins
- * `JsonStore` for the vault.
+ * next one: the cached handle is dropped at once, and the old handle closes
+ * (or, when corrupt, is parked aside) when its last live lease releases, so a
+ * concurrent search is never closed under. After `PIN_AFTER` failures this
+ * process pins `JsonStore` for the vault.
+ *
+ * One strike per store INSTANCE: four overlapping searches that fail on the
+ * same handle are one bad database, not four.
  */
 export function reportIndexStoreFailure(
   configPath: string,
   store: IndexStore,
   error: unknown,
 ): void {
+  if (struck.has(store)) return;
+  struck.add(store);
   failures.set(configPath, (failures.get(configPath) ?? 0) + 1);
   const message = error instanceof Error ? error.message : String(error);
+  if (!isQueryableIndexStore(store)) return;
+  const corrupt = CORRUPTION.test(message);
   try {
-    if (isQueryableIndexStore(store)) {
-      if (CORRUPTION.test(message)) {
-        store.discard();
-        stores.delete(`${configPath}sqlite`);
-      } else {
-        store.release();
-      }
+    // The next search must not inherit a handle this one just failed on.
+    // R2-6 (suspected, not reproduced): the deferred discard() below can rename the database out from under a store opened meanwhile.
+    stores.delete(`${configPath}sqlite`);
+    const lease = leases.get(store);
+    if (lease !== undefined && lease.count > 0) {
+      lease.discardOnRelease ||= corrupt;
+      return;
     }
+    if (corrupt) store.discard();
+    else store.release();
   } catch {
     // Cleanup is best-effort; the search already has its answer.
   }
+}
+
+/** Test hook: query-path failures recorded for one vault's config dir (#140). */
+export function indexStoreFailureCountForTests(configPath: string): number {
+  return failures.get(configPath) ?? 0;
 }
 
 /**
@@ -279,4 +360,6 @@ export function forceJsonIndexStoreForTests(configPath: string): void {
 export function resetIndexStoresForTests(): void {
   stores.clear();
   failures.clear();
+  leases = new WeakMap();
+  struck = new WeakSet();
 }

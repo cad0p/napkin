@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { promises as fsp } from "node:fs";
 import * as path from "node:path";
 import type { Ignorer } from "./ignore.js";
 import { NAPKIN_MARKER } from "./vault.js";
@@ -230,6 +231,151 @@ export function walkDir(root: string, opts: WalkDirOptions): void {
   }
 
   walk(root, false);
+}
+
+/** {@link direntKind}, off the event loop (symlinks are stat'ed). */
+async function direntKindAsync(
+  fullPath: string,
+  entry: fs.Dirent,
+): Promise<EntryKind> {
+  if (entry.isDirectory()) return "dir";
+  if (entry.isFile()) return "file";
+  if (entry.isSymbolicLink()) {
+    try {
+      const stat = await fsp.stat(fullPath); // follows symlinks
+      if (stat.isDirectory()) return "dir";
+      if (stat.isFile()) return "file";
+      return null; // socket / FIFO / device
+    } catch {
+      // Broken symlink or target inaccessible.
+      return null;
+    }
+  }
+  return null;
+}
+
+/** {@link safeRealpath}, off the event loop. */
+async function safeRealpathAsync(dir: string): Promise<string | null> {
+  try {
+    return await fsp.realpath(dir);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * {@link walkDir} with `fs.promises` (async search, #102).
+ *
+ * Same traversal, same filters, same symlink and cycle semantics; only the
+ * syscalls are awaited. Kept beside the sync walker so a change to one is
+ * visibly a change to both — `src/utils/files.test.ts` pins their results to
+ * each other on a corpus with symlinks, cycles and ignore rules.
+ *
+ * Depth-first and sequential on purpose: the search only needs the set of
+ * files (it sorts them before use), and a sequential walk needs no extra
+ * bookkeeping for the cycle-detection stack.
+ */
+export async function walkDirAsync(
+  root: string,
+  opts: WalkDirOptions,
+): Promise<void> {
+  const onStack = new Set<string>();
+  const rootReal = await safeRealpathAsync(root);
+  if (rootReal !== null) onStack.add(rootReal);
+
+  async function walk(dir: string, viaSymlink: boolean): Promise<void> {
+    let stackKey: string | null = null;
+    if (viaSymlink) {
+      stackKey = await safeRealpathAsync(dir);
+      if (stackKey === null) return; // inaccessible symlinked subtree
+      if (onStack.has(stackKey)) return; // cycle
+      onStack.add(stackKey);
+    }
+    try {
+      let entries: fs.Dirent[];
+      try {
+        entries = await fsp.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (SKIP_DIRS.has(entry.name)) continue;
+        const fullPath = path.join(dir, entry.name);
+        const kind = await direntKindAsync(fullPath, entry);
+        if (kind === null) continue;
+        if (kind === "dir") {
+          if (opts.shouldEnter && !opts.shouldEnter(fullPath, entry)) continue;
+          if (opts.ignore?.(path.relative(root, fullPath), "dir")) continue;
+          opts.onEntry(fullPath, entry, kind);
+          await walk(fullPath, viaSymlink || entry.isSymbolicLink());
+        } else {
+          if (opts.ignore?.(path.relative(root, fullPath), "file")) continue;
+          opts.onEntry(fullPath, entry, kind);
+        }
+      }
+    } finally {
+      if (stackKey !== null) onStack.delete(stackKey);
+    }
+  }
+
+  await walk(root, false);
+}
+
+/**
+ * {@link listFiles}, off the event loop: the same vault listing for the async
+ * search path (#102), sorted like the sync one so the index is fed in the same
+ * order (that order decides which score tie wins after the stable sort).
+ */
+export async function listFilesAsync(
+  vaultPath: string,
+  opts?: ListFilesOptions,
+): Promise<string[]> {
+  const results: string[] = [];
+  const skipFiles = new Set([
+    "config.json",
+    "search-cache.json",
+    ".napkinignore",
+  ]);
+
+  const baseDir = opts?.folder ? path.join(vaultPath, opts.folder) : vaultPath;
+  try {
+    await fsp.access(baseDir);
+  } catch {
+    return results;
+  }
+
+  const ignore = opts?.ignore;
+  const maxDepth = opts?.maxDepth;
+  await walkDirAsync(baseDir, {
+    onEntry: (fullPath, _entry, kind) => {
+      if (kind !== "file") return;
+      if (
+        path.dirname(fullPath) === vaultPath &&
+        skipFiles.has(path.basename(fullPath))
+      )
+        return;
+      const rel = path.relative(vaultPath, fullPath);
+      if (opts?.ext) {
+        if (path.extname(fullPath).slice(1) === opts.ext) {
+          results.push(rel);
+        }
+      } else {
+        results.push(rel);
+      }
+    },
+    shouldEnter:
+      maxDepth === undefined
+        ? undefined
+        : (fullPath) =>
+            path.relative(baseDir, fullPath).split(path.sep).length <= maxDepth,
+    ignore: ignore
+      ? (relToRoot, kind) => {
+          const rel = path.relative(vaultPath, path.join(baseDir, relToRoot));
+          return ignore.ignores(kind === "dir" ? `${rel}/` : rel);
+        }
+      : undefined,
+  });
+  return results.sort();
 }
 
 /**

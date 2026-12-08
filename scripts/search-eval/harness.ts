@@ -26,6 +26,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import type { Napkin } from "../../src/index.js";
 import { listFiles } from "../../src/utils/files.js";
 import { loadIgnorer } from "../../src/utils/ignore.js";
@@ -46,6 +47,13 @@ import {
 /** The injection point: one query in, the full ranked list out. */
 export type SearchFn = (query: string) => RankedResult[];
 
+/**
+ * The async injection point (#102): `Napkin.searchAsync`. The harness measures
+ * the loop it runs on, so a run through this function reports the same latency
+ * numbers plus the longest event-loop block the search let happen.
+ */
+export type AsyncSearchFn = (query: string) => Promise<RankedResult[]>;
+
 export interface QueryRecord {
   query: string;
   latencyMs: number;
@@ -58,6 +66,17 @@ export interface LatencySummary {
   p50Ms: number;
   p95Ms: number;
   totalMs: number;
+  /**
+   * Longest event-loop block the run imposed, in ms.
+   *
+   * The number a long-lived host cares about. A sync run is one synchronous
+   * section — the loop never turns, so `monitorEventLoopDelay` cannot sample
+   * a late timer inside it — and reports its longest single call, which is
+   * exactly the block. An `--async` run turns the loop during every query and
+   * reports the histogram's max (#102). Optional because baselines recorded
+   * before it exists lack it.
+   */
+  maxLoopDelayMs?: number;
 }
 
 export interface VaultFingerprint {
@@ -198,6 +217,38 @@ export function summariseLatency(records: QueryRecord[]): LatencySummary {
  * Queries run sequentially: latency must not be polluted by concurrency
  * (disk-scan search is IO bound and would otherwise look faster).
  */
+/** Sampler cadence for the loop-delay histogram, in ms. */
+const LOOP_DELAY_RESOLUTION_MS = 10;
+
+/**
+ * Start measuring event-loop delay. Returns `[settle, read]`: `settle` waits
+ * long enough for the histogram's own tick to establish a baseline, `read`
+ * stops the histogram and yields the longest delay in ms.
+ *
+ * The warm-up is not optional. `monitorEventLoopDelay` timestamps each tick
+ * against the previous one, so a block that happens before the first tick is
+ * never sampled (measured: a 300 ms spin right after `enable()` reports the
+ * bare 5 ms cadence, the same block after one tick reports 125 ms). Without it
+ * an async run's cold build would go unrecorded.
+ */
+function startLoopDelay(): [() => Promise<void>, () => number] {
+  const histogram = monitorEventLoopDelay({
+    resolution: LOOP_DELAY_RESOLUTION_MS,
+  });
+  histogram.enable();
+  const settle = () =>
+    new Promise<void>((resolve) =>
+      setTimeout(resolve, LOOP_DELAY_RESOLUTION_MS * 3),
+    );
+  return [
+    settle,
+    () => {
+      histogram.disable();
+      return Math.round(histogram.max / 1e6);
+    },
+  ];
+}
+
 export function recordRun(
   search: SearchFn,
   queries: string[],
@@ -213,7 +264,54 @@ export function recordRun(
       results,
     });
   }
-  return { queries: records, latency: summariseLatency(records) };
+  // A synchronous run is one unbroken block: the histogram has no turn to
+  // sample a late timer against, so report the longest call itself (claiming
+  // 0 here would read as "never blocked", the opposite of the truth).
+  const latency = {
+    ...summariseLatency(records),
+    maxLoopDelayMs:
+      records.length === 0
+        ? 0
+        : Math.round(Math.max(...records.map((record) => record.latencyMs))),
+  };
+  return { queries: records, latency };
+}
+
+/**
+ * {@link recordRun}, awaiting each query — the measurement for the async path
+ * (#102).
+ *
+ * Queries still run one after another: latency must not be polluted by
+ * concurrency. What differs is that the harness's own event loop keeps turning
+ * between and during them, which is exactly the property the `--async` run
+ * exists to demonstrate: same results (identity mode compares them), a wall
+ * time that does not shrink, and a loop-delay max that does.
+ */
+export async function recordRunAsync(
+  search: AsyncSearchFn,
+  queries: string[],
+): Promise<{ queries: QueryRecord[]; latency: LatencySummary }> {
+  const records: QueryRecord[] = [];
+  const [settle, readLoopDelay] = startLoopDelay();
+  await settle();
+  for (const query of queries) {
+    const started = performance.now();
+    const results = await search(query);
+    const latencyMs = performance.now() - started;
+    records.push({
+      query,
+      latencyMs: Math.round(latencyMs * 100) / 100,
+      results,
+    });
+  }
+  // One settle before reading: the histogram samples a tick that fired late,
+  // so the final query's block would otherwise go unrecorded.
+  await settle();
+  const latency = {
+    ...summariseLatency(records),
+    maxLoopDelayMs: readLoopDelay(),
+  };
+  return { queries: records, latency };
 }
 
 // ── Identity comparison ──────────────────────────────────────────

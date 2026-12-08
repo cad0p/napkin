@@ -110,6 +110,27 @@ const n = new Napkin("/path/to/project", { searchFreshnessMs: 5000 });
 n.search("auth", { freshnessMs: 0 }); // per-call override: walk now
 ```
 
+A host that shares its event loop with something else (a TUI, a socket, a
+model turn) should call the async search instead. Same query, same results,
+same options and freshness semantics — but the vault walk and every note read
+use `fs.promises` with bounded concurrency, and the CPU work (term counting,
+link extraction, snippets) is sliced with a yield between slices, so timers
+and I/O keep running while the search is in flight:
+
+```typescript
+const results = await n.searchAsync("authentication", { limit: 20 });
+const page = await n.searchPaginatedAsync("authentication", { page: 2 });
+```
+
+What stays synchronous: the index store's SQLite calls (`node:sqlite` has no
+async driver). Reads are short indexed queries, a normal search writes
+nothing, and the one long synchronous step is a cold build's write
+transaction, which is atomic by design. On a vault where the SQLite store
+cannot be used (read-only or network cache dir), the whole-vault in-memory
+fallback resolves synchronously; only its content scan is async there. The
+async and sync methods may be mixed freely in one process — they share the
+index store and the freshness window.
+
 Scaffold with a template (the only API that creates a vault):
 
 ```typescript
@@ -466,7 +487,16 @@ pnpm eval:search --vault /path/to/vault --compare /data/eval/baseline.json \
   recall@10, top-10 Jaccard, rank-biased overlap (p=0.9) and Kendall tau on
   the shared files, aggregated as mean/median/p10, plus the worst 20 queries
   with the baseline files missing from the candidate top-10.
-- Both modes report latency (cold first query, p50, p95) and peak RSS.
+- Both modes report latency (cold first query, p50, p95), the longest
+  event-loop block the run imposed (`perf_hooks.monitorEventLoopDelay` max)
+  and peak RSS.
+- `--async` runs the queries through `Napkin.searchAsync` instead (#102).
+  Identity mode then gates the async path against a sync baseline; the
+  latency line reports both runs' wall time and longest event-loop block, so
+  "same results, different blocking" is one command:
+  `pnpm eval:search --vault V --compare baseline.json --async`.
+  `scripts/search-async-bench.mjs` does the same measurement without a
+  baseline (per query: wall time and longest block).
 - Search goes through `Napkin.search`, so the harness measures what SDK and
   CLI users get; snippets are disabled because they do not affect ranking.
 - Record and compare must see the same vault. Each baseline stores a

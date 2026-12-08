@@ -84,6 +84,10 @@ import {
   searchVault,
   searchVaultPaginated,
 } from "./core/search.js";
+import {
+  searchVaultAsync,
+  searchVaultPaginatedAsync,
+} from "./core/search-async.js";
 import { collectTags, getTagInfo, type TagInfo } from "./core/tags.js";
 import {
   collectTasks,
@@ -109,9 +113,9 @@ import { findVault, type VaultInfo } from "./utils/vault.js";
 
 export interface NapkinOptions {
   /**
-   * Freshness window for `search`/`searchPaginated`, in milliseconds
-   * (#93). A long-lived consumer that searches in a loop (per-call
-   * `new Napkin(cwd)`) can set this so repeat searches on an unchanged
+   * Freshness window for `search`/`searchPaginated` (and their async twins),
+   * in milliseconds (#93). A long-lived consumer that searches in a loop
+   * (per-call `new Napkin(cwd)`) can set this so repeat searches on an unchanged
    * vault skip the whole-vault stat walk — ~0.4 s per query on a 28.7k-note
    * vault, and the walk grows with the vault. Writes made through this
    * process are always seen (read-your-writes); writes from other processes
@@ -174,6 +178,63 @@ export class Napkin {
 
   searchPaginated(query: string, opts?: SearchOptions): PaginatedSearchResults {
     return searchVaultPaginated(
+      this.vault.contentPath,
+      this.vault.configPath,
+      query,
+      this.searchOptions(opts),
+    );
+  }
+
+  /**
+   * `search`, off the event loop (#102): the same query, the same results,
+   * without holding the host's loop for the duration.
+   *
+   * A sync search on a 34k-note vault is ~2 s, and a long-lived host (the pi
+   * extension's `kb_search`) pays it on a loop it shares with a TUI and a
+   * model turn. This method reads the vault with `fs.promises` (bounded
+   * concurrency), slices the CPU work and yields between slices, so timers
+   * and sockets keep running while a search is in flight. It is the call a
+   * long-lived host should make; the sync `search` stays for the CLI, where
+   * a one-shot process has nothing to starve.
+   *
+   * Results are identical to `search` — same files, same order, same scores,
+   * same snippets — including the order of exact score ties: both paths feed
+   * the index and the term-frequency map in walk order. The freshness window
+   * (#93) and read-your-writes behave the same, and the two methods may be
+   * mixed freely in one process (they share the index store and the walk
+   * timestamps).
+   *
+   * What is still synchronous: the index store's SQLite calls (`node:sqlite`
+   * has no async driver). Reads are short indexed queries; a normal search
+   * writes nothing; the one long synchronous step is a COLD build's write
+   * transaction, which is atomic by design — see `core/search-async.ts` for
+   * the full accounting. On a vault where the SQLite store cannot be used
+   * (read-only or network cache dir), the whole-vault in-memory fallback
+   * resolves synchronously and only its content scan is async.
+   */
+  async searchAsync(
+    query: string,
+    opts?: SearchOptions,
+  ): Promise<SearchResult[]> {
+    return searchVaultAsync(
+      this.vault.contentPath,
+      this.vault.configPath,
+      query,
+      this.searchOptions(opts),
+    );
+  }
+
+  /**
+   * `searchPaginated`, off the event loop (#102).
+   *
+   * Same paging contract as the sync method (page bounds, error text, total
+   * count); this is the call `kb_search` should make.
+   */
+  async searchPaginatedAsync(
+    query: string,
+    opts?: SearchOptions,
+  ): Promise<PaginatedSearchResults> {
+    return searchVaultPaginatedAsync(
       this.vault.contentPath,
       this.vault.configPath,
       query,

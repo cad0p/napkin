@@ -1,10 +1,13 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { loadIgnorer } from "../utils/ignore.js";
 import {
+  acquireQueryStore,
   createIndexStore,
+  indexStoreFailureCountForTests,
   isQueryableIndexStore,
+  releaseQueryStore,
   resetIndexStoresForTests,
 } from "../utils/index-store.js";
 import { markSearchPathsDirty } from "../utils/search-freshness.js";
@@ -19,6 +22,7 @@ import {
   resetSearchIndexForTests,
   searchVault,
 } from "./search.js";
+import { searchVaultAsync } from "./search-async.js";
 
 /**
  * Search served from the SQLite store per query (#109): the store is queried
@@ -250,6 +254,88 @@ describe("SQLite search path (#109)", () => {
     fs.rmSync(path.join(v.vaultPath, "Projects/beta-notes.md"));
     const files = run(v, "beta").map((r) => r.file);
     expect(files).not.toContain("Projects/beta-notes.md");
+  });
+});
+
+describe("store leases (#140, F4)", () => {
+  test("overlapping searches open the store once and close it on the last lease", async () => {
+    const v = vault(corpus());
+    resetIndexStoresForTests();
+    dropSearchStoreFiles(v.vaultPath);
+    const open = vi.spyOn(SqliteStore, "open");
+    const release = vi.spyOn(SqliteStore.prototype, "release");
+    try {
+      const results = await Promise.all(
+        Array.from({ length: 4 }, () =>
+          searchVaultAsync(v.vaultPath, v.vaultPath, "alpha roadmap"),
+        ),
+      );
+      for (const rows of results) expect(rows).toEqual(results[0]);
+      expect(open).toHaveBeenCalledTimes(1);
+      // Ref-counted: no search closes the connection under another; the last
+      // lease closes it, once.
+      expect(release).toHaveBeenCalledTimes(1);
+    } finally {
+      open.mockRestore();
+      release.mockRestore();
+    }
+  });
+
+  test("a failed reopen drops the handle at once, one strike, discard on the last lease", async () => {
+    const v = vault(corpus());
+    run(v, "alpha"); // warm the store (closed between searches)
+    const db = path.join(v.vaultPath, "cache", "index-v2.db");
+    for (const suffix of ["-wal", "-shm"]) {
+      fs.rmSync(`${db}${suffix}`, { force: true });
+    }
+
+    // Hold a lease while the cached handle is made unusable, so the failing
+    // searches share it and one close is deferred until we are done.
+    const held = acquireQueryStore(v.vaultPath);
+    if (held === null) throw new Error("expected a queryable store");
+    fs.writeFileSync(db, "this is not a sqlite database at all");
+
+    const [a, b] = await Promise.all([
+      searchVaultAsync(v.vaultPath, v.vaultPath, "alpha roadmap"),
+      searchVaultAsync(v.vaultPath, v.vaultPath, "beta"),
+    ]);
+    expect(a.length).toBeGreaterThan(0);
+    expect(b.length).toBeGreaterThan(0);
+    // Two searches failed on ONE handle: one strike, not two.
+    expect(indexStoreFailureCountForTests(v.vaultPath)).toBe(1);
+    const cacheDir = path.join(v.vaultPath, "cache");
+    const parked = () =>
+      fs.readdirSync(cacheDir).some((f) => f.includes(".corrupt-"));
+    // The handle was dropped from the cache, but nothing closed or parked the
+    // file while our lease is live.
+    expect(parked()).toBe(false);
+
+    releaseQueryStore(held);
+    expect(parked()).toBe(true);
+    // The next search rebuilds a clean store and answers normally.
+    expect(run(v, "alpha roadmap").map((r) => r.file)).toContain(
+      "Projects/alpha-roadmap.md",
+    );
+  });
+
+  test("releasing a store that was never leased does not close it (R2-5)", () => {
+    const v = vault(corpus());
+    run(v, "alpha"); // build, so the store it created is cached
+    const store = createIndexStore(v.vaultPath);
+    if (!isQueryableIndexStore(store)) throw new Error("expected a store");
+
+    const release = vi.spyOn(SqliteStore.prototype, "release");
+    try {
+      // A release with no lease to give back: the store may be a handle a
+      // fresh acquire is using, so closing it here would pull the store out
+      // from under that search. It is a no-op now.
+      releaseQueryStore(store);
+      expect(release).not.toHaveBeenCalled();
+    } finally {
+      release.mockRestore();
+    }
+    // The store still answers, and the next search still finds the notes.
+    expect(run(v, "alpha").length).toBeGreaterThan(0);
   });
 });
 

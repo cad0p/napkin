@@ -12,6 +12,11 @@
  * scores. Snippets are disabled — snippet text is derived from the ranking
  * and would only make baselines large.
  *
+ * `--async` runs the same queries through `Napkin.searchAsync` (#102): the
+ * identity gate then proves the async path returns what the sync path
+ * recorded, and the latency line reports both the wall time and the longest
+ * event-loop block each run imposed on the process.
+ *
  * Usage:
  *   # record a baseline
  *   node --import tsx scripts/search-eval/cli.ts \
@@ -45,11 +50,13 @@ import {
   dropSearchCache,
   formatIdentityReport,
   formatRankingMarkdown,
+  type LatencySummary,
   type MetricAggregate,
   peakRssMb,
   type QueryRecord,
   readQueries,
   recordRun,
+  recordRunAsync,
   sampleQueries,
   summariseRanking,
   type VaultFingerprint,
@@ -91,6 +98,7 @@ interface Options {
   rboP: number;
   reuseCache: boolean;
   strictVault: boolean;
+  async: boolean;
   judgeModel: string | null;
   judgeConcurrency: number;
   judgeCmd: string;
@@ -120,6 +128,10 @@ function usageText(): string {
   --reuse-cache         keep the on-disk search index (default: dropped, so
                         both runs cold-build the same index)
   --strict-vault        fail when the vault fingerprint differs from the baseline
+  --async               run the queries through Napkin.searchAsync instead of
+                        search (#102); identity mode compares it to a sync
+                        baseline, and the latency line reports the longest
+                        event-loop block of each run
 
   judge mode (--mode judge, always needs --compare <baseline.json>):
   --candidate <file>    compare two recordings instead of re-running the
@@ -168,6 +180,7 @@ function parseArgs(argv: string[]): Options {
     rboP: 0.9,
     reuseCache: false,
     strictVault: false,
+    async: false,
     judgeModel: null,
     judgeConcurrency: 4,
     judgeCmd: "pi",
@@ -267,6 +280,9 @@ function parseArgs(argv: string[]): Options {
         break;
       case "--strict-vault":
         opts.strictVault = true;
+        break;
+      case "--async":
+        opts.async = true;
         break;
       default:
         usage(`unknown argument: ${arg}`);
@@ -374,6 +390,13 @@ function checkVaultUnchanged(
   }
 }
 
+/** A loop delay is only reported when the run measured one. */
+function formatLoopDelay(latency: LatencySummary): string {
+  return latency.maxLoopDelayMs === undefined
+    ? "not measured"
+    : `${latency.maxLoopDelayMs} ms`;
+}
+
 function aggregateRow(name: string, agg: MetricAggregate): string {
   return `| ${name} | ${agg.mean.toFixed(4)} | ${agg.median.toFixed(4)} | ${agg.p10.toFixed(4)} |`;
 }
@@ -409,10 +432,26 @@ async function main(): Promise<number> {
     opts.limit ?? Math.max(config.search?.limit ?? MIN_LIMIT, MIN_LIMIT);
   let folder = opts.folder;
 
+  // Read at call time, not now: compare mode takes limit/folder from the
+  // baseline after this point.
+  const searchOptions = () => ({
+    limit,
+    path: folder ?? undefined,
+    snippets: false,
+  });
   const search = (query: string) =>
     napkin
-      .search(query, { limit, path: folder ?? undefined, snippets: false })
+      .search(query, searchOptions())
       .map((hit) => ({ file: hit.file, score: hit.score }));
+  const searchAsync = async (query: string) =>
+    (await napkin.searchAsync(query, searchOptions())).map((hit) => ({
+      file: hit.file,
+      score: hit.score,
+    }));
+  const runQueries = async (queries: string[]) =>
+    opts.async
+      ? recordRunAsync(searchAsync, queries)
+      : recordRun(search, queries);
 
   // Both modes must start from the same index state: a cold build here, a
   // loaded cache there, can order score ties differently (see harness.ts).
@@ -436,9 +475,9 @@ async function main(): Promise<number> {
         : sampleQueries(allQueries, opts.sample, opts.seed);
 
     console.error(
-      `recording ${queries.length}/${allQueries.length} queries, limit ${limit}${folder ? `, folder ${folder}` : ""}`,
+      `recording ${queries.length}/${allQueries.length} queries, limit ${limit}${folder ? `, folder ${folder}` : ""}${opts.async ? " via searchAsync" : ""}`,
     );
-    const { queries: records, latency } = recordRun(search, queries);
+    const { queries: records, latency } = await runQueries(queries);
     const baseline: Baseline = {
       schema: BASELINE_SCHEMA,
       createdAt: new Date().toISOString(),
@@ -456,7 +495,7 @@ async function main(): Promise<number> {
       `recorded ${records.length} queries (${hits} with hits) to ${opts.record}`,
     );
     console.log(
-      `latency: cold ${latency.coldMs.toFixed(0)} ms, p50 ${latency.p50Ms.toFixed(0)} ms, p95 ${latency.p95Ms.toFixed(0)} ms, total ${(latency.totalMs / 1000).toFixed(1)} s; peak RSS ${baseline.peakRssMb.toFixed(1)} MB`,
+      `latency: cold ${latency.coldMs.toFixed(0)} ms, p50 ${latency.p50Ms.toFixed(0)} ms, p95 ${latency.p95Ms.toFixed(0)} ms, total ${(latency.totalMs / 1000).toFixed(1)} s; longest event-loop block ${formatLoopDelay(latency)}; peak RSS ${baseline.peakRssMb.toFixed(1)} MB`,
     );
     console.log(
       `vault: ${baseline.vault.fileCount} note(s), ${baseline.vault.digest}`,
@@ -497,7 +536,7 @@ async function main(): Promise<number> {
 
   const queries = baseline.queries.map((r) => r.query);
   console.error(
-    `comparing ${queries.length} queries, limit ${limit}${folder ? `, folder ${folder}` : ""}, mode ${opts.mode}`,
+    `comparing ${queries.length} queries, limit ${limit}${folder ? `, folder ${folder}` : ""}, mode ${opts.mode}${opts.async ? ", via searchAsync" : ""}`,
   );
 
   if (opts.mode === "judge") {
@@ -520,10 +559,10 @@ async function main(): Promise<number> {
       candidateRecords = cand.queries;
       console.error(`candidate: recording ${opts.candidate}`);
     } else {
-      const run = recordRun(search, queries);
+      const run = await runQueries(queries);
       candidateRecords = run.queries;
       console.error(
-        `candidate: live run, p50 ${run.latency.p50Ms.toFixed(0)} ms, p95 ${run.latency.p95Ms.toFixed(0)} ms`,
+        `candidate: live run, p50 ${run.latency.p50Ms.toFixed(0)} ms, p95 ${run.latency.p95Ms.toFixed(0)} ms, longest event-loop block ${formatLoopDelay(run.latency)}`,
       );
     }
 
@@ -596,7 +635,7 @@ async function main(): Promise<number> {
     return summary.pass ? 0 : EXIT_DIFFERENT;
   }
 
-  const { queries: records, latency } = recordRun(search, queries);
+  const { queries: records, latency } = await runQueries(queries);
 
   if (opts.mode === "identity") {
     const diffs = compareIdentity(baseline.queries, records, opts.epsilon);
@@ -608,7 +647,7 @@ async function main(): Promise<number> {
       }),
     );
     console.log(
-      `latency: baseline p50 ${baseline.latency.p50Ms.toFixed(0)} ms / p95 ${baseline.latency.p95Ms.toFixed(0)} ms, candidate p50 ${latency.p50Ms.toFixed(0)} ms / p95 ${latency.p95Ms.toFixed(0)} ms; peak RSS ${baseline.peakRssMb.toFixed(1)} -> ${peakRssMb().toFixed(1)} MB`,
+      `latency: baseline p50 ${baseline.latency.p50Ms.toFixed(0)} ms / p95 ${baseline.latency.p95Ms.toFixed(0)} ms / longest block ${formatLoopDelay(baseline.latency)}, candidate p50 ${latency.p50Ms.toFixed(0)} ms / p95 ${latency.p95Ms.toFixed(0)} ms / longest block ${formatLoopDelay(latency)}; peak RSS ${baseline.peakRssMb.toFixed(1)} -> ${peakRssMb().toFixed(1)} MB`,
     );
     return diffs.length > 0 ? EXIT_DIFFERENT : 0;
   }
