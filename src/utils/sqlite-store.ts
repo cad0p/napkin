@@ -105,7 +105,7 @@ type StatementSync = import("node:sqlite").StatementSync;
 const SCHEMA_VERSION = 3;
 
 /** Statements the query path keeps prepared (the design's "about 8"). */
-const MAX_CACHED_STATEMENTS = 8;
+const MAX_CACHED_STATEMENTS = 16;
 
 /** A connection no operation touched for this long closes itself (#142). */
 const IDLE_CLOSE_MS = 60_000;
@@ -1399,10 +1399,16 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
   }
 
   /**
-   * Compare a fresh stat walk against the stored signatures. The stored rows
-   * are streamed one at a time; the only whole-vault structure is the walk
-   * result the caller already holds. A file is changed when mtime OR size
-   * differs, like `diffFileMtimes`.
+   * Compare a fresh WHOLE-VAULT stat walk against the stored signatures. The
+   * stored rows are streamed one at a time; the only whole-vault structure is
+   * the walk result the caller already holds.
+   *
+   * The freshness walk no longer calls this (#148): it diffs one directory at
+   * a time through `storedFolders` / `folderEntries` and the shared
+   * `diffDirectoryFiles`, so a search never materializes a vault-wide stat
+   * array, Map and Set. This method stays as the whole-list reference those
+   * diffs are verified against. A file is changed when mtime OR size differs,
+   * like `diffFileMtimes`.
    */
   diffAgainst(current: FileMtimeEntry[]): FileDiff {
     this.ensureOpen();
@@ -1432,6 +1438,37 @@ export class SqliteStore implements QueryableIndexStore, NameSource {
       toRemove,
       unchanged: toAdd.length === 0 && toRemove.length === 0,
     };
+  }
+
+  /**
+   * Every folder path, path-sorted (#148). One statement, one bounded array:
+   * the folder count is the vault's directory count, not its note count.
+   */
+  storedFolders(): string[] {
+    this.ensureOpen();
+    const rows = this.cached(
+      "SELECT path FROM folders ORDER BY path",
+    ).all() as unknown as { path: string }[];
+    return rows.map((row) => row.path);
+  }
+
+  /**
+   * One folder's stored signatures, by path, through the `files_folder`
+   * index (#148).
+   *
+   * The join resolves the folder id at call time: a generation refresh
+   * renumbers `folders`, so an id from an earlier list could name a different
+   * directory by the time the walk reaches it. No ORDER BY — the caller diffs
+   * through a Map, and sorting 30,000 rows in a temp B-tree costs 17% of the
+   * query. Empty for a folder the index does not know yet, which makes every
+   * file in a new directory an addition.
+   */
+  folderEntries(folder: string): FileMtimeEntry[] {
+    this.ensureOpen();
+    return this.cached(
+      "SELECT f.path AS file, f.mtime AS mtime, f.size AS size " +
+        "FROM files f JOIN folders d ON d.id = f.folder_id WHERE d.path = ?",
+    ).all(folder) as unknown as FileMtimeEntry[];
   }
 
   /** Stream indexed paths in order, optionally within a folder scope. */

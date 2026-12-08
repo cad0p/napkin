@@ -106,6 +106,15 @@ export interface RssProbeOptions {
   search: SearchSampleFn;
   /** Forced collection; the CLI passes `globalThis.gc`. */
   forceGc?: () => void;
+  /**
+   * Event-loop-delay monitor, when the caller has one (#148).
+   *
+   * `settle` waits for one histogram tick so a block right at the start is
+   * sampled; `read` stops it and returns the longest block in ms. The async
+   * walk's whole point is that the loop keeps turning, so the probe reports
+   * the number rather than a caution.
+   */
+  loopDelay?: { settle: () => Promise<void>; read: () => number };
   /** Injected sampler, for tests. */
   sample?: (label: string, extra?: Record<string, unknown>) => MemorySample;
 }
@@ -133,6 +142,10 @@ export interface RssProbeResult {
     gcRssDropMb: number | null;
     gcHeapDropMb: number | null;
     p50Ms: number;
+    /** Longest single search, in ms — the sync path's block. */
+    maxLatencyMs: number;
+    /** Longest event-loop block the monitor saw, when one was supplied. */
+    maxLoopDelayMs?: number;
   };
 }
 
@@ -160,6 +173,7 @@ export async function runRssProbe(
   options: RssProbeOptions,
 ): Promise<RssProbeResult> {
   const sample = options.sample ?? sampleMemory;
+  if (options.loopDelay !== undefined) await options.loopDelay.settle();
   const limit = Math.min(options.n ?? 20, options.queries.length);
   const queries = options.queries.slice(0, limit);
   const samples: MemorySample[] = [sample("start")];
@@ -193,6 +207,8 @@ export async function runRssProbe(
     samples.push(afterGc);
   }
 
+  const maxLoopDelayMs =
+    options.loopDelay === undefined ? undefined : options.loopDelay.read();
   const start = samples[0];
   const end = samples[samples.length - (afterGc ? 2 : 1)];
   const peakFd = process.resourceUsage().maxRSS / 1024;
@@ -222,6 +238,8 @@ export async function runRssProbe(
       gcRssDropMb: afterGc ? round(afterGc.rssMb - end.rssMb) : null,
       gcHeapDropMb: afterGc ? round(afterGc.heapUsedMb - end.heapUsedMb) : null,
       p50Ms: round2(percentile(latencies, 50)),
+      maxLatencyMs: round1(Math.max(0, ...latencies)),
+      ...(maxLoopDelayMs === undefined ? {} : { maxLoopDelayMs }),
     },
   };
 }
@@ -238,6 +256,11 @@ export function formatRssSummary(result: RssProbeResult): string {
     value === null ? "n/a" : `${value.toFixed(1)} MB`;
   return [
     `${s.searches} searches: RSS ${s.startRssMb.toFixed(1)} -> ${s.endRssMb.toFixed(1)} MB (+${s.rssGrowthMb.toFixed(1)}), anonymous ${anon(s.startRssAnonMb)} -> ${anon(s.endRssAnonMb)}, heapUsed ${s.startHeapUsedMb.toFixed(1)} -> ${s.endHeapUsedMb.toFixed(1)} MB, external ${s.startExternalMb.toFixed(1)} -> ${s.endExternalMb.toFixed(1)} MB`,
+    `longest search ${s.maxLatencyMs.toFixed(0)} ms${
+      s.maxLoopDelayMs === undefined
+        ? ""
+        : `, longest event-loop block ${s.maxLoopDelayMs} ms`
+    }`,
     s.afterGc
       ? `after forced GC: RSS ${s.afterGc.rssMb.toFixed(1)} MB, anonymous ${anon(s.afterGc.rssAnonMb)}, heapUsed ${s.afterGc.heapUsedMb.toFixed(1)} MB; peak RSS ${s.peakRssMb.toFixed(1)} MB; p50 ${s.p50Ms.toFixed(0)} ms`
       : `no forced GC sample (run node with --expose-gc); peak RSS ${s.peakRssMb.toFixed(1)} MB; p50 ${s.p50Ms.toFixed(0)} ms`,

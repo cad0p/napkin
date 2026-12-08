@@ -95,6 +95,7 @@ import {
   recordRun,
   recordRunAsync,
   sampleQueries,
+  startLoopDelay,
   summariseLatency,
   summariseRanking,
   type VaultFingerprint,
@@ -709,9 +710,18 @@ async function runRssMode(opts: Options, ctx: EvalContext): Promise<number> {
   console.error(
     `rss probe: ${n} sequential searches, limit ${ctx.limit}, freshness ${opts.freshness ?? "config"} (the index is reused, not dropped)`,
   );
+  // The async path's whole claim is that the loop keeps turning, so the probe
+  // reports its longest block next to the memory (#148, P2). A sync run is one
+  // block by construction: its longest search IS the block, and the histogram
+  // would report nothing (see recordRun).
+  const loopDelay = opts.async ? startLoopDelay() : undefined;
   const result = await runRssProbe({
     queries,
     n,
+    loopDelay:
+      loopDelay === undefined
+        ? undefined
+        : { settle: loopDelay[0], read: loopDelay[1] },
     // Default options, snippets included: the probe measures what a consumer
     // pays for a search, and #96's "today" RSS was taken that way (the SDK
     // builds snippets unless told otherwise). Every other mode passes

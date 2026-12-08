@@ -10,6 +10,7 @@ import {
 import { listFiles, listFilesAsync } from "../utils/files.js";
 import { loadIgnorer } from "../utils/ignore.js";
 import { statAllFiles, statAllFilesAsync } from "../utils/search-cache.js";
+import { markSearchPathsDirty } from "../utils/search-freshness.js";
 import {
   createTempVault,
   dropSearchStoreFiles,
@@ -285,29 +286,40 @@ describe("overlapping searches and the read budget (#140)", () => {
   });
 
   test("a sync write during an async walk survives the walk's stale diff (R2-2)", async () => {
-    const v = vault(corpus(50));
+    const v = vault({
+      ...corpus(50),
+      // Both at the vault root: the FIRST directory the walk visits, whose diff
+      // the seam has already folded in by the time the hook runs (#148, F1).
+      "keep-me.md": "# Keep\nkeepmarkeronly\n",
+      "gone.md": "# Gone\ngonemarkeronly\n",
+    });
     const n = new Napkin(v.path, { searchFreshnessMs: 600_000 });
     resetSearchIndexForTests();
     dropSearchStoreFiles(v.vaultPath);
     // Warm store and an open freshness window.
     expect((await n.searchAsync("alpha")).length).toBeGreaterThan(0);
 
-    // Deterministic form of the interleaving: the async walk lists the vault,
-    // THEN the sync path (which cannot take the async mutex) creates and
-    // indexes a note the walk never saw. The walk's diff says "in the store,
-    // not in my listing" — writing it used to delete the row the sync search
-    // had just written, and the note stayed invisible for the whole freshness
-    // window.
+    // Deterministic form of the interleaving: delete the FILES and keep the
+    // ROWS, so the walk's first directory reports two removals. The sync path
+    // (which cannot take the async mutex) then restores one of the notes and
+    // re-indexes it while the walk is still running. Only the per-removal
+    // re-stat can tell the two apart:
+    //   - with no re-stat (\`return files\`) the restored note's row is deleted;
+    //   - with no removals at all (\`return []\`) the deleted note stays indexed.
+    fs.rmSync(path.join(v.vaultPath, "keep-me.md"));
+    fs.rmSync(path.join(v.vaultPath, "gone.md"));
+
     let wrote = false;
     setStoreDiffHookForTests(() => {
       if (wrote) return;
       wrote = true;
-      n.create({
-        path: "Inbox/sync-race-note.md",
-        content: "# race\nsyncracemarkeronly\n",
-      });
-      expect(n.search("syncracemarkeronly").map((r) => r.file)).toEqual([
-        "Inbox/sync-race-note.md",
+      fs.writeFileSync(
+        path.join(v.vaultPath, "keep-me.md"),
+        "# Keep\nkeepmarkeronly restored\n",
+      );
+      markSearchPathsDirty(v.vaultPath, "keep-me.md");
+      expect(n.search("keepmarkeronly").map((r) => r.file)).toEqual([
+        "keep-me.md",
       ]);
     });
     try {
@@ -317,14 +329,15 @@ describe("overlapping searches and the read budget (#140)", () => {
     }
 
     expect(wrote).toBe(true);
-    // Still indexed after the walk wrote its diff...
-    expect(
-      getCachedDocForTests(v.vaultPath, "Inbox/sync-race-note.md"),
-    ).toBeDefined();
-    // ...so the next search finds it instead of waiting out the window.
-    expect(n.search("syncracemarkeronly").map((r) => r.file)).toContain(
-      "Inbox/sync-race-note.md",
-    );
+    // The re-stat saw the restored file, so the walk's removal did not delete
+    // the row the sync search had just written...
+    expect(getCachedDocForTests(v.vaultPath, "keep-me.md")).toBeDefined();
+    expect(n.search("keepmarkeronly").map((r) => r.file)).toEqual([
+      "keep-me.md",
+    ]);
+    // ...and the note that really is gone lost its row instead of living on.
+    expect(getCachedDocForTests(v.vaultPath, "gone.md")).toBeUndefined();
+    expect(n.search("gonemarkeronly")).toEqual([]);
   });
 
   test("the refresh, content scan and snippets stay inside the read budget (F3)", async () => {

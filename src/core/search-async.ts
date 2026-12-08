@@ -82,11 +82,13 @@ import * as path from "node:path";
 import {
   CPU_SLICE_CHARS,
   CPU_SLICE_FILES,
+  createSliceClock,
   DEFAULT_CONCURRENCY,
   mapBounded,
   readFileWithBudget,
   readFileWithIndexedSize,
   retryOnBusy,
+  SLICE_FOLDERS,
   SliceMeter,
   SNIPPET_SLICE_CHARS,
   SNIPPET_SLICE_FILES,
@@ -94,7 +96,7 @@ import {
   yieldToEventLoop,
 } from "../utils/async-io.js";
 import { loadConfig, resolveSearchEngine } from "../utils/config.js";
-import { listFilesAsync } from "../utils/files.js";
+import { listFilesAsync, walkDirectoriesAsync } from "../utils/files.js";
 import {
   buildBackoffActive,
   noteBuildFailure,
@@ -117,7 +119,13 @@ import {
 import { JsonStore } from "../utils/json-store.js";
 import { extractLinks } from "../utils/markdown.js";
 import { searchNames } from "../utils/name-search.js";
-import { type FileDiff, statAllFilesAsync } from "../utils/search-cache.js";
+import {
+  diffDirectoryAsync,
+  diffDirectoryFiles,
+  type FileDiff,
+  FileDiffAccumulator,
+  statDirectoryAsync,
+} from "../utils/search-cache.js";
 import {
   isFreshnessWindowOpen,
   markSearchWalkStale,
@@ -355,9 +363,14 @@ async function vanishedPathsAsync(
 }
 
 /**
- * Test seam: runs between the async stat walk and the diff it writes (#140,
- * R2-2) — the window in which the sync path, which cannot wait on this
- * module's refresh mutex, writes the store.
+ * Test seam: runs INSIDE the async walk, after its first directory's diff is
+ * folded in (#140, R2-2, moved there by #148).
+ *
+ * It stands for the window in which the sync path — which cannot wait on this
+ * module's refresh mutex — writes the store while the async walk is running.
+ * The position matters: the write has to land after a diff that already says
+ * "this row is gone", which is the only way the vanishedPaths re-stat is what
+ * keeps the row alive.
  */
 let beforeStoreDiff: (() => Promise<void> | void) | null = null;
 
@@ -605,17 +618,94 @@ async function refreshStoreAsync(
     return;
   }
 
-  const current = await statAllFilesAsync(contentPath, undefined, ignorer);
-  if (beforeStoreDiff !== null) await beforeStoreDiff();
-  await applyDiffOrRebuildAsync(
-    store,
-    contentPath,
-    configPath,
-    ignoreFp,
-    store.diffAgainst(current),
-  );
+  const diff = await walkStoreDiffAsync(store, contentPath, ignorer);
+  await applyDiffOrRebuildAsync(store, contentPath, configPath, ignoreFp, diff);
   // Recorded after the apply, so the window opens on a completed walk.
   recordSearchWalk(contentPath, memKey);
+}
+
+/**
+ * The freshness walk on the async path, one directory at a time (#148).
+ *
+ * Same answer as the sync `walkStoreDiff`, a different way there. The first
+ * version of this walk stat'ed every note through `fsp.stat`, one promise per
+ * note, and measured 1.7x the sync walk's wall time with a bigger young
+ * generation behind it — the per-file promises cost more than the whole-vault
+ * structures they replaced. Now:
+ *
+ *  - one `readdir` per directory, then a SYNCHRONOUS stat per file, fused with
+ *    the diff (the folder's stored rows go into a Map, each stat removes its
+ *    entry, what is left is a removal);
+ *  - one slice clock for the whole walk, shared by the listing and the stat
+ *    loop, so a slice yields after `SLICE_BUDGET_MS` and the loop keeps
+ *    turning — measured 14 ms longest block on a 36k-note vault;
+ *  - a stat slower than `SLOW_STAT_MS` (a cold or networked filesystem)
+ *    abandons the sliced shape and finishes the walk on `statDirectoryAsync`,
+ *    so a slow disk slows the walk instead of the host.
+ *
+ * The diff is aggregated (only CHANGED paths, so an untouched vault stays
+ * empty) and applied exactly like the whole-vault one: a large diff still goes
+ * to the builder, and `vanishedPaths` still re-stats removals.
+ */
+export async function walkStoreDiffAsync(
+  store: QueryableIndexStore,
+  contentPath: string,
+  ignorer: Ignorer,
+): Promise<FileDiff> {
+  const tick = createSliceClock();
+  const visited = new Set<string>();
+  const acc = new FileDiffAccumulator();
+  // Sticky: one stat that blocks the loop hands the rest of the walk to the
+  // async path, so a slow filesystem slows the walk instead of the host.
+  let sliced = true;
+  let first = true;
+  await walkDirectoriesAsync(
+    contentPath,
+    { ext: "md", ignore: ignorer, tick },
+    async (folder, files) => {
+      visited.add(folder);
+      // By path, at visit time (#148, F3): a generation refresh renumbers
+      // folder ids, so an id from a list taken before the walk could name a
+      // different directory by the time the walk reaches this one.
+      const stored = store.folderEntries(folder);
+      const fused = sliced
+        ? await diffDirectoryAsync(contentPath, files, stored, tick)
+        : null;
+      if (fused !== null) acc.add(fused);
+      else {
+        sliced = false;
+        acc.add(
+          diffDirectoryFiles(
+            stored,
+            await statDirectoryAsync(contentPath, files),
+          ),
+        );
+      }
+      if (first) {
+        first = false;
+        // #140 R2-2: the hook stands in for the sync path writing the store
+        // mid-walk. It runs after this directory's diff is folded in, so the
+        // write it makes lands where the walk's own answer is already stale —
+        // the exact shape the vanishedPaths re-stat exists for.
+        if (beforeStoreDiff !== null) await beforeStoreDiff();
+      }
+      await tick();
+    },
+  );
+  // Re-read after the walk (#148, F3): a folder deleted on disk, pruned by the
+  // ignore rules, or created mid-walk still holds rows, and no visit will
+  // bring it into the diff. Asking by path again cannot mis-attribute them.
+  // Sliced on the walk's own clock (#148, N1): this pass reads one row per
+  // directory the store has ever seen, a count nothing prunes yet (#154), so
+  // without the check the loop-block promise is bounded by the folder count.
+  let unvisited = 0;
+  for (const folder of store.storedFolders()) {
+    if (visited.has(folder)) continue;
+    acc.add(diffDirectoryFiles(store.folderEntries(folder), []));
+    unvisited += 1;
+    if (unvisited % SLICE_FOLDERS === 0) await tick();
+  }
+  return acc.finish();
 }
 
 /**
