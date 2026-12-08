@@ -19,6 +19,7 @@ All notable changes to this project will be documented in this file.
 - *(exports)* @cad0p/napkin/vault subpath and a default condition for require(esm) (closes #121) ([#122](https://github.com/cad0p/napkin/pull/122))
 - *(land)* A distill run lands its ops through napkin land (closes #175, closes cad0p/pi-napkin#175)
 - *(sdk)* Async search — searchAsync / searchPaginatedAsync (closes #102) ([#140](https://github.com/cad0p/napkin/pull/140))
+- *(search-eval)* Click metrics, top-10 share, RSS probe and a BEIR job (closes #141) ([#150](https://github.com/cad0p/napkin/pull/150))
 
 ### 🐛 Bug Fixes
 
