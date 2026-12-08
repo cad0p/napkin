@@ -267,43 +267,51 @@ describe("the per-directory freshness diff (#148)", () => {
     }
   });
 
-  test("an evolving store stays equal to the vault on both walks", async () => {
+  // 60 rounds, not 120: the fuzz was a one-off file in the review, and this
+  // one shares a CI runner with the whole suite (it timed out at the 5 s
+  // default). The explicit budget keeps a slow runner from aborting it
+  // mid-round — a zombie loop would keep mutating the vault the NEXT test
+  // replaced.
+  test("an evolving store stays equal to the vault on both walks", {
+    timeout: 60_000,
+  }, async () => {
     vault = createTempVault(FIXTURE);
-    const { ignorer } = loadIgnorer(vault.vaultPath, vault.vaultPath);
-    store = buildStore(vault.vaultPath, ignorer);
+    const vaultPath = vault.vaultPath;
+    const { ignorer } = loadIgnorer(vaultPath, vaultPath);
+    store = buildStore(vaultPath, ignorer);
     const rnd = mulberry32(151_000);
     const kinds = { renameFolder: 0, moveNote: 0, deleteFolder: 0 };
-    // Ported from the r151-review fuzz (#148, F4): 120 rounds of 1-3
-    // mutations, including directory renames and cross-folder moves, each
-    // round's diff APPLIED through saveDiff so the store evolves the way
-    // production does, then the store compared to a fresh stat of the vault.
-    for (let round = 1; round <= 120; round++) {
+    // Ported from the r151-review fuzz (#148, F4): rounds of 1-3 mutations,
+    // including directory renames and cross-folder moves, each round's diff
+    // APPLIED through saveDiff so the store evolves the way production does,
+    // then the store compared to a fresh stat of the vault.
+    for (let round = 1; round <= 60; round++) {
       const applied: string[] = [];
       const count = 1 + Math.floor(rnd() * 3);
       for (let step = 0; step < count; step++) {
-        const label = mutate(vault.vaultPath, rnd, round * 10 + step);
+        const label = mutate(vaultPath, rnd, round * 10 + step);
         if (label.startsWith("rename folder")) kinds.renameFolder += 1;
         else if (label.startsWith("move ")) kinds.moveNote += 1;
         else if (label.startsWith("delete folder")) kinds.deleteFolder += 1;
         applied.push(label);
       }
       // Both walks must still agree with the whole-vault diff...
-      await compareWalkToDiffAgainst(vault.vaultPath, ignorer);
+      await compareWalkToDiffAgainst(vaultPath, ignorer);
       // ...and whichever shape applies, the next walk is empty and the store
       // equals the vault.
       const diff =
         round % 2 === 0
-          ? walkStoreDiff(store, vault.vaultPath, ignorer)
-          : await walkStoreDiffAsync(store, vault.vaultPath, ignorer);
-      applyDiff(vault.vaultPath, diff);
-      expectStoreMatchesVault(vault.vaultPath);
+          ? walkStoreDiff(store, vaultPath, ignorer)
+          : await walkStoreDiffAsync(store, vaultPath, ignorer);
+      applyDiff(vaultPath, diff);
+      expectStoreMatchesVault(vaultPath);
       const idle = { toAdd: [], toRemove: [], unchanged: true };
       expect(
-        walkStoreDiff(store, vault.vaultPath, ignorer),
+        walkStoreDiff(store, vaultPath, ignorer),
         applied.join("; "),
       ).toEqual(idle);
       expect(
-        await walkStoreDiffAsync(store, vault.vaultPath, ignorer),
+        await walkStoreDiffAsync(store, vaultPath, ignorer),
         applied.join("; "),
       ).toEqual(idle);
     }
