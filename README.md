@@ -293,6 +293,8 @@ napkin land --explain conflicts                     # Also: --help <topic>
 
 A conflict writes the sides to `<scratch>/land/conflicts/` and the authoritative state to `<git-common-dir>/napkin-land/<run>-<hash>/state.json` (outside the child-writable scratch), prints the sides and the exact next command, and exits 13. The printed `--continue` carries `--run`, which names the private state.
 
+A successful land keeps no state for its run: the directory is removed with the run, a re-run of the same ops is reported already-present instead of doubling a line, and `--status` reads the previous boundary from the commit trailers. Only a blocked run has state, and it is kept for 14 days after its last attempt (longer than the 7 days pi-napkin keeps a conflicted scratch) before the next land reclaims it, best-effort.
+
 ### Files & Folders - `napkin file`
 
 ```bash
