@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -33,6 +33,25 @@ function run(args: string[]): string {
     stdio: ["ignore", "pipe", "pipe"],
     timeout: 120_000,
   });
+}
+
+/** Run the CLI and keep stderr: the modes print their diagnostics there. */
+function runCapturingStderr(args: string[]): {
+  stdout: string;
+  stderr: string;
+} {
+  const result = spawnSync(
+    process.execPath,
+    ["--import", "tsx", cli, ...args],
+    {
+      cwd: repoRoot,
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 120_000,
+    },
+  );
+  expect(result.status).toBe(0);
+  return { stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 }
 
 /** JSONL text for a synthetic BEIR dataset, newline-terminated. */
@@ -156,11 +175,30 @@ describe("--rss on the fixture vault", () => {
     // The forced-GC sample only exists because the CLI re-ran itself.
     expect(summary.afterGc).not.toBeNull();
   }, 120_000);
+
+  test("says so when --rss is capped at the query set", () => {
+    const out = path.join(dir, "rss-capped.json");
+    const { stderr } = runCapturingStderr([
+      "--vault",
+      vault,
+      "--rss",
+      "50",
+      "--queries",
+      fixtureQueries,
+      "--json",
+      out,
+    ]);
+    expect(stderr).toMatch(/--rss 50 capped at the 12 queries/);
+    const summary = readJson(out).summary as Record<string, number>;
+    expect(summary.searches).toBe(12);
+  }, 120_000);
 });
 
 describe("--beir on a local dataset", () => {
   test("converts and scores without touching the network", () => {
-    const dataset = path.join(dir, "tiny-beir");
+    // Named after a real BEIR dataset: the converter only converts names
+    // the workflow can download (the name is part of the URL it builds).
+    const dataset = path.join(dir, "scifact");
     fs.mkdirSync(path.join(dataset, "qrels"), { recursive: true });
     fs.writeFileSync(
       path.join(dataset, "corpus.jsonl"),

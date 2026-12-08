@@ -698,7 +698,13 @@ async function runRssMode(opts: Options, ctx: EvalContext): Promise<number> {
   const gc = (globalThis as { gc?: () => void }).gc;
   if (gc === undefined)
     usage("--rss needs --expose-gc (the CLI re-executes itself)");
-  const n = Math.min(opts.rss as number, queries.length);
+  const requested = opts.rss as number;
+  const n = Math.min(requested, queries.length);
+  if (n < requested) {
+    console.error(
+      `--rss ${requested} capped at the ${queries.length} queries in ${opts.queries} (${n} searches will run)`,
+    );
+  }
   console.error(
     `rss probe: ${n} sequential searches, limit ${ctx.limit}, freshness ${opts.freshness ?? "config"} (the index is reused, not dropped)`,
   );

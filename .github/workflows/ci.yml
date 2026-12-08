@@ -60,6 +60,9 @@ jobs:
   # touch the checkout.
   search-eval:
     runs-on: ubuntu-latest
+    # Three offline modes on a 12-note fixture vault: seconds each, so this
+    # only bounds a hang (an install that never finishes, a probe that waits).
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
       - uses: pnpm/action-setup@v6
