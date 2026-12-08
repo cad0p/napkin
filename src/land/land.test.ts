@@ -6,8 +6,10 @@ import { afterEach, describe, expect, test } from "vitest";
 import { land } from "../commands/land.js";
 import {
   ABANDONED_STATE_AGE_MS,
+  canonicalPath,
   continueOptions,
   LandConflictError,
+  LandError,
   type LandOptions,
   type LandResult,
   landPaths,
@@ -308,6 +310,212 @@ describe("a vault whose content root is .napkin", () => {
       "- inside layout op",
     );
     expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+  });
+});
+
+describe("a --vault spelled through a symlink (#138)", () => {
+  /** <root>/link -> <root>: the vault reached by a path outside the repo. */
+  function linked(w: World): { vault: string; config: string } {
+    const link = path.join(w.root, "link");
+    fs.symlinkSync(w.root, link);
+    return {
+      vault: path.join(link, "checkout"),
+      config: path.join(link, "checkout", ".napkin"),
+    };
+  }
+
+  function linkedOptions(
+    w: World,
+    overrides: Partial<LandOptions> = {},
+  ): LandOptions {
+    const { vault, config } = linked(w);
+    return { ...options(w, overrides), ...landPaths(vault, config) };
+  }
+
+  test("the prefix is computed from the physical vault", () => {
+    const w = world();
+    const { vault, config } = linked(w);
+    const paths = landPaths(vault, config);
+    // git reports --show-toplevel physically, so the caller's spelling is
+    // resolved first: otherwise the prefix climbs out through the link.
+    expect(paths.vaultRoot).toBe(fs.realpathSync(w.checkout));
+    expect(paths.configPath).toBe(
+      fs.realpathSync(path.join(w.checkout, ".napkin")),
+    );
+    expect(paths.repoRoot).toBe(fs.realpathSync(w.checkout));
+    expect(paths.prefix).toBe("");
+  });
+
+  test("an append op lands", () => {
+    const w = world();
+    writeOps(w, appendOps("notes/a.md", "- through a link"));
+    const result = runLand(linkedOptions(w));
+    expect(result.status).toBe("landed");
+    expect(show(w.origin as string, "main", "notes/a.md")).toContain(
+      "- through a link",
+    );
+  });
+
+  test("a create op lands instead of dying on an invalid git path", () => {
+    const w = world();
+    writeOps(w, {
+      version: 1,
+      ops: [
+        {
+          op: "create",
+          path: "notes/new.md",
+          body: "# New\n\nthrough a link\n",
+        },
+      ],
+    });
+    const result = runLand(linkedOptions(w));
+    expect(result.status).toBe("landed");
+    expect(show(w.origin as string, "main", "notes/new.md")).toContain(
+      "through a link",
+    );
+  });
+
+  test("commit (a) reports a real conflict on a dirty note", () => {
+    const w = world();
+    const other = session(w, "session-other");
+    write(other, "notes/b.md", "# B\nmoved on origin\n");
+    pushFrom(w, other, "upstream moves b");
+    write(w.checkout, "notes/b.md", "# B\nedited through a link\n");
+    writeOps(w, { version: 1, ops: [] });
+    // A conflict outside the prefix is skipped as "outside the vault" and
+    // land says nothing-to-land: the local edit is never reported.
+    let blocked: LandConflictError | undefined;
+    try {
+      runLand(linkedOptions(w));
+    } catch (e) {
+      blocked = e as LandConflictError;
+    }
+    expect(blocked?.conflicts.map((conflict) => conflict.path)).toEqual([
+      "notes/b.md",
+    ]);
+    expect(blocked?.conflicts[0]?.reason).toBe("merge");
+  });
+
+  test("a --scratch spelled through a symlink is never carried", () => {
+    const w = world();
+    const realScratch = path.join(w.checkout, "run-scratch");
+    fs.mkdirSync(realScratch, { recursive: true });
+    const scratch = path.join(w.root, "scratch-link");
+    fs.symlinkSync(realScratch, scratch);
+    const ops = path.join(scratch, "ops.json");
+    fs.writeFileSync(ops, JSON.stringify({ version: 1, ops: [] }));
+    const result = runLand({
+      ...options(w),
+      scratchDir: scratch,
+      opsPath: ops,
+    });
+    // Nothing else is dirty, so excluding the scratch is the whole land.
+    expect(result.status).toBe("nothing-to-land");
+    expect(result.carried).toEqual([]);
+    expect(result.skipped).toContainEqual({
+      path: "run-scratch/ops.json",
+      reason: "inside the run's scratch",
+    });
+  });
+
+  test("a state whose scratch is a symlink spelling resumes with either spelling", () => {
+    const w = world();
+    const other = session(w, "session-other");
+    write(other, "notes/a.md", "# A\nalpha line\nbeta line, upstream\n");
+    pushFrom(w, other, "upstream");
+    write(w.checkout, "notes/a.md", "# A\nalpha line\nbeta line, local\n");
+    writeOps(w, appendOps("notes/b.md", "- alias scratch"));
+    expect(() => landIt(w)).toThrow(LandConflictError);
+    // The blocked state records the scratch the caller passed, and the
+    // --continue the block printed carries it back. A binary that resolves
+    // the CLI value must resolve the recorded one too, or a run blocked
+    // before the upgrade (macOS: /var/... against /private/var/...) can no
+    // longer be resumed — and its .resolved files become unreadable.
+    const alias = path.join(w.root, "scratch-alias");
+    fs.symlinkSync(w.scratch, alias);
+    const privateFile = landStatePath(options(w), "run-1");
+    const state = readState(options(w), "run-1");
+    const spelled = (scratch: string) =>
+      fs.writeFileSync(privateFile, JSON.stringify({ ...state, scratch }));
+    spelled(alias);
+    // the same run id in the same scratch is not a different workspace
+    expect(() => landIt(w)).toThrow(LandConflictError);
+    spelled(alias);
+    write(
+      w.scratch,
+      "land/conflicts/notes/a.md.resolved",
+      "# A\nalpha line\nbeta line, merged\n",
+    );
+    const physical = continueOptions(options(w));
+    expect(physical.scratchDir).toBe(fs.realpathSync(w.scratch));
+    expect(
+      continueOptions({ ...options(w), scratchDir: alias }).scratchDir,
+    ).toBe(fs.realpathSync(w.scratch));
+    // a genuinely different scratch is still refused
+    expect(() =>
+      continueOptions({
+        ...options(w),
+        scratchDir: path.join(w.root, "done-scratch"),
+      }),
+    ).toThrow(/names scratch/);
+    const resumed = landIt(w, physical);
+    expect(resumed.status).toBe("landed");
+    expect(show(w.origin as string, "main", "notes/a.md")).toContain(
+      "beta line, merged",
+    );
+    // the landed run's own state goes with it, alias spelling and all
+    expect(readState(options(w), "run-1")).toBeUndefined();
+  });
+});
+
+describe("canonicalPath", () => {
+  function dir(): string {
+    return fs.mkdtempSync(path.join(os.tmpdir(), "napkin-land-canonical-"));
+  }
+
+  test("a missing leaf under a symlinked parent keeps the physical ancestor", () => {
+    const root = dir();
+    try {
+      const real = path.join(root, "real");
+      fs.mkdirSync(real);
+      const link = path.join(root, "link");
+      fs.symlinkSync(real, link);
+      // the scratch land will create: only the existing tail is resolved
+      expect(canonicalPath(path.join(link, "not", "yet"))).toBe(
+        path.join(fs.realpathSync(real), "not", "yet"),
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a symlink loop is refused, not returned unresolved", () => {
+    const root = dir();
+    try {
+      const a = path.join(root, "a");
+      const b = path.join(root, "b");
+      fs.symlinkSync(b, a);
+      fs.symlinkSync(a, b);
+      expect(() => canonicalPath(a)).toThrow(LandError);
+      expect(() => canonicalPath(a)).toThrow(
+        /cannot resolve .* to its physical path \(ELOOP\)/,
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a file used as a directory is refused (ENOTDIR)", () => {
+    const root = dir();
+    try {
+      const file = path.join(root, "file.txt");
+      fs.writeFileSync(file, "note\n");
+      expect(() => canonicalPath(path.join(file, "leaf"))).toThrow(
+        /to its physical path \(ENOTDIR\)/,
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
