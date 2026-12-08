@@ -35,13 +35,48 @@
  * The vault must not change between record and compare. Both runs carry a
  * fingerprint of the indexed files (path + size + mtime); a mismatch is
  * reported as a warning (or an error with --strict-vault).
+ *
+ * Three further modes record the "today" column of the #96 acceptance gates
+ * (#141), none of them a product change:
+ *
+ *   --clicks <sessions-dir>  mine pi session logs for kb_search -> kb_read
+ *                            clicks and score the engine's MRR@30 / R@10 /
+ *                            R@30 against them;
+ *   --share                  the largest single-file share of top-10 lists
+ *                            over the query set (today: one long note in
+ *                            96.4% of them);
+ *   --rss <n>                n sequential searches in one process, sampling
+ *                            RSS / anonymous / heapUsed / external after each
+ *                            and after a forced GC (node --expose-gc).
+ *
+ * `--beir <dataset-dir> --beir-vault <dir>` converts a BEIR dataset to a
+ * vault and scores nDCG@10 / R@100 / MRR@10 / empty results with trec_eval
+ * conventions. It needs the downloaded dataset, so CI runs it only from
+ * `.github/workflows/search-eval-beir.yml` (workflow_dispatch): the push
+ * path stays offline and the fixtures cover clicks, share and RSS.
  */
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Napkin } from "../../src/index.js";
+import { listFiles } from "../../src/utils/files.js";
+import { loadIgnorer } from "../../src/utils/ignore.js";
+import {
+  convertBeir,
+  evaluateBeir,
+  formatBeirReport,
+  roundReport,
+} from "./beir.js";
+import {
+  type ClickMiningResult,
+  DEFAULT_CLICK_WINDOW,
+  formatClickSummary,
+  mineClicks,
+  scoreClicks,
+  worstClickQueries,
+} from "./clicks.js";
 import {
   BASELINE_SCHEMA,
   type Baseline,
@@ -58,6 +93,7 @@ import {
   recordRun,
   recordRunAsync,
   sampleQueries,
+  summariseLatency,
   summariseRanking,
   type VaultFingerprint,
   vaultFingerprint,
@@ -71,6 +107,8 @@ import {
   runJudge,
   summariseJudge,
 } from "./judge.js";
+import { formatRssSummary, hasForcedGc, runRssProbe } from "./rss.js";
+import { formatShareReport, topShare } from "./share.js";
 
 const EXIT_DIFFERENT = 1;
 const EXIT_USAGE = 2;
@@ -99,6 +137,17 @@ interface Options {
   reuseCache: boolean;
   strictVault: boolean;
   async: boolean;
+  clicks: string | null;
+  clicksDirectOnly: boolean;
+  clicksReturnedOnly: boolean;
+  clicksWindow: number;
+  sessionUntil: string | null;
+  share: boolean;
+  rss: number | null;
+  beir: string | null;
+  beirVault: string | null;
+  json: string | null;
+  freshness: number | null;
   judgeModel: string | null;
   judgeConcurrency: number;
   judgeCmd: string;
@@ -132,6 +181,37 @@ function usageText(): string {
                         search (#102); identity mode compares it to a sync
                         baseline, and the latency line reports the longest
                         event-loop block of each run
+
+  signal modes (#141; one at a time, with --vault, no --record/--compare):
+  --clicks <dir>        mine pi session JSONL files for kb_search -> kb_read
+                        clicks, re-run the mined queries and report MRR@30,
+                        R@10, R@30 for the engine under test
+  --clicks-direct-only  mine native kb_search / kb_read calls only — the #96
+                        research rule, which reproduces the recorded 0.137
+  --clicks-returned-only  count a read only when the search rendered its path
+                        (the strict reading of #141; scores lower, see
+                        clicks.ts)
+  --clicks-window <n>   tool calls after a search that still count as its
+                        click (default 4)
+  --session-until <iso>  ignore session files modified after this instant, to
+                        pin a click run to a fixed corpus
+  --share               top-10 share: the largest single-file share of top-10
+                        lists over --queries
+  --rss <n>             n sequential searches in one process, sampling RSS,
+                        anonymous (RssAnon), heapUsed and external after each
+                        one and after a forced GC. Node needs --expose-gc; the
+                        CLI re-executes itself with it. Keeps the on-disk
+                        index (a probe measures steady state, not the build).
+  --json <file>         write the mode's machine-readable report
+  --freshness <ms>      search freshness window for the signal modes (default:
+                        the vault config; 0 walks on every search)
+
+  BEIR mode (external datasets; run by the workflow_dispatch job, never on the
+  push path):
+  --beir <datasetDir>   convert a BEIR dataset to a vault and score nDCG@10,
+                        R@100, MRR@10 and empty results (trec_eval conventions)
+  --beir-vault <dir>    target vault for --beir (created, or refreshed when it
+                        is a previous BEIR vault)
 
   judge mode (--mode judge, always needs --compare <baseline.json>):
   --candidate <file>    compare two recordings instead of re-running the
@@ -181,6 +261,17 @@ function parseArgs(argv: string[]): Options {
     reuseCache: false,
     strictVault: false,
     async: false,
+    clicks: null,
+    clicksDirectOnly: false,
+    clicksReturnedOnly: false,
+    clicksWindow: DEFAULT_CLICK_WINDOW,
+    sessionUntil: null,
+    share: false,
+    rss: null,
+    beir: null,
+    beirVault: null,
+    json: null,
+    freshness: null,
     judgeModel: null,
     judgeConcurrency: 4,
     judgeCmd: "pi",
@@ -284,18 +375,86 @@ function parseArgs(argv: string[]): Options {
       case "--async":
         opts.async = true;
         break;
+      case "--clicks":
+        opts.clicks = value(arg, ++i);
+        break;
+      case "--clicks-direct-only":
+        opts.clicksDirectOnly = true;
+        break;
+      case "--clicks-returned-only":
+        opts.clicksReturnedOnly = true;
+        break;
+      case "--clicks-window":
+        opts.clicksWindow = num(arg, value(arg, ++i));
+        break;
+      case "--session-until":
+        opts.sessionUntil = value(arg, ++i);
+        break;
+      case "--share":
+        opts.share = true;
+        break;
+      case "--rss":
+        opts.rss = num(arg, value(arg, ++i));
+        break;
+      case "--beir":
+        opts.beir = value(arg, ++i);
+        break;
+      case "--beir-vault":
+        opts.beirVault = value(arg, ++i);
+        break;
+      case "--json":
+        opts.json = value(arg, ++i);
+        break;
+      case "--freshness":
+        opts.freshness = num(arg, value(arg, ++i));
+        break;
       default:
         usage(`unknown argument: ${arg}`);
     }
   }
 
-  if (!opts.vault) usage("--vault is required");
-  if (opts.record && opts.compare) {
-    usage("--record and --compare are mutually exclusive");
+  const signalModes = [
+    opts.clicks !== null,
+    opts.share,
+    opts.rss !== null,
+    opts.beir !== null,
+  ].filter(Boolean).length;
+  if (signalModes > 1) {
+    usage("--clicks, --share, --rss and --beir are separate modes");
   }
-  if (!opts.record && !opts.compare)
-    usage("one of --record or --compare is required");
-  if (opts.record && !opts.queries) usage("--record needs --queries");
+  if (
+    opts.sessionUntil !== null &&
+    Number.isNaN(Date.parse(opts.sessionUntil))
+  ) {
+    usage("--session-until must be an ISO date");
+  }
+  if (opts.clicksWindow < 1) usage("--clicks-window must be at least 1");
+  if (opts.rss !== null && (!Number.isFinite(opts.rss) || opts.rss < 1)) {
+    usage("--rss needs a positive number of searches");
+  }
+  if (opts.beir !== null) {
+    // The dataset itself is the input; there is no vault to search yet.
+    if (!opts.beirVault) usage("--beir needs --beir-vault <dir>");
+    if (opts.record || opts.compare) usage("--beir is a mode on its own");
+    return opts;
+  }
+  if (!opts.vault) usage("--vault is required");
+  if (signalModes > 0) {
+    if (opts.record || opts.compare) {
+      usage("signal modes do not take --record/--compare");
+    }
+    if (opts.share && !opts.queries) usage("--share needs --queries <file>");
+    if (opts.rss !== null && !opts.queries) {
+      usage("--rss needs --queries <file>");
+    }
+  } else {
+    if (opts.record && opts.compare) {
+      usage("--record and --compare are mutually exclusive");
+    }
+    if (!opts.record && !opts.compare)
+      usage("one of --record or --compare is required");
+    if (opts.record && !opts.queries) usage("--record needs --queries");
+  }
   if (opts.candidate && opts.mode !== "judge") {
     usage("--candidate is only meaningful in judge mode");
   }
@@ -364,6 +523,272 @@ function writeJson(file: string, value: unknown): void {
   fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
 }
 
+/** Vault-relative markdown paths: the index the click resolver reads. */
+function vaultFileList(napkin: Napkin): string[] {
+  const { contentPath, configPath } = napkin.vault;
+  const { ignorer } = loadIgnorer(contentPath, configPath);
+  return listFiles(contentPath, { ext: "md", ignore: ignorer }).sort();
+}
+
+interface EvalContext {
+  napkin: Napkin;
+  limit: number;
+  folder: string | null;
+  runQueries: (
+    queries: string[],
+  ) => Promise<{ queries: QueryRecord[]; latency: LatencySummary }>;
+}
+
+function rankedLists(records: QueryRecord[]): Map<string, string[]> {
+  return new Map(records.map((r) => [r.query, r.results.map((h) => h.file)]));
+}
+
+/**
+ * Run the queries in chunks so a long signal run reports progress.
+ *
+ * Chunking cannot change a result: the ranking of one query does not depend
+ * on the queries before it, and the first chunk already paid the cold build.
+ */
+async function runInChunks(
+  ctx: EvalContext,
+  queries: string[],
+  label: string,
+): Promise<QueryRecord[]> {
+  const chunk = 200;
+  const records: QueryRecord[] = [];
+  const started = performance.now();
+  for (let i = 0; i < queries.length; i += chunk) {
+    const part = await ctx.runQueries(queries.slice(i, i + chunk));
+    records.push(...part.queries);
+    const done = Math.min(i + chunk, queries.length);
+    console.error(
+      `${label}: ${done}/${queries.length} queries (${((performance.now() - started) / 1000).toFixed(0)} s)`,
+    );
+  }
+  return records;
+}
+
+/** `--clicks`: mine sessions, re-run the clicked queries, score the engine. */
+async function runClicksMode(opts: Options, ctx: EvalContext): Promise<number> {
+  const sessionsDir = path.resolve(opts.clicks as string);
+  if (!fs.existsSync(sessionsDir) || !fs.statSync(sessionsDir).isDirectory()) {
+    usage(`--clicks ${sessionsDir} is not a directory`);
+  }
+  const until = opts.sessionUntil === null ? null : new Date(opts.sessionUntil);
+  console.error(
+    `mining clicks from ${sessionsDir} (${opts.clicksDirectOnly ? "native calls only" : "native and codemode calls"}, window ${opts.clicksWindow}${until ? `, sessions modified on or before ${until.toISOString()}` : ""})`,
+  );
+  const mined: ClickMiningResult = await mineClicks({
+    sessionsDir,
+    vaultFiles: vaultFileList(ctx.napkin),
+    directOnly: opts.clicksDirectOnly,
+    returnedOnly: opts.clicksReturnedOnly,
+    maxCalls: opts.clicksWindow,
+    sessionUntil: until,
+  });
+  const { stats } = mined;
+  console.error(
+    `mined ${stats.sessionFiles} session file(s), ${stats.scannedLines} lines: ${stats.searches} searches, ${stats.reads} reads in a click window, ${stats.clicks} clicks over ${stats.queriesWithClicks} queries${stats.unresolvedReads > 0 ? `, ${stats.unresolvedReads} reads outside the vault` : ""}${stats.unparsedCalls > 0 ? `, ${stats.unparsedCalls} unparsed calls` : ""}`,
+  );
+  if (mined.clicks.length === 0) {
+    console.error(
+      "error: no clicks to score (wrong --clicks dir, or too narrow a window)",
+    );
+    return EXIT_DIFFERENT;
+  }
+
+  const queries = mined.clicks.map((entry) => entry.query);
+  console.error(
+    `scoring ${queries.length} clicked queries, limit ${ctx.limit}${ctx.folder ? `, folder ${ctx.folder}` : ""}`,
+  );
+  const records = await runInChunks(ctx, queries, "clicks");
+  const latency = summariseLatency(records);
+  const summary = scoreClicks(mined.clicks, rankedLists(records), ctx.limit);
+  console.log(formatClickSummary(summary));
+  console.log(
+    `clicks: MRR@30 ${summary.mrrAt30.toFixed(4)}, R@10 ${summary.recallAt10.toFixed(4)}, R@30 ${summary.recallAt30.toFixed(4)} (${summary.queries} queries, ${summary.clicks} clicks; p50 ${latency.p50Ms.toFixed(0)} ms)`,
+  );
+  const worst = worstClickQueries(summary, 10);
+  console.log("");
+  console.log("worst 10 by MRR@30:");
+  for (const entry of worst) {
+    console.log(
+      `  ${entry.mrrAt30.toFixed(2)}  ${entry.query}  -> ${entry.files.join(", ")}`,
+    );
+  }
+  if (opts.report) {
+    fs.mkdirSync(path.dirname(path.resolve(opts.report)), { recursive: true });
+    fs.writeFileSync(
+      opts.report,
+      `${formatClickSummary(summary)}\n\n## Worst 10 by MRR@30\n\n${worst
+        .map(
+          (entry) =>
+            `- ${entry.mrrAt30.toFixed(2)} ${entry.query} -> ${entry.files.join(", ")}`,
+        )
+        .join("\n")}\n`,
+    );
+    console.log(`click report written to ${opts.report}`);
+  }
+  if (opts.json) {
+    writeJson(opts.json, {
+      mode: "clicks",
+      sessionsDir,
+      sessionsUntil: until?.toISOString() ?? null,
+      directOnly: opts.clicksDirectOnly,
+      returnedOnly: opts.clicksReturnedOnly,
+      window: opts.clicksWindow,
+      napkin: { version: readPackageVersion(), ...readGitState() },
+      vault: vaultFingerprint(ctx.napkin),
+      options: { limit: ctx.limit, folder: ctx.folder },
+      mining: stats,
+      metrics: {
+        queries: summary.queries,
+        clicks: summary.clicks,
+        mrrAt30: summary.mrrAt30,
+        recallAt10: summary.recallAt10,
+        recallAt30: summary.recallAt30,
+        missed: summary.missed,
+      },
+      queries: summary.perQuery,
+    });
+    console.log(`click JSON written to ${opts.json}`);
+  }
+  return 0;
+}
+
+/** `--share`: the largest single-file share of top-10 lists. */
+async function runShareMode(opts: Options, ctx: EvalContext): Promise<number> {
+  const queries = readQueries(opts.queries as string);
+  if (queries.length === 0) usage("query file is empty");
+  console.error(
+    `top-10 share over ${queries.length} queries, limit ${ctx.limit}${ctx.folder ? `, folder ${ctx.folder}` : ""}`,
+  );
+  const records = await runInChunks(ctx, queries, "share");
+  const latency = summariseLatency(records);
+  const summary = topShare(
+    records.map((record) => record.results.map((hit) => hit.file)),
+    10,
+  );
+  console.log(formatShareReport(summary));
+  console.log(
+    `p50 ${latency.p50Ms.toFixed(0)} ms, p95 ${latency.p95Ms.toFixed(0)} ms`,
+  );
+  if (opts.json) {
+    writeJson(opts.json, {
+      mode: "share",
+      napkin: { version: readPackageVersion(), ...readGitState() },
+      vault: vaultFingerprint(ctx.napkin),
+      options: { limit: ctx.limit, folder: ctx.folder, topK: summary.topK },
+      queries: summary.queries,
+      max: summary.max,
+      files: summary.files,
+    });
+    console.log(`share JSON written to ${opts.json}`);
+  }
+  return 0;
+}
+
+/** `--rss`: sequential searches in one process, sampled after each one. */
+async function runRssMode(opts: Options, ctx: EvalContext): Promise<number> {
+  const queries = readQueries(opts.queries as string);
+  if (queries.length === 0) usage("query file is empty");
+  const gc = (globalThis as { gc?: () => void }).gc;
+  if (gc === undefined)
+    usage("--rss needs --expose-gc (the CLI re-executes itself)");
+  const n = Math.min(opts.rss as number, queries.length);
+  console.error(
+    `rss probe: ${n} sequential searches, limit ${ctx.limit}, freshness ${opts.freshness ?? "config"} (the index is reused, not dropped)`,
+  );
+  const result = await runRssProbe({
+    queries,
+    n,
+    search: async (query) => {
+      const started = performance.now();
+      const results = opts.async
+        ? await ctx.napkin.searchAsync(query, {
+            limit: ctx.limit,
+            path: ctx.folder ?? undefined,
+            snippets: false,
+          })
+        : ctx.napkin.search(query, {
+            limit: ctx.limit,
+            path: ctx.folder ?? undefined,
+            snippets: false,
+          });
+      return {
+        results: results.length,
+        ms: performance.now() - started,
+      };
+    },
+    forceGc: gc,
+  });
+  console.log(formatRssSummary(result));
+  if (opts.json) {
+    writeJson(opts.json, {
+      mode: "rss",
+      napkin: { version: readPackageVersion(), ...readGitState() },
+      vault: vaultFingerprint(ctx.napkin),
+      options: {
+        limit: ctx.limit,
+        folder: ctx.folder,
+        freshnessMs: opts.freshness,
+        searches: n,
+      },
+      summary: result.summary,
+      samples: result.samples,
+    });
+    console.log(`rss JSON written to ${opts.json}`);
+  }
+  return 0;
+}
+
+/** `--beir`: convert a downloaded BEIR dataset and score it. */
+function runBeirMode(opts: Options): number {
+  const datasetDir = path.resolve(opts.beir as string);
+  const vaultDir = path.resolve(opts.beirVault as string);
+  const conversion = convertBeir(datasetDir, vaultDir);
+  console.error(
+    `converted ${conversion.documents} ${conversion.dataset} document(s) into ${vaultDir}`,
+  );
+  const napkin = new Napkin(vaultDir);
+  const { report, rows } = evaluateBeir(
+    vaultDir,
+    datasetDir,
+    (query, limit) =>
+      napkin.search(query, { limit, snippets: false }).map((hit) => hit.file),
+    100,
+  );
+  const rounded = roundReport(report);
+  console.log(formatBeirReport(rounded));
+  if (opts.json) {
+    writeJson(opts.json, {
+      mode: "beir",
+      napkin: { version: readPackageVersion(), ...readGitState() },
+      conversion,
+      report: rounded,
+      queries: rows,
+    });
+    console.log(`beir JSON written to ${opts.json}`);
+  }
+  return 0;
+}
+
+/** Re-run this process with --expose-gc so the probe can force a collection. */
+function ensureForcedGc(): never {
+  if (process.env.NAPKIN_EVAL_GC_REEXEC === "1") {
+    usage("--rss needs node --expose-gc");
+  }
+  const result = spawnSync(
+    process.execPath,
+    ["--expose-gc", ...process.execArgv, ...process.argv.slice(1)],
+    {
+      stdio: "inherit",
+      env: { ...process.env, NAPKIN_EVAL_GC_REEXEC: "1" },
+    },
+  );
+  process.exit(result.status ?? EXIT_USAGE);
+}
+
 /** Warn (or, with --strict-vault, fail) when the vault moved or changed. */
 function checkVaultUnchanged(
   recorded: VaultFingerprint,
@@ -425,7 +850,16 @@ function rankingBlock(
 
 async function main(): Promise<number> {
   const opts = parseArgs(process.argv.slice(2));
-  const napkin = new Napkin(opts.vault);
+  // BEIR needs no vault until it has converted one, and its result is the
+  // whole mode: nothing below applies.
+  if (opts.beir !== null) return runBeirMode(opts);
+  // The probe's forced-GC sample is the point of the mode, so take the cost
+  // of re-executing once rather than reporting a heap nobody collected.
+  if (opts.rss !== null && !hasForcedGc()) ensureForcedGc();
+  const napkin = new Napkin(
+    opts.vault,
+    opts.freshness === null ? undefined : { searchFreshnessMs: opts.freshness },
+  );
 
   const config = napkin.config() as { search?: { limit?: number } };
   let limit =
@@ -455,8 +889,10 @@ async function main(): Promise<number> {
 
   // Both modes must start from the same index state: a cold build here, a
   // loaded cache there, can order score ties differently (see harness.ts).
-  // A recorded --candidate needs no index at all: nothing searches.
-  const needsIndex = !(opts.mode === "judge" && opts.candidate !== null);
+  // A recorded --candidate needs no index at all: nothing searches, and the
+  // RSS probe measures steady state, so neither drops the cache.
+  const needsIndex =
+    !(opts.mode === "judge" && opts.candidate !== null) && opts.rss === null;
   if (!opts.reuseCache && needsIndex) {
     const dropped = dropSearchCache(napkin);
     console.error(
@@ -464,6 +900,13 @@ async function main(): Promise<number> {
         ? "search cache: dropped (cold index build)"
         : "search cache: absent (cold index build)",
     );
+  }
+
+  if (opts.clicks !== null || opts.share || opts.rss !== null) {
+    const ctx: EvalContext = { napkin, limit, folder, runQueries };
+    if (opts.clicks !== null) return runClicksMode(opts, ctx);
+    if (opts.share) return runShareMode(opts, ctx);
+    return runRssMode(opts, ctx);
   }
 
   if (opts.record) {

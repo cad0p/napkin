@@ -51,3 +51,59 @@ jobs:
         run: ./node_modules/.bin/tsc --noEmit
       - name: Run tests
         run: ./node_modules/.bin/vitest run
+
+  # The #141 signal modes on the committed fixture vault: click metrics mined
+  # from a session-log fixture, the top-10 share and the RSS probe. Inputs are
+  # committed under scripts/fixtures/search-eval and everything runs offline;
+  # the BEIR job needs downloads and stays on workflow_dispatch
+  # (search-eval-beir.yml). The vault is a temp copy so a run's caches never
+  # touch the checkout.
+  search-eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22.13"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Copy the fixture vault somewhere writable
+        run: cp -r scripts/fixtures/search-eval/vault "$RUNNER_TEMP/vault"
+      - name: Clicks (MRR@30, R@10, R@30)
+        run: |
+          set -euo pipefail
+          pnpm eval:search --vault "$RUNNER_TEMP/vault" \
+            --clicks scripts/fixtures/search-eval/sessions \
+            --json "$RUNNER_TEMP/clicks.json"
+          node -e 'const fs = require("fs");
+            const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            console.log("clicks:", JSON.stringify(r.metrics));
+            if (r.mode !== "clicks" || r.metrics.clicks < 1 || r.metrics.queries < 1) process.exit(1);' \
+            "$RUNNER_TEMP/clicks.json"
+      - name: Top-10 share
+        run: |
+          set -euo pipefail
+          pnpm eval:search --vault "$RUNNER_TEMP/vault" --share \
+            --queries scripts/fixtures/search-eval/queries.txt \
+            --json "$RUNNER_TEMP/share.json"
+          node -e 'const fs = require("fs");
+            const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            console.log("top-10 share:", JSON.stringify(r.max));
+            if (r.mode !== "share" || !r.max || r.queries < 1) process.exit(1);' \
+            "$RUNNER_TEMP/share.json"
+      - name: RSS probe (20 sequential searches, forced GC)
+        run: |
+          set -euo pipefail
+          pnpm eval:search --vault "$RUNNER_TEMP/vault" --rss 20 \
+            --queries scripts/fixtures/search-eval/queries.txt \
+            --json "$RUNNER_TEMP/rss.json"
+          node -e 'const fs = require("fs");
+            const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const searches = r.samples.filter((s) => s.label === "search").length;
+            console.log("rss:", JSON.stringify(r.summary));
+            if (r.mode !== "rss" || searches !== r.summary.searches || searches < 1) process.exit(1);
+            if (!r.summary.afterGc) process.exit(1);' \
+            "$RUNNER_TEMP/rss.json"

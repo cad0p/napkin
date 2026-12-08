@@ -1,0 +1,93 @@
+# BEIR retrieval benchmark for the search eval harness (#141, #96 step 1).
+#
+# Why this is workflow_dispatch only: it downloads SciFact and NFCorpus
+# (~5 MB, CC-BY-SA-4.0) from the BEIR mirrors. The push/PR path (ci.yml) must
+# stay offline and reproducible, so it runs the fixture-vault signal modes
+# instead; these numbers are the external sanity band that a private vault
+# cannot give (BM25 reference: SciFact nDCG@10 ~0.66, NFCorpus ~0.32).
+#
+# Data is fetched at run time and never vendored: BEIR's own README disclaims
+# upstream provenance, and two of the five datasets it recommends come from
+# non-commercial sources. Nothing here stores corpus text as an artifact, only
+# the scores.
+name: Search eval — BEIR
+
+on:
+  workflow_dispatch:
+    inputs:
+      datasets:
+        description: Comma-separated BEIR datasets to score
+        required: false
+        default: scifact,nfcorpus
+      node-version:
+        description: Node version (engine floor is 22.13; FTS5 needs 22.16 from step 2)
+        required: false
+        default: "22.13"
+
+permissions:
+  contents: read
+
+jobs:
+  beir:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      DATASETS: ${{ inputs.datasets }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      - name: Download BEIR datasets
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/beir"
+          for name in ${DATASETS//,/ }; do
+            echo "fetching $name"
+            curl -fsSL --retry 3 --retry-delay 2 \
+              -o "$RUNNER_TEMP/beir/$name.zip" \
+              "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/$name.zip"
+            unzip -q -o "$RUNNER_TEMP/beir/$name.zip" -d "$RUNNER_TEMP/beir"
+            test -f "$RUNNER_TEMP/beir/$name/corpus.jsonl"
+          done
+          du -sh "$RUNNER_TEMP/beir"
+
+      - name: Score
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          {
+            echo "## BEIR retrieval — napkin search"
+            echo
+            echo "node $(node --version) at $(git rev-parse --short HEAD)"
+            echo
+            echo "| dataset | nDCG@10 | R@100 | MRR@10 | empty | p50 ms |"
+            echo "| --- | ---: | ---: | ---: | ---: | ---: |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for name in ${DATASETS//,/ }; do
+            pnpm eval:search --beir "$RUNNER_TEMP/beir/$name" \
+              --beir-vault "$RUNNER_TEMP/vault-$name" \
+              --json "$RUNNER_TEMP/out/$name.json" \
+              | tee "$RUNNER_TEMP/out/$name.md"
+            node -e '
+              const fs = require("fs");
+              const report = JSON.parse(fs.readFileSync(process.argv[1], "utf8")).report;
+              const m = report.metrics;
+              const line = `| ${report.dataset} | ${m.ndcgAt10.toFixed(4)} | ${m.recallAt100.toFixed(4)} | ${m.mrrAt10.toFixed(4)} | ${report.emptyResults} | ${report.latencyMs.p50.toFixed(1)} |`;
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, line + "\n");
+            ' "$RUNNER_TEMP/out/$name.json"
+          done
+
+      - name: Upload scores
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: search-eval-beir
+          path: ${{ runner.temp }}/out
+          if-no-files-found: warn
