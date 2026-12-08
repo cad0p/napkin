@@ -60,6 +60,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { requireVaultAt } from "../../src/commands/search-index.js";
 import { Napkin } from "../../src/index.js";
 import { listFiles } from "../../src/utils/files.js";
 import { loadIgnorer } from "../../src/utils/ignore.js";
@@ -766,7 +767,13 @@ function runBeirMode(opts: Options): number {
   console.error(
     `converted ${conversion.documents} ${conversion.dataset} document(s) into ${vaultDir}`,
   );
-  const napkin = new Napkin(vaultDir);
+  // convertBeir just wrote the marker, so the vault it made is the one to
+  // score. Resolve it through requireVaultAt rather than handing the path to
+  // `new Napkin`: findVault walks up and falls back to the global config, so
+  // a conversion that stopped writing .napkin/ would silently score the
+  // developer's own vault (#152).
+  const vault = requireVaultAt(vaultDir);
+  const napkin = new Napkin(vault.configPath);
   const { report, rows } = evaluateBeir(
     vaultDir,
     datasetDir,
@@ -872,8 +879,16 @@ async function main(): Promise<number> {
   // The probe's forced-GC sample is the point of the mode, so take the cost
   // of re-executing once rather than reporting a heap nobody collected.
   if (opts.rss !== null && !hasForcedGc()) ensureForcedGc();
+  // Resolve --vault through requireVaultAt BEFORE anything opens a vault: it
+  // refuses a path with no marker, where `new Napkin(opts.vault)` would walk
+  // up and fall back to the developer's global vault — the run that built a
+  // generation into a real vault's cache (#152). `allowInside` keeps the
+  // documented contract: the vault directory, or a path inside one.
+  const vault = requireVaultAt(opts.vault, { allowInside: true });
+  // configPath is the marker directory: findVault resolves it to the vault
+  // just verified, with no walk that could miss it.
   const napkin = new Napkin(
-    opts.vault,
+    vault.configPath,
     opts.freshness === null ? undefined : { searchFreshnessMs: opts.freshness },
   );
 

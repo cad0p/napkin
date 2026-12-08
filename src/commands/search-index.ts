@@ -15,39 +15,82 @@ import {
   type OutputOptions,
   output,
 } from "../utils/output.js";
-import { findVault, NAPKIN_MARKER } from "../utils/vault.js";
+import {
+  findAncestorConfigDir,
+  findVault,
+  NAPKIN_MARKER,
+  type VaultInfo,
+} from "../utils/vault.js";
+
+export interface RequireVaultAtOptions {
+  /**
+   * Also accept a path INSIDE a vault, not only the vault root. Off by
+   * default: a write command must see the marker under the path it was
+   * given. On for a read-only caller whose documented contract is "the
+   * vault directory, or a path inside one" (`search-eval --vault`, #152).
+   */
+  allowInside?: boolean;
+}
 
 /**
- * Resolve the vault a WRITE command was pointed at, never the default one
- * (#149 F10).
+ * The vault marker directly under `dir`: `.napkin/`, the nested
+ * `.obsidian/.napkin/`, or `dir` itself when it names the marker directory.
+ * Returns null when `dir` is not a vault root in either layout.
+ */
+function markerAt(dir: string): string | null {
+  for (const candidate of [
+    path.join(dir, NAPKIN_MARKER),
+    path.join(dir, ".obsidian", NAPKIN_MARKER),
+  ]) {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+      return candidate;
+    }
+  }
+  // --vault may also name the .napkin dir itself.
+  if (
+    path.basename(dir) === NAPKIN_MARKER &&
+    fs.existsSync(path.join(dir, "config.json"))
+  ) {
+    return dir;
+  }
+  return null;
+}
+
+/**
+ * Resolve the vault a command was pointed at through `--vault`, never the
+ * default one (#149 F10, #152).
  *
  * `findVault --vault <dir>` walks UP from the directory, and falls back to
- * the user's global vault when it finds nothing — so a typo'd path built an
- * index into an unrelated vault. A write command must see the marker under
- * the path it was given.
+ * the user's global vault when it finds nothing — so a typo'd path resolved,
+ * indexed and wrote an unrelated vault. A caller that must see the vault it
+ * was given uses this instead: it requires a marker at (or, with
+ * `allowInside`, above) the path and refuses a `findVault` result that is a
+ * different vault.
+ *
+ * Exits the process with {@link EXIT_USER_ERROR} when the path is not a
+ * vault; it is a CLI guard, not a library helper.
  */
-function requireVaultAt(dir: string) {
+export function requireVaultAt(
+  dir: string,
+  opts: RequireVaultAtOptions = {},
+): VaultInfo {
   const resolved = path.resolve(dir);
-  const marker = path.join(resolved, NAPKIN_MARKER);
-  const isVaultDir = fs.existsSync(marker) && fs.statSync(marker).isDirectory();
-  // --vault may also name the .napkin dir itself.
-  const isMarkerDir =
-    path.basename(resolved) === NAPKIN_MARKER &&
-    fs.existsSync(path.join(resolved, "config.json"));
-  if (!isVaultDir && !isMarkerDir) {
+  const marker =
+    markerAt(resolved) ??
+    (opts.allowInside ? findAncestorConfigDir(resolved) : null);
+  if (marker === null) {
     error(
       `No napkin vault at ${resolved}: expected ${path.join(resolved, NAPKIN_MARKER)}. ` +
-        "A build writes the vault's cache, so it will not fall back to another vault.",
+        (opts.allowInside
+          ? "Pass the directory that contains .napkin/, or a path inside one."
+          : "A build writes the vault's cache, so it will not fall back to another vault."),
     );
     process.exit(EXIT_USER_ERROR);
   }
   const vault = findVault(resolved);
-  // findVault walks up: refuse a result that is not the vault we were given.
-  const vaultDir = path.dirname(vault.configPath);
-  if (
-    path.resolve(vaultDir) !== resolved &&
-    path.resolve(vault.configPath) !== resolved
-  ) {
+  // findVault walks up and would fall back to the global config: refuse a
+  // result that is not the marker we found at (or above) the given path.
+  if (path.resolve(vault.configPath) !== path.resolve(marker)) {
     error(`${resolved} is not a napkin vault root (${vault.configPath} is)`);
     process.exit(EXIT_USER_ERROR);
   }
