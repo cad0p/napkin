@@ -163,15 +163,17 @@ export interface FtsColumns {
 /** Letters, numbers, marks and private-use code points: what a token is. */
 const TOKEN_RE = /[\p{L}\p{N}\p{M}\p{Co}]+/gu;
 /**
- * A lowercase letter or digit directly followed by a capital: the only place
- * a camelCase identifier can be split.
+ * A letter or digit directly followed by a capital: the only place a
+ * camelCase identifier can be split. The left side is not restricted to
+ * lowercase, or an acronym handing over to a word (URLParser) would have no
+ * signal at all.
  *
  * The scan is driven by SIGNALS, not by words. Iterating every word of a
  * note allocates a match array per word (1,300 per note on the owner vault),
  * which measured 5 s for 36,000 notes; a signal appears a few dozen times per
  * note, and the identifier around it is then sliced directly.
  */
-const CAMEL_SIGNAL_RE = /[a-z0-9](?=[A-Z])/g;
+const CAMEL_SIGNAL_RE = /[A-Za-z0-9](?=[A-Z])/g;
 
 /** True for the characters an identifier is made of (A-Z, a-z, 0-9, _). */
 function isIdentChar(code: number): boolean {
