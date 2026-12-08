@@ -153,6 +153,11 @@ describe("appendText", () => {
     expect(appendText("# A\n", "- x").content).toBe("# A\n\n- x\n");
   });
 
+  test("an empty note starts with the text, no blank separator", () => {
+    expect(appendText("", "- x").content).toBe("- x\n");
+    expect(appendText("\n", "- x").content).toBe("- x\n");
+  });
+
   test("is idempotent by content, at the end and in a section", () => {
     expect(appendText(note, "- two", "Next").alreadyPresent).toBe(true);
     expect(appendText(note, "- two").alreadyPresent).toBe(true);
@@ -417,6 +422,7 @@ describe("applyOps", () => {
     expect(result.files.get("work/daily/2026-12-05.md")).toBe(
       "# 2026-12-05\n\n- morning\n\n- shipped\n",
     );
+    expect(result.applied[0]?.outcome).toBe("created");
     const dated = applyOps(
       new Map(),
       [{ op: "daily", namespace: "work", text: "- x", date: "2026-01-02" }],
@@ -426,6 +432,26 @@ describe("applyOps", () => {
       }),
     );
     expect(dated.files.has("work/daily/2026-01-02.md")).toBe(true);
+  });
+
+  test("daily creates a missing note without a template, as dailyEnsure does", () => {
+    const noTemplate = options({ dailyTemplate: undefined });
+    const result = applyOps(
+      new Map(),
+      [{ op: "daily", namespace: "work", text: "- d" }],
+      noTemplate,
+    );
+    expect(result.conflicts).toEqual([]);
+    expect(result.files.get("work/daily/2026-12-05.md")).toBe("- d\n");
+    expect(result.applied[0]?.outcome).toBe("created");
+    // a retried op finds the text already on the note: it is not doubled
+    const replay = applyOps(
+      result.files,
+      [{ op: "daily", namespace: "work", text: "- d" }],
+      noTemplate,
+    );
+    expect(replay.applied[0]?.outcome).toBe("already-present");
+    expect(replay.files.get("work/daily/2026-12-05.md")).toBe("- d\n");
   });
 
   test("daily appends to an existing note without the template", () => {
