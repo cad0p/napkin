@@ -6,7 +6,9 @@ import {
   attrSourceAvailable,
   cleanBlobId,
   FILTERED_GIT_FLOOR,
+  type FilterDrivers,
   filterName,
+  filterNotConfigured,
   filtersAvailable,
   gitVersion,
   mergeFile,
@@ -14,6 +16,7 @@ import {
   readAttributes,
   readBlob,
   readBlobThroughFilters,
+  readFilterDrivers,
   statusEntries,
   type TreeEntry,
   usesFilters,
@@ -129,6 +132,8 @@ export interface PlanOptions {
   /** False when a path is outside the vault and cannot be resolved. */
   insideVault?: (repoPath: string) => boolean;
   now?: number;
+  /** The checkout's filter drivers, snapshotted once per land (R2). */
+  filterDrivers?: FilterDrivers;
 }
 
 function isUnderAny(candidate: string, roots: readonly string[]): boolean {
@@ -183,24 +188,39 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
   // are compared and how the carried bytes are stored; the base tree's
   // decide how the origin side is read, so a pointer is smudged with the
   // attributes that declared it, not the checkout's stale ones (#139 MED).
+  //
+  // Below git 2.41 there is no way to read a tree's attributes: every
+  // {source} read here falls back to the worktree's. requireSameAttributes
+  // (run by both land and --status) has already refused the case where that
+  // would be wrong, i.e. when .gitattributes actually differ between the
+  // checkout and the base (review round 2, R1: an unguarded {source} threw a
+  // bare Error for EVERY land on git 2.39/2.40, no .gitattributes included).
+  const drivers = options.filterDrivers ?? readFilterDrivers(options.root);
+  const treeAttributes = attrSourceAvailable(options.root);
   const worktreeAttributes = readAttributes(options.root, statusPaths);
   const headAttributes =
-    options.baseCommit === options.checkoutHead &&
-    !statusPaths.some(
-      (repoPath) => path.basename(repoPath) === ".gitattributes",
-    )
-      ? worktreeAttributes
-      : readAttributes(options.root, statusPaths, {
+    treeAttributes &&
+    (options.baseCommit !== options.checkoutHead ||
+      statusPaths.some(
+        (repoPath) => path.basename(repoPath) === ".gitattributes",
+      ))
+      ? readAttributes(options.root, statusPaths, {
           source: options.checkoutHead,
-        });
+        })
+      : worktreeAttributes;
   const baseAttributes =
     options.baseCommit === options.checkoutHead
       ? headAttributes
-      : attrSourceAvailable(options.root)
+      : treeAttributes
         ? readAttributes(options.root, statusPaths, {
             source: options.baseCommit,
           })
         : worktreeAttributes;
+  // The attributes a carried blob is stored with: the worktree's when it
+  // declares them, else the base tree's (a base that adds
+  // "assets/** filter=lfs" applies even while the checkout is stale).
+  const writeAttributes = (repoPath: string): PathAttributes | undefined =>
+    worktreeAttributes.get(repoPath) ?? baseAttributes.get(repoPath);
 
   /**
    * Read one side of a path: byte-for-byte without attributes, through the
@@ -221,6 +241,13 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
       return content === undefined
         ? { kind: "missing" }
         : { kind: "content", content };
+    }
+    // git ignores an undefined filter driver: cat-file --filters would hand
+    // back the raw bytes (a pointer read as note text). Refuse the path with
+    // the install remedy instead (review round 2, R2).
+    const unconfigured = filterNotConfigured(attributes, drivers);
+    if (unconfigured !== undefined) {
+      return { kind: "failed", detail: unconfigured };
     }
     const read = readBlobThroughFilters(options.root, treeish, repoPath, {
       attrSource: treeish,
@@ -398,7 +425,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
         // The worktree bytes the resolution replaces: the sync writes only
         // if the file still holds these.
         source: disk ?? override.content,
-        attributes: worktreeAttributes.get(entry.path),
+        attributes: writeAttributes(entry.path),
       });
       resolved.push(entry.path);
       continue;
@@ -428,7 +455,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
           content: working,
           mode,
           source: working,
-          attributes: worktreeAttributes.get(entry.path),
+          attributes: writeAttributes(entry.path),
         });
         continue;
       }
@@ -471,7 +498,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
         content: working,
         mode,
         source: working,
-        attributes: worktreeAttributes.get(entry.path),
+        attributes: writeAttributes(entry.path),
       });
       continue;
     }
@@ -499,7 +526,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
         content: Buffer.from(merged.text),
         mode,
         source: working,
-        attributes: worktreeAttributes.get(entry.path),
+        attributes: writeAttributes(entry.path),
       });
       continue;
     }
@@ -522,6 +549,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
     worktreeAttributes,
     headAttributes,
     baseAttributes,
+    filterDrivers: drivers,
     readSide,
     carried,
     skipped,
@@ -538,6 +566,7 @@ interface CleanPass {
   worktreeAttributes: Map<string, PathAttributes>;
   headAttributes: Map<string, PathAttributes>;
   baseAttributes: Map<string, PathAttributes>;
+  filterDrivers: FilterDrivers;
   readSide: (
     treeish: string,
     repoPath: string,
@@ -571,8 +600,11 @@ function refuseUncleanable(pass: CleanPass): {
   for (const file of pass.carried) {
     // A base that adds the attribute counts too: the blob enters that tree,
     // so its filter applies even while the checkout's .gitattributes is
-    // still stale.
-    const worktreeFiltered = usesFilters(file.attributes);
+    // still stale. `file.attributes` is already the effective set (worktree
+    // or base), so the worktree question is asked of the worktree map.
+    const worktreeFiltered = usesFilters(
+      pass.worktreeAttributes.get(file.path),
+    );
     const filtered =
       worktreeFiltered || usesFilters(pass.baseAttributes.get(file.path));
     if (!filtered) {
@@ -584,7 +616,18 @@ function refuseUncleanable(pass: CleanPass): {
     // compare raw bytes. Unfiltered paths are not touched by this (#139 MED).
     const version = gitVersion(pass.root);
     let problem: string | undefined;
-    if (!filtersAvailable(pass.root)) {
+    // A driver the checkout never configured is not an identity filter: git
+    // would store the raw bytes and exit 0. Name the install remedy instead
+    // (review round 2, R2).
+    const unconfigured =
+      filterNotConfigured(file.attributes, pass.filterDrivers) ??
+      filterNotConfigured(
+        pass.baseAttributes.get(file.path),
+        pass.filterDrivers,
+      );
+    if (unconfigured !== undefined) {
+      problem = unconfigured;
+    } else if (!filtersAvailable(pass.root)) {
       problem = `git ${version.text} has no cat-file --filters; git ${FILTERED_GIT_FLOOR} or newer is needed to land a path with a filter or text/eol attribute`;
     } else {
       // The clean runs under the attributes the blob will be stored with:

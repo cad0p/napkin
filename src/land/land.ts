@@ -13,8 +13,10 @@ import {
   commitIdentity,
   commitTree,
   currentBranch,
+  type FilterDrivers,
   filterFailure,
   filterName,
+  filterNotConfigured,
   GitError,
   git,
   gitOrThrow,
@@ -26,6 +28,7 @@ import {
   readAttributes,
   readBlob,
   readBlobThroughFilters,
+  readFilterDrivers,
   readTree,
   readTreeIntoIndex,
   resolveRepo,
@@ -37,6 +40,7 @@ import {
   usesFilters,
   writeTree,
 } from "../utils/git.js";
+import { LandError } from "../utils/land-error.js";
 import { hasControlCharacter } from "../utils/text.js";
 import {
   type AppliedOp,
@@ -183,13 +187,9 @@ export class LandConflictError extends Error {
   }
 }
 
-/** A land that cannot proceed for a reason that is not a conflict. */
-export class LandError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "LandError";
-  }
-}
+// LandError lives in utils/ so the git plumbing can raise it too; land.ts
+// re-exports it for every existing importer.
+export { LandError } from "../utils/land-error.js";
 
 const LAND_DIR = "land";
 const PRIVATE_DIR = "napkin-land";
@@ -898,6 +898,7 @@ function writeCarried(
   try {
     written = hashObject(options.repoRoot, file.content, file.path, {
       attrSource,
+      attributes: file.attributes,
     });
   } catch (error) {
     throw new LandError(
@@ -979,6 +980,7 @@ function buildCommitB(
   opsFile: OpsFile,
   identity: CommitIdentity,
   indexDir: string,
+  filterDrivers: FilterDrivers,
   config: { templateFolder: string; formatDaily: (date: Date) => string },
   today: Date,
 ): OpsBuild {
@@ -1018,6 +1020,10 @@ function buildCommitB(
       return content === undefined
         ? { kind: "missing" }
         : { kind: "content", content };
+    }
+    const unconfigured = filterNotConfigured(pathAttributes, filterDrivers);
+    if (unconfigured !== undefined) {
+      return { kind: "failed", detail: unconfigured };
     }
     const read = readBlobThroughFilters(options.repoRoot, commitA, repoPath, {
       attrSource: commitA,
@@ -1136,7 +1142,7 @@ function buildCommitB(
           options.repoRoot,
           Buffer.from(file.content),
           file.path,
-          { attrSource: commitA },
+          { attrSource: commitA, attributes: attributes.get(file.path) },
         );
       } catch (error) {
         throw new LandError(
@@ -1638,6 +1644,10 @@ export function runLand(options: LandOptions): LandResult {
   // the land, and the run being landed (a --continue, above all) keeps its
   // state until this land completes.
   reclaimAbandonedStates(options, { run: options.run, now: now() });
+  // One filter-config snapshot per land (review round 2, R2): a path whose
+  // attribute names an unconfigured driver is stored raw by git, so every
+  // read/write below must see the same set.
+  const filterDrivers = readFilterDrivers(options.repoRoot);
   try {
     let lastPush: PushOutcome | undefined;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -1654,6 +1664,7 @@ export function runLand(options: LandOptions): LandResult {
         overrides: options.overrides,
         insideVault: (repoPath) => insideVault(options.prefix, repoPath),
         now: now().getTime(),
+        filterDrivers,
       });
       if (plan.conflicts.length > 0) {
         blockOnConflicts(
@@ -1674,6 +1685,7 @@ export function runLand(options: LandOptions): LandResult {
         opsFile,
         identity,
         indexDir,
+        filterDrivers,
         {
           templateFolder: config.templates.folder,
           formatDaily: (date) => getDailyPath(options.configPath, date),
@@ -2140,6 +2152,10 @@ function pendingConflict(options: LandOptions): LandState | undefined {
 export function landStatus(options: LandOptions, fetch = true): LandStatus {
   const base = fetchBase({ ...options, fetch });
   const checkoutHead = headCommit(options.repoRoot);
+  // --status must refuse exactly what land would: below git 2.41 a base that
+  // changes .gitattributes is a LandError here too, never a plan read with
+  // the checkout's stale attributes (review round 2, R1).
+  requireSameAttributes(options.repoRoot, checkoutHead ?? base.sha, base.sha);
   const branch = currentBranch(options.repoRoot);
   const plan = planAutocommit({
     root: options.repoRoot,
@@ -2149,6 +2165,7 @@ export function landStatus(options: LandOptions, fetch = true): LandStatus {
     skipRecentSeconds: options.skipRecentSeconds,
     insideVault: (repoPath) => insideVault(options.prefix, repoPath),
     checkoutHead: checkoutHead ?? base.sha,
+    filterDrivers: readFilterDrivers(options.repoRoot),
   });
   return {
     branch: options.defaultBranch,

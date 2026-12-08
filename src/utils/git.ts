@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { LandError } from "./land-error.js";
 
 /**
  * A minimal, shell-free git runner plus the plumbing land needs.
@@ -24,9 +25,12 @@ export const FILTERED_GIT_FLOOR = "2.11";
  * The oldest git whose attributes can come from a tree instead of the
  * checkout: `git --attr-source=<tree>` shipped in 2.41 ("a new way to have
  * any command read attributes not from the working tree but from the given
- * tree object", Documentation/RelNotes/2.41.0.txt; the equivalent
- * GIT_ATTR_SOURCE variable is in git(1) from 2.41). Below it, land refuses a
- * base whose .gitattributes differ from the checkout's.
+ * tree object", Documentation/RelNotes/2.41.0.txt). The equivalent
+ * GIT_ATTR_SOURCE variable is documented in git(1) at v2.41.0's git.txt and
+ * absent from v2.40.0's, so 2.41 is the floor for the env var land sets too
+ * (the review's "2.41 or 2.42" was inconsistent; v2.42.0 adds nothing here).
+ * Below it, land reads the checkout's attributes and refuses a base whose
+ * .gitattributes differ (see requireSameAttributes).
  */
 export const ATTR_SOURCE_GIT_FLOOR = "2.41";
 
@@ -130,8 +134,13 @@ export function gitVersion(cwd: string): GitVersion {
  * Test seam: pretend the git binary is this version, so the floors this
  * host's git is far above (2.11, 2.41) are exercised. Call with undefined to
  * probe again.
+ *
+ * `__` names it as a test-only export. The probe itself is cached for the
+ * life of the process (see `gitVersion`): a long-lived process such as
+ * auto-distill keeps the version it first saw, so a git upgraded under it is
+ * noticed only after a restart.
  */
-export function setGitVersionForTest(version: string | undefined): void {
+export function __setGitVersionForTest(version: string | undefined): void {
   probedVersion = version === undefined ? undefined : parseVersion(version);
 }
 
@@ -304,9 +313,68 @@ export function filterName(
 }
 
 /**
+ * The filter drivers this checkout configures, snapshot once per land with
+ * one `git config -z --get-regexp ^filter\.` call.
+ */
+export interface FilterDrivers {
+  /** True when `filter.<name>.clean` or `.process` is set non-empty. */
+  configured(name: string): boolean;
+}
+
+/**
+ * Read the configured filter drivers.
+ *
+ * An attribute may name a driver this machine never configured (a fresh
+ * checkout that has git-lfs's .gitattributes but never ran `git lfs
+ * install`). git ignores an undefined driver SILENTLY: `hash-object --path`
+ * stores the raw bytes and `cat-file --filters` returns them, both with exit
+ * 0 and empty stderr. That is #139 itself, so a filter name must resolve to a
+ * non-empty clean or process command before land trusts git's conversion
+ * (`filterNotConfigured`).
+ */
+export function readFilterDrivers(cwd: string): FilterDrivers {
+  // -z output is "key\nvalue\0" per record, so a value holding spaces (or a
+  // newline in a shell snippet) never splits the key.
+  const result = git(["config", "-z", "--get-regexp", "^filter\\."], { cwd });
+  if (result.status !== 0 && result.status !== 1) {
+    throw new LandError(
+      `cannot read the checkout's git filter configuration (git config exited ${result.status}): ${result.stderr.trim() || "no output"}; fix it (git lfs install, or git config filter.<name>.clean ...), then land again`,
+    );
+  }
+  const drivers = new Set<string>();
+  if (result.status === 0) {
+    for (const record of result.stdout.toString("utf-8").split("\0")) {
+      const newline = record.indexOf("\n");
+      if (newline === -1) continue;
+      const key = record.slice(0, newline);
+      const value = record.slice(newline + 1).trim();
+      if (value.length === 0) continue;
+      const match = /^filter\.(.+)\.(?:clean|process)$/.exec(key);
+      if (match !== null) drivers.add(match[1]);
+    }
+  }
+  return { configured: (name: string) => drivers.has(name) };
+}
+
+/**
+ * Why a named filter cannot be trusted, or undefined when it is configured.
+ * A path with only `text`/`eol` attributes names no driver and is unaffected.
+ */
+export function filterNotConfigured(
+  attributes: PathAttributes | undefined,
+  drivers: FilterDrivers,
+): string | undefined {
+  const name = filterName(attributes);
+  if (name === undefined || drivers.configured(name)) return undefined;
+  return `the filter driver "${name}" is not configured in this checkout (run git lfs install, or configure filter.${name}.clean)`;
+}
+
+/**
  * Read `filter`, `text` and `eol` for many paths in one git call. One batch
- * per land (per tree) keeps a vault with thousands of carried paths at a
- * constant number of spawns.
+ * per tree keeps a vault with thousands of carried paths at a constant number
+ * of spawns (never one per file): a land takes at most five batches (the
+ * plan's worktree, HEAD and base, commit (b)'s tree, and the sync's tip).
+ * The round-2 review's 35k-note LFS world measured two to three per land.
  *
  * With `source` the .gitattributes of that commit or tree is read (git
  * 2.41+); without it git reads the checkout's, which is what `git add` uses.
@@ -320,8 +388,8 @@ export function readAttributes(
   const attributes = new Map<string, PathAttributes>();
   if (unique.length === 0) return attributes;
   if (options.source !== undefined && !attrSourceAvailable(cwd)) {
-    throw new Error(
-      `git ${gitVersion(cwd).text} cannot read attributes from ${options.source.slice(0, 12)} (git ${ATTR_SOURCE_GIT_FLOOR} or newer is needed)`,
+    throw new LandError(
+      `git ${gitVersion(cwd).text} cannot read attributes from ${options.source.slice(0, 12)}; GIT_ATTR_SOURCE needs git ${ATTR_SOURCE_GIT_FLOOR} or newer. Fast-forward the checkout so its .gitattributes match the tree being read, or upgrade git, then land again.`,
     );
   }
   const args = ["check-attr", "--stdin", "-z"];
@@ -372,6 +440,19 @@ export function filterFailure(stderr: string): string | undefined {
     .map((entry) => entry.trim())
     .find((entry) => patterns.some((pattern) => pattern.test(entry)));
   return line;
+}
+
+/** The driver a filter failure names: "smudge filter lfs", "subprocess 'git lfs filter-process'". */
+function filterFromFailure(stderr: string): string {
+  // Prefer git's own driver name: a shell reports the missing program first
+  // ("external filter '/nonexistent/clean -- %f' failed"), and the fatal
+  // line that follows names the attribute's driver.
+  const named =
+    /(?:clean|smudge) filter '([^']+)' failed/i.exec(stderr)?.[1] ??
+    /subprocess '([^']+)'/i.exec(stderr)?.[1] ??
+    /external filter '([^']+)'/i.exec(stderr)?.[1];
+  if (named === undefined) return "named";
+  return named.replace(/^git\s+/, "").replace(/\s+filter-process$/, "");
 }
 
 /** A filtered read: the worktree form, an absent path, or a real refusal. */
@@ -527,16 +608,21 @@ export function hashObject(
   cwd: string,
   content: Buffer,
   repoPath: string,
-  options: { attrSource?: string } = {},
+  options: { attrSource?: string; attributes?: PathAttributes } = {},
 ): HashedObject {
-  const result = gitOrThrow(
-    ["hash-object", "-w", `--path=${repoPath}`, "--stdin"],
-    {
-      cwd,
-      input: content,
-      env: attrEnv(cwd, options.attrSource),
-    },
-  );
+  // `--path` applies the path's attributes: a clean filter (git-lfs) and the
+  // text/eol conversion run. A path with no such attribute is hashed
+  // byte-for-byte as before #139, even under core.autocrlf: passing --path
+  // there would normalize line endings behind land's back (review round 2,
+  // R4).
+  const args = ["hash-object", "-w"];
+  if (usesFilters(options.attributes)) args.push(`--path=${repoPath}`);
+  args.push("--stdin");
+  const result = gitOrThrow(args, {
+    cwd,
+    input: content,
+    env: attrEnv(cwd, options.attrSource),
+  });
   return {
     sha: result.stdout.toString().trim(),
     stderr: result.stderr.trim(),
@@ -639,10 +725,32 @@ export interface StatusEntry {
  * reported as skipped.
  */
 export function statusEntries(cwd: string): StatusEntry[] {
-  const result = gitOrThrow(
-    ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=no"],
-    { cwd },
-  );
+  const args = [
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--untracked-files=all",
+    "--ignored=no",
+  ];
+  let result: GitResult;
+  try {
+    result = gitOrThrow(args, { cwd });
+  } catch (error) {
+    // `git status` hashes a racy worktree file through its clean filter. A
+    // missing filter program (git-lfs not installed while its driver is
+    // configured) kills this very first spawn, so EVERY land fails, .md-only
+    // included, with a bare GitError. Name the filter and its remedy instead
+    // (review round 2, R3).
+    if (error instanceof GitError) {
+      const failure = filterFailure(error.stderr);
+      if (failure !== undefined) {
+        throw new LandError(
+          `git status could not read the checkout through its "${filterFromFailure(error.stderr)}" filter: ${failure}; install the filter program (for git-lfs: git lfs install, or install git-lfs) and run land again`,
+        );
+      }
+    }
+    throw error;
+  }
   const records = result.stdout.toString("utf-8").split("\0");
   const entries: StatusEntry[] = [];
   for (let index = 0; index < records.length; index += 1) {
