@@ -134,6 +134,11 @@ export interface LandStateConflict {
 
 export interface LandState {
   version: 1;
+  /**
+   * "landed" is only ever read: a land no longer writes it, because a run
+   * that landed has no state to keep. A directory an older build left with
+   * that phase is unreferenced and reclaimed by age.
+   */
   phase: "conflict" | "landed";
   ops: string;
   scratch: string;
@@ -181,6 +186,17 @@ const PRIVATE_DIR = "napkin-land";
 const STATE_FILE = "state.json";
 const CONFLICTS_DIR = "conflicts";
 const MAX_ATTEMPTS = 5;
+
+/**
+ * How long a blocked run's private state is kept. pi-napkin keeps a
+ * conflicted run's scratch (the sides and the `.resolved` files the state
+ * points at) for 7 days, so 14 outlives it: a run left behind by an
+ * interrupted session stays resumable for a fortnight, and a `--continue`
+ * can never outlive the sides it reads. Deleting a state also weakens
+ * `writeState`'s run-id guard (a different checkout may later reuse the id),
+ * which is the other reason the limit is generous.
+ */
+export const ABANDONED_STATE_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 
 export function landDir(scratchDir: string): string {
   return path.join(scratchDir, LAND_DIR);
@@ -454,6 +470,128 @@ export function readState(
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Delete the private state one run kept while it was blocked. The run has
+ * landed (or has nothing left to land), so nothing will read the file
+ * again: a re-run of the same ops is reported already-present by the ops
+ * themselves, `--status` reads its boundary from the Distill-Run /
+ * Distill-Through trailers, and `--continue` refuses a landed run anyway.
+ * Best-effort by design: the push already landed, so a removal error must
+ * not turn a landed run into a failure. A directory left behind is
+ * reclaimed by age on a later land.
+ *
+ * A state another checkout wrote for the same run id (worktrees share the
+ * git common dir) is not this land's to remove: the same guard writeState
+ * applies decides. A corrupt or absent file is this run's own dead state.
+ */
+function forgetRunState(
+  options: {
+    commonDir: string;
+    repoRoot: string;
+    prefix: string;
+    scratchDir: string;
+  },
+  run: string | undefined,
+): void {
+  if (run === undefined || run.trim().length === 0) return;
+  const existing = readState(options, run);
+  if (
+    existing !== undefined &&
+    (path.resolve(existing.repoRoot) !== path.resolve(options.repoRoot) ||
+      path.resolve(existing.scratch) !== path.resolve(options.scratchDir) ||
+      existing.prefix !== options.prefix)
+  ) {
+    return;
+  }
+  try {
+    fs.rmSync(landStateDir(options, run), { recursive: true, force: true });
+  } catch {
+    // best-effort: the run is complete either way
+  }
+}
+
+/** How old one state directory is: its own `at`, else its mtime. */
+function stateAgeMs(dir: string, now: number): number | undefined {
+  let written: number | undefined;
+  try {
+    const parsed: unknown = JSON.parse(
+      fs.readFileSync(path.join(dir, STATE_FILE), "utf-8"),
+    );
+    if (isLandState(parsed)) {
+      const at = Date.parse(parsed.at);
+      if (Number.isFinite(at)) written = at;
+    }
+  } catch {
+    // missing or unparsable: the directory's mtime is the only witness
+  }
+  if (written === undefined) {
+    try {
+      written = fs.statSync(dir).mtimeMs;
+    } catch {
+      return undefined;
+    }
+  }
+  return now - written;
+}
+
+/** A real directory, never a symlink (which could point out of `root`). */
+function isRealDirectory(entry: fs.Dirent, full: string): boolean {
+  if (entry.isSymbolicLink()) return false;
+  if (entry.isDirectory()) return true;
+  if (entry.isFile()) return false;
+  try {
+    return fs.lstatSync(full).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Reclaim the private states no run will resume: every directory under the
+ * git common dir's `napkin-land/` whose last attempt is older than
+ * ABANDONED_STATE_AGE_MS. Each land calls this, best-effort: a land never
+ * fails on a reclaim error. The run being landed is never touched (a
+ * `--continue` needs its state until the land completes), and a directory
+ * whose `state.json` is missing or unparsable ages by its mtime.
+ *
+ * Two lands may reclaim the same directory at once: `rm` with force
+ * tolerates the ENOENT of the other's unlink, and every other error is
+ * swallowed for the same reason.
+ */
+export function reclaimAbandonedStates(
+  paths: { commonDir: string },
+  options: { run?: string; now?: Date } = {},
+): string[] {
+  const root = path.join(paths.commonDir, PRIVATE_DIR);
+  const run = options.run;
+  const current =
+    run === undefined || run.trim().length === 0
+      ? undefined
+      : path.basename(landStateDir(paths, run));
+  const now = (options.now ?? new Date()).getTime();
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(root, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const removed: string[] = [];
+  for (const entry of entries) {
+    if (entry.name === current) continue;
+    const dir = path.join(root, entry.name);
+    if (!isRealDirectory(entry, dir)) continue;
+    const age = stateAgeMs(dir, now);
+    if (age === undefined || age <= ABANDONED_STATE_AGE_MS) continue;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      removed.push(entry.name);
+    } catch {
+      // already unlinked by a concurrent land, or otherwise busy
+    }
+  }
+  return removed;
 }
 
 /** True when `candidate` is `root` itself or sits under it. */
@@ -1124,6 +1262,12 @@ export function runLand(options: LandOptions): LandResult {
   const opsFile = parsed.file;
   const config = loadConfig(options.configPath);
   const excludedRoots = neverCarried(options);
+  // Every land is also the reclaim pass for the runs that stopped coming
+  // back: a private state older than ABANDONED_STATE_AGE_MS is deleted here.
+  // Best-effort and outside the attempt loop: a reclaim error never fails
+  // the land, and the run being landed (a --continue, above all) keeps its
+  // state until this land completes.
+  reclaimAbandonedStates(options, { run: options.run, now: now() });
   try {
     let lastPush: PushOutcome | undefined;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -1178,6 +1322,11 @@ export function runLand(options: LandOptions): LandResult {
         // base (a refused ff last run, or a clean checkout another session
         // moved): catch it up now instead of reporting "already-at-tip".
         const checkout = syncCheckout(options, base.sha, [], new Map(), sleep);
+        // The run is complete without this attempt having to push: its ops
+        // (or another session's copy of them) are already on the base, so
+        // the state a blocked attempt left can never be continued into
+        // anything. Drop it with the landed case below.
+        forgetRunState(options, options.run);
         return {
           status: "nothing-to-land",
           sha: base.sha,
@@ -1242,26 +1391,14 @@ export function runLand(options: LandOptions): LandResult {
             `land gave up after ${maxAttempts} attempts: ${lastPush.stderr}`,
           );
         }
-        writeState(options, {
-          version: 1,
-          phase: "landed",
-          ops: options.opsPath,
-          scratch: options.scratchDir,
-          repoRoot: options.repoRoot,
-          prefix: options.prefix,
-          run: options.run,
-          through: options.through,
-          summary: options.summary,
-          label: options.label ?? "napkin land",
-          origin: options.origin,
-          defaultBranch: options.defaultBranch,
-          skipRecentSeconds: options.skipRecentSeconds,
-          attempt,
-          base: base.sha,
-          conflicts: [],
-          at: new Date().toISOString(),
-          landed: b.commit,
-        });
+        // A successful land keeps no state for the run. Writing a
+        // "landed" phase was pure leak: nothing read it (--continue refuses
+        // a non-conflict state, and the previous boundary comes from the
+        // commit trailers), while every pi-napkin auto-distill run has a
+        // fresh run id, so napkin-land/ grew one directory per run forever.
+        // Removing the directory -- rather than only skipping the write --
+        // is what also drops the state a blocked attempt left behind.
+        forgetRunState(options, options.run);
         return {
           status: "landed",
           sha: b.commit,

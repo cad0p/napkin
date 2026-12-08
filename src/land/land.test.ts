@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import { land } from "../commands/land.js";
 import {
+  ABANDONED_STATE_AGE_MS,
   continueOptions,
   LandConflictError,
   type LandOptions,
@@ -13,6 +14,7 @@ import {
   landStatePath,
   landStatus,
   readState,
+  reclaimAbandonedStates,
   runLand,
 } from "./land.js";
 
@@ -648,7 +650,11 @@ describe("a moved origin", () => {
     );
     expect(read(w.checkout, "notes/a.md")).toContain("beta line, merged");
     expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
-    expect(readState(options(w), "run-1")?.phase).toBe("landed");
+    // the run landed: its private state is gone with it
+    expect(readState(options(w), "run-1")).toBeUndefined();
+    expect(
+      fs.existsSync(path.dirname(landStatePath(options(w), "run-1"))),
+    ).toBe(false);
   });
 
   test("two lands both land and nothing is reverted", () => {
@@ -1617,5 +1623,157 @@ describe("the CLI", () => {
     expect(printed).toContain("napkin land --ops");
     expect(printed).toContain("--continue");
     expect(read(w.checkout, "notes/a.md")).toContain("beta line, local");
+  });
+});
+
+describe("the private state is reclaimed", () => {
+  const napkinLand = (w: World): string =>
+    path.join(options(w).commonDir, "napkin-land");
+
+  const stateDir = (w: World, run: string): string =>
+    path.dirname(landStatePath(options(w), run));
+
+  const contents = (dir: string): string[] =>
+    fs.existsSync(dir) ? fs.readdirSync(dir).sort() : [];
+
+  /** Move a state's `at` and its directory's mtime into the past. */
+  const age = (w: World, run: string, ms: number): void => {
+    const file = landStatePath(options(w), run);
+    const state = JSON.parse(fs.readFileSync(file, "utf-8")) as Record<
+      string,
+      unknown
+    >;
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ ...state, at: new Date(Date.now() - ms).toISOString() }),
+    );
+    const when = (Date.now() - ms) / 1000;
+    fs.utimesSync(path.dirname(file), when, when);
+  };
+
+  /** A world with one blocked run: origin and the checkout both move a.md. */
+  const blocked = (): { w: World; dir: string } => {
+    const w = world();
+    const other = session(w, "session-other");
+    write(other, "notes/a.md", "# A\nalpha line\nbeta line, upstream\n");
+    pushFrom(w, other, "upstream moves a");
+    write(w.checkout, "notes/a.md", "# A\nalpha line\nbeta line, local\n");
+    writeOps(w, appendOps("notes/b.md", "- after the conflict"));
+    expect(() => landIt(w)).toThrow(LandConflictError);
+    return { w, dir: stateDir(w, "run-1") };
+  };
+
+  test("a landed run keeps no state and re-landing it is not a duplicate", () => {
+    const w = world();
+    writeOps(w, appendOps("notes/a.md", "- once"));
+    const first = landIt(w);
+    expect(first.status).toBe("landed");
+    expect(readState(options(w), "run-1")).toBeUndefined();
+    expect(contents(napkinLand(w))).toEqual([]);
+    // the same ops on the same run id: already-present, never a second line,
+    // and still no state
+    const again = landIt(w);
+    expect(again.status).toBe("nothing-to-land");
+    expect(again.applied.map((op) => op.outcome)).toEqual(["already-present"]);
+    expect(
+      show(w.origin as string, "main", "notes/a.md").match(/- once/g),
+    ).toHaveLength(1);
+    expect(contents(napkinLand(w))).toEqual([]);
+    // a landed run's boundary comes from the commit trailers: --status still
+    // finds it, and --continue has nothing to resume
+    const status = landStatus(options(w));
+    expect(status.previous).toEqual({
+      commit: first.sha,
+      run: "run-1",
+      through: "entry-9",
+    });
+    expect(status.pending).toBeUndefined();
+    expect(() => continueOptions(options(w))).toThrow(
+      /no private land state .* cannot be resumed/,
+    );
+  });
+
+  test("a hundred successful lands leave no state directory", () => {
+    const w = world();
+    for (let index = 0; index < 100; index += 1) {
+      writeOps(w, appendOps("notes/a.md", `- land ${index}`));
+      expect(landIt(w, { run: `run-${index}` }).status).toBe("landed");
+    }
+    expect(contents(napkinLand(w))).toEqual([]);
+    expect(
+      show(w.origin as string, "main", "notes/a.md").match(/^- land \d+$/gm),
+    ).toHaveLength(100);
+  }, 300_000);
+
+  test("a blocked run keeps its state inside the limit and --continue lands it", () => {
+    const { w, dir } = blocked();
+    expect(readState(options(w), "run-1")?.phase).toBe("conflict");
+    // another run's land reclaims nothing this fresh
+    expect(reclaimAbandonedStates(options(w), { run: "run-2" })).toEqual([]);
+    expect(fs.existsSync(dir)).toBe(true);
+    // one hour short of the limit is still inside it
+    age(w, "run-1", ABANDONED_STATE_AGE_MS - 60 * 60 * 1000);
+    expect(reclaimAbandonedStates(options(w), { run: "run-2" })).toEqual([]);
+    expect(fs.existsSync(dir)).toBe(true);
+    // --continue still reads it, lands, and takes the state with it
+    write(
+      w.scratch,
+      "land/conflicts/notes/a.md.resolved",
+      "# A\nalpha line\nbeta line, merged\n",
+    );
+    expect(landIt(w, continueOptions(options(w))).status).toBe("landed");
+    expect(fs.existsSync(dir)).toBe(false);
+    expect(contents(napkinLand(w))).toEqual([]);
+  });
+
+  test("an abandoned state is reclaimed by the next land, the current run's never", () => {
+    const { w, dir } = blocked();
+    age(w, "run-1", ABANDONED_STATE_AGE_MS + 24 * 60 * 60 * 1000);
+    // the run being landed keeps its own state, however old it is
+    expect(reclaimAbandonedStates(options(w), { run: "run-1" })).toEqual([]);
+    expect(fs.existsSync(dir)).toBe(true);
+    // a land of another run reclaims it, and keeps the state it blocks on
+    const second = path.join(w.scratch, "ops-2.json");
+    writeOps(w, appendOps("notes/b.md", "- second run"), second);
+    expect(() => landIt(w, { opsPath: second, run: "run-2" })).toThrow(
+      LandConflictError,
+    );
+    expect(fs.existsSync(dir)).toBe(false);
+    expect(readState(options(w), "run-2")?.phase).toBe("conflict");
+    expect(contents(napkinLand(w))).toEqual([
+      path.basename(stateDir(w, "run-2")),
+    ]);
+  });
+
+  test("a state.json that is missing or unparsable ages by its mtime", () => {
+    const w = world();
+    const root = napkinLand(w);
+    const old = (name: string, state: string | undefined): string => {
+      const dir = path.join(root, name);
+      fs.mkdirSync(dir, { recursive: true });
+      if (state !== undefined) {
+        fs.writeFileSync(path.join(dir, "state.json"), state);
+      }
+      const when = (Date.now() - ABANDONED_STATE_AGE_MS - 60_000) / 1000;
+      fs.utimesSync(dir, when, when);
+      return name;
+    };
+    const junk = old("junk-0000000000000000", "{not json");
+    const missing = old("missing-0000000000000000", undefined);
+    const fresh = path.join(root, "fresh-0000000000000000");
+    fs.mkdirSync(fresh, { recursive: true });
+    fs.writeFileSync(path.join(fresh, "state.json"), "{not json");
+    expect(reclaimAbandonedStates(options(w), { run: "run-1" }).sort()).toEqual(
+      [junk, missing].sort(),
+    );
+    expect(contents(root)).toEqual([path.basename(fresh)]);
+  });
+
+  test("a land with no state directory never fails on a reclaim", () => {
+    const w = world();
+    expect(fs.existsSync(napkinLand(w))).toBe(false);
+    expect(reclaimAbandonedStates(options(w), { run: "run-1" })).toEqual([]);
+    writeOps(w, { version: 1, ops: [] });
+    expect(landIt(w).status).toBe("nothing-to-land");
   });
 });

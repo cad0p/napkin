@@ -124,6 +124,11 @@ until the file is rewritten. The authoritative state is private:
 cannot write; the scratch holds only the sides and the .resolved files. The
 exit code is 13.
 
+A land that succeeds keeps no state: the run's directory is removed with it,
+and re-running the same ops reports already-present instead of doubling a
+line. A state left behind by a run that never came back is reclaimed by a
+later land once its last attempt is 14 days old.
+
 topics: ops, commits, conflicts, status, retry`,
   status: `napkin land --status reports what a land would use and do, without
 writing:
@@ -137,7 +142,9 @@ writing:
               trailers (of the run in --run, when one is given): the
               previous distill commit and the boundary entry it recorded
   pending     a blocked run for --run, from the private state under the git
-              common dir (no --run, no pending: the run id names the file)
+              common dir (no --run, no pending: the run id names the file).
+              A state is kept for 14 days after its last attempt, then the
+              next land reclaims it; a landed run keeps none.
 
 --json returns the same payload.
 
