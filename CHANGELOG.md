@@ -32,6 +32,7 @@ All notable changes to this project will be documented in this file.
 - *(land)* A daily op on a missing note creates it without a template (closes #137) ([#144](https://github.com/cad0p/napkin/pull/144))
 - *(land)* A landed run keeps no state, abandoned states are reclaimed after 14 days (closes #136) ([#145](https://github.com/cad0p/napkin/pull/145))
 - *(land)* Resolve a symlinked --vault and scratch to physical paths (closes #138) ([#146](https://github.com/cad0p/napkin/pull/146))
+- *(land)* Read and write paths under a clean filter (git-lfs) through git's filters (closes #139) ([#147](https://github.com/cad0p/napkin/pull/147))
 
 ### 💼 Other
 
