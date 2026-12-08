@@ -172,20 +172,23 @@ export function readTree(cwd: string, treeish: string): Map<string, TreeEntry> {
   return entries;
 }
 
-/** Read a blob's bytes; undefined when the path is missing. */
+/**
+ * Read a blob the way the worktree would hold it: smudged and text-converted
+ * through the path's git attributes. Undefined when the path is missing, or
+ * when a filter cannot produce the content — git-lfs with a missing object
+ * makes the command exit non-zero, which is how land refuses a path instead
+ * of merging or writing pointer text. (git falls back to the raw bytes and
+ * exits 0 when an external filter merely exits non-zero, so this catches the
+ * filter-process failure git-lfs reports, not every broken filter.)
+ */
 export function readBlob(
   cwd: string,
   treeish: string,
   path: string,
 ): Buffer | undefined {
-  const result = git(["cat-file", "blob", `${treeish}:${path}`], { cwd });
-  if (result.status !== 0) return undefined;
-  return result.stdout;
-}
-
-/** Read a blob's bytes by its object id; undefined when it is missing. */
-export function readBlobBySha(cwd: string, sha: string): Buffer | undefined {
-  const result = git(["cat-file", "blob", sha], { cwd });
+  const result = git(["cat-file", "--filters", `${treeish}:${path}`], {
+    cwd,
+  });
   if (result.status !== 0) return undefined;
   return result.stdout;
 }
@@ -202,12 +205,24 @@ export function revListCount(cwd: string, range: string): number {
   return Number.parseInt(result.stdout.toString().trim(), 10) || 0;
 }
 
-/** Write bytes to the object database and return the blob sha. */
-export function hashObject(cwd: string, content: Buffer): string {
-  const result = gitOrThrow(["hash-object", "-w", "--stdin"], {
-    cwd,
-    input: content,
-  });
+/**
+ * Write bytes to the object database and return the blob sha, as `git add`
+ * would store them: `--path` applies the path's git attributes, so a clean
+ * filter (git-lfs) and the text/eol conversion run. Without it the worktree
+ * bytes are stored raw.
+ */
+export function hashObject(
+  cwd: string,
+  content: Buffer,
+  repoPath: string,
+): string {
+  const result = gitOrThrow(
+    ["hash-object", "-w", `--path=${repoPath}`, "--stdin"],
+    {
+      cwd,
+      input: content,
+    },
+  );
   return result.stdout.toString().trim();
 }
 

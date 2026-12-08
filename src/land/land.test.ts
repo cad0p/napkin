@@ -1189,6 +1189,220 @@ describe("the commits and the report", () => {
   });
 });
 
+const lfsAvailable =
+  spawnSync("git-lfs", ["version"], { encoding: "utf-8" }).status === 0;
+const lfsTest = test.skipIf(!lfsAvailable);
+
+describe("a path under a clean filter (#139)", () => {
+  /** A filter driver local to one checkout, plus its gitattributes line. */
+  function addFilter(
+    dir: string,
+    name: string,
+    attributes: string,
+    clean: string,
+    smudge: string,
+  ): void {
+    git(dir, "config", `filter.${name}.clean`, clean);
+    git(dir, "config", `filter.${name}.smudge`, smudge);
+    git(dir, "config", `filter.${name}.required`, "true");
+    fs.appendFileSync(path.join(dir, ".gitattributes"), attributes);
+  }
+
+  /** `clean:` is prefixed on the way in and stripped on the way out. */
+  const wrapAttributes = "wrapped/** filter=wrap\n";
+  function wrap(dir: string): void {
+    addFilter(
+      dir,
+      "wrap",
+      wrapAttributes,
+      "sed 's/^/clean:/'",
+      "sed 's/^clean://'",
+    );
+  }
+
+  /** What `git lfs install --local` configures, without its hooks. */
+  function lfs(dir: string): void {
+    addFilter(
+      dir,
+      "lfs",
+      "assets/** filter=lfs diff=lfs merge=lfs -text\n",
+      "git lfs clean -- %f",
+      "git lfs smudge -- %f",
+    );
+    git(dir, "config", "filter.lfs.process", "git lfs filter-process");
+  }
+
+  test("carries an untracked file through its clean filter and keeps the checkout clean", () => {
+    const w = world();
+    wrap(w.checkout);
+    pushFrom(w, w.checkout, "filter attributes");
+    write(w.checkout, "wrapped/a.md", "# A\n\nbody\n");
+    writeOps(w, { version: 1, ops: [] });
+    const result = landIt(w);
+    expect(result.status).toBe("landed");
+    expect(result.carried.map((file) => file.path)).toEqual(["wrapped/a.md"]);
+    // Stored as the clean filter emits it, not as the worktree holds it.
+    const landed = show(w.origin as string, "main", "wrapped/a.md");
+    expect(landed).toBe("clean:# A\nclean:\nclean:body");
+    // The worktree keeps its own spelling, and the checkout is not dirty.
+    expect(read(w.checkout, "wrapped/a.md")).toBe("# A\n\nbody\n");
+    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+  });
+
+  test("a text eol=crlf path is stored with LF and the checkout keeps CRLF", () => {
+    const w = world();
+    fs.writeFileSync(
+      path.join(w.checkout, ".gitattributes"),
+      "crlf/** text eol=crlf\n",
+    );
+    pushFrom(w, w.checkout, "eol attributes");
+    write(w.checkout, "crlf/a.md", "# A\r\n\r\nbody\r\n");
+    writeOps(w, { version: 1, ops: [] });
+    const result = landIt(w);
+    expect(result.status).toBe("landed");
+    expect(show(w.origin as string, "main", "crlf/a.md")).toBe("# A\n\nbody");
+    expect(read(w.checkout, "crlf/a.md")).toBe("# A\r\n\r\nbody\r\n");
+    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+  });
+
+  test("an append op edits the note, not the stored bytes", () => {
+    const w = world();
+    wrap(w.checkout);
+    pushFrom(w, w.checkout, "filter attributes");
+    write(w.checkout, "wrapped/n.md", "# N\n\n## Log\n\n- one\n");
+    pushFrom(w, w.checkout, "a wrapped note");
+    writeOps(w, appendOps("wrapped/n.md", "- two"));
+    const result = landIt(w);
+    expect(result.status).toBe("landed");
+    const landed = show(w.origin as string, "main", "wrapped/n.md");
+    expect(landed).toContain("clean:- one");
+    expect(landed).toContain("clean:- two");
+    expect(read(w.checkout, "wrapped/n.md")).toBe(
+      "# N\n\n## Log\n\n- one\n\n- two\n",
+    );
+    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+  });
+
+  lfsTest("carries an untracked asset as an LFS pointer, not its raw bytes", () => {
+    const w = world();
+    lfs(w.checkout);
+    pushFrom(w, w.checkout, "lfs attributes");
+    const body = `# Big\n\n${"lorem ipsum ".repeat(600)}\n`;
+    write(w.checkout, "assets/a.md", body);
+    writeOps(w, { version: 1, ops: [] });
+    const result = landIt(w);
+    expect(result.status).toBe("landed");
+    const landed = show(w.origin as string, "main", "assets/a.md");
+    expect(
+      landed.startsWith("version https://git-lfs.github.com/spec/v1\n"),
+    ).toBe(true);
+    expect(landed).toContain("oid sha256:");
+    // The checkout keeps the note's content, never the pointer text.
+    expect(read(w.checkout, "assets/a.md")).toBe(body);
+    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+  });
+
+  lfsTest("an append op on an LFS note lands a pointer to the appended note", () => {
+    const w = world();
+    lfs(w.checkout);
+    pushFrom(w, w.checkout, "lfs attributes");
+    write(w.checkout, "assets/n.md", "# N\n\n## Log\n\n- one\n");
+    pushFrom(w, w.checkout, "an LFS note");
+    writeOps(w, appendOps("assets/n.md", "- two"));
+    const result = landIt(w);
+    expect(result.status).toBe("landed");
+    const pointer = show(w.origin as string, "main", "assets/n.md");
+    expect(pointer.startsWith("version https://git-lfs.github.com/spec/v1")).toBe(
+      true,
+    );
+    const smudged = git(
+      w.checkout,
+      "cat-file",
+      "--filters",
+      `${result.sha}:assets/n.md`,
+    );
+    expect(smudged).toContain("## Log");
+    expect(smudged).toContain("- one\n\n- two");
+    expect(read(w.checkout, "assets/n.md")).toContain("- two");
+    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+  });
+
+  lfsTest("a tracked LFS note modified on disk merges with a moved origin", () => {
+    const w = world();
+    lfs(w.checkout);
+    pushFrom(w, w.checkout, "lfs attributes");
+    write(
+      w.checkout,
+      "assets/c.md",
+      "# C\nline one\nline two\nline three\n",
+    );
+    pushFrom(w, w.checkout, "an LFS note");
+    const other = session(w, "session-other");
+    lfs(other);
+    write(
+      other,
+      "assets/c.md",
+      "# C, upstream\nline one\nline two\nline three\n",
+    );
+    pushFrom(w, other, "upstream moves the first line");
+    write(
+      w.checkout,
+      "assets/c.md",
+      "# C\nline one\nline two\nline three, local\n",
+    );
+    writeOps(w, { version: 1, ops: [] });
+    const result = landIt(w);
+    expect(result.status).toBe("landed");
+    const smudged = git(
+      w.checkout,
+      "cat-file",
+      "--filters",
+      `${result.sha}:assets/c.md`,
+    );
+    expect(smudged).toContain("# C, upstream");
+    expect(smudged).toContain("line three, local");
+    expect(read(w.checkout, "assets/c.md")).toContain("line three, local");
+    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
+  });
+
+  lfsTest("a missing LFS object is refused as a conflict, never merged as a pointer", () => {
+    const w = world();
+    lfs(w.checkout);
+    pushFrom(w, w.checkout, "lfs attributes");
+    write(w.checkout, "assets/d.md", "# D\nbody\n");
+    pushFrom(w, w.checkout, "an LFS note");
+    const before = branchHead(w.origin as string, "main");
+    // The object is gone everywhere: the local store is emptied and the
+    // endpoint cannot serve it (a checkout with a reachable remote would
+    // download it again on smudge).
+    fs.rmSync(path.join(w.checkout, ".git", "lfs", "objects"), {
+      recursive: true,
+      force: true,
+    });
+    git(
+      w.checkout,
+      "config",
+      "lfs.url",
+      `file://${path.join(w.root, "no-such-lfs-endpoint")}`,
+    );
+    write(w.checkout, "assets/d.md", "# D\nbody, local\n");
+    writeOps(w, { version: 1, ops: [] });
+    let blocked: LandConflictError | undefined;
+    try {
+      landIt(w);
+    } catch (e) {
+      blocked = e as LandConflictError;
+    }
+    expect(blocked?.conflicts.map((conflict) => conflict.path)).toEqual([
+      "assets/d.md",
+    ]);
+    expect(blocked?.conflicts[0]?.reason).toBe("filter-failed");
+    // Nothing was pushed, and the checkout keeps the session's bytes.
+    expect(branchHead(w.origin as string, "main")).toBe(before);
+    expect(read(w.checkout, "assets/d.md")).toBe("# D\nbody, local\n");
+  });
+});
+
 describe("the CLI", () => {
   test("--json maps carried files to path/size, never a Buffer", async () => {
     const w = world();

@@ -16,7 +16,7 @@ import {
   hasRemote,
   headCommit,
   isAncestor,
-  readBlobBySha,
+  readBlob,
   readTree,
   readTreeIntoIndex,
   resolveRepo,
@@ -351,7 +351,9 @@ function fromAutocommitConflict(
           ? `${conflict.path} changed in the checkout after its conflict was recorded; re-resolve against the sides in ${dir}`
           : conflict.reason === "stale-resolution"
             ? `${resolved} was already refused once; rewrite it against the fresh sides in ${dir}`
-            : `both sides changed ${conflict.path}; write ${resolved}`;
+            : conflict.reason === "filter-failed"
+              ? `${conflict.path} cannot be read through its git filters (a missing git-lfs object is the usual cause); restore it (git lfs pull), then land again`
+              : `both sides changed ${conflict.path}; write ${resolved}`;
   return {
     kind: "merge",
     path: conflict.path,
@@ -735,7 +737,9 @@ function buildCommitA(
   const blobs = new Map<string, string>();
   try {
     for (const file of plan.carried) {
-      const sha = hashObject(options.repoRoot, file.content);
+      // The path's clean filter and text conversion apply, as `git add`
+      // would apply them: a git-lfs path is stored as its pointer (#139).
+      const sha = hashObject(options.repoRoot, file.content, file.path);
       blobs.set(file.path, sha);
       updateIndex(options.repoRoot, indexPath, file.mode, sha, file.path);
     }
@@ -826,9 +830,11 @@ function buildCommitB(
   const tree = readTree(options.repoRoot, commitA);
   const templates = new Map<string, string>();
   const folder = `${options.prefix}${config.templateFolder}/`;
-  for (const [repoPath, entry] of tree) {
+  for (const repoPath of tree.keys()) {
     if (!repoPath.startsWith(folder)) continue;
-    const content = readBlobBySha(options.repoRoot, entry.sha);
+    // Read through the path's filters: a template that cannot be smudged
+    // stays absent, and an op that names it is refused as template-missing.
+    const content = readBlob(options.repoRoot, commitA, repoPath);
     if (content === undefined || !isTextNote(content)) continue;
     templates.set(
       repoPath.slice(options.prefix.length),
@@ -858,8 +864,22 @@ function buildCommitB(
       });
       continue;
     }
-    const content = readBlobBySha(options.repoRoot, entry.sha);
-    if (content === undefined) continue;
+    const content = readBlob(
+      options.repoRoot,
+      commitA,
+      options.prefix + target,
+    );
+    if (content === undefined) {
+      // A git-lfs pointer is not the note: replaying an op on the raw blob
+      // would edit the pointer's text (#139).
+      notText.push({
+        kind: "ops",
+        path: target,
+        reason: "filter-failed",
+        detail: `${target} cannot be read through its git filters (a missing git-lfs object is the usual cause); restore it (git lfs pull), then land again`,
+      });
+      continue;
+    }
     if (!isTextNote(content)) {
       notText.push({
         kind: "ops",
@@ -897,7 +917,11 @@ function buildCommitB(
   readTreeIntoIndex(options.repoRoot, indexPath, commitA);
   try {
     for (const file of changed) {
-      const sha = hashObject(options.repoRoot, Buffer.from(file.content));
+      const sha = hashObject(
+        options.repoRoot,
+        Buffer.from(file.content),
+        file.path,
+      );
       updateIndex(options.repoRoot, indexPath, file.mode, sha, file.path);
     }
     const treeSha = writeTree(options.repoRoot, indexPath);
@@ -1080,14 +1104,16 @@ export function syncCheckout(
   for (const file of carried) {
     const absolute = path.join(options.repoRoot, file.path);
     const entry = tipTree.get(file.path);
+    // The smudged blob: what the worktree holds for this path. Comparing or
+    // writing the raw blob would put pointer text over the note (#139).
     const desired =
       entry === undefined
         ? undefined
-        : readBlobBySha(options.repoRoot, entry.sha);
+        : readBlob(options.repoRoot, tip, file.path);
     if (entry !== undefined && desired === undefined) {
       return {
         state: "behind",
-        detail: `cannot read the landed blob for ${file.path}`,
+        detail: `cannot read the landed blob for ${file.path} through its git filters; the checkout's copy was kept`,
       };
     }
     let disk: Buffer | undefined;
@@ -1276,6 +1302,7 @@ export function runLand(options: LandOptions): LandResult {
       const plan = planAutocommit({
         root: options.repoRoot,
         baseTree: readTree(options.repoRoot, base.sha),
+        baseCommit: base.sha,
         excludedRoots,
         skipRecentSeconds: options.skipRecentSeconds,
         checkoutHead,
@@ -1521,6 +1548,7 @@ export function continueOptions(options: LandOptions): LandOptions {
       conflict.reason !== "merge" &&
       conflict.reason !== "binary" &&
       conflict.reason !== "delete-modify" &&
+      conflict.reason !== "filter-failed" &&
       conflict.refusedSha === undefined
     ) {
       throw new LandError(
@@ -1760,6 +1788,7 @@ export function landStatus(options: LandOptions, fetch = true): LandStatus {
   const plan = planAutocommit({
     root: options.repoRoot,
     baseTree: readTree(options.repoRoot, base.sha),
+    baseCommit: base.sha,
     excludedRoots: neverCarried(options),
     skipRecentSeconds: options.skipRecentSeconds,
     insideVault: (repoPath) => insideVault(options.prefix, repoPath),

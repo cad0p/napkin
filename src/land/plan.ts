@@ -5,7 +5,6 @@ import * as path from "node:path";
 import {
   mergeFile,
   readBlob,
-  readBlobBySha,
   statusEntries,
   type TreeEntry,
 } from "../utils/git.js";
@@ -50,6 +49,7 @@ export type AutocommitConflictReason =
   | "merge"
   | "binary"
   | "delete-modify"
+  | "filter-failed"
   | "base-moved"
   | "checkout-moved"
   | "stale-resolution";
@@ -95,6 +95,8 @@ export interface PlanOptions {
   root: string;
   /** Path -> entry of the base tree commit (a) sits on (repo-relative). */
   baseTree: Map<string, TreeEntry>;
+  /** The base tree's commit: the rev its blobs are read through, with filters. */
+  baseCommit: string;
   /** Absolute paths that are never carried (the run's scratch dir, .napkin). */
   excludedRoots: readonly string[];
   /** Modified within this many seconds: possibly mid-write, lands next time. */
@@ -204,7 +206,7 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
     const ours =
       oursEntry === undefined
         ? undefined
-        : readBlobBySha(options.root, oursEntry.sha);
+        : readBlob(options.root, options.baseCommit, entry.path);
     const base = readBlob(options.root, options.checkoutHead, entry.path);
     if (override !== undefined) {
       // A --continue resolution is final, but only for the base it was
@@ -280,6 +282,26 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
       working = fs.readFileSync(absolute);
     } catch {
       skipped.push({ path: entry.path, reason: "unreadable" });
+      continue;
+    }
+    // A git-side read the path's filters could not produce (git-lfs with a
+    // missing object) is not an absent side: treating it as one merges the
+    // pointer with the note, or carries the worktree bytes over a newer
+    // origin blob. Refuse the path instead (#139).
+    if (oursEntry !== undefined && ours === undefined) {
+      conflicted({
+        path: entry.path,
+        base: Buffer.alloc(0),
+        ours: Buffer.alloc(0),
+        theirs: working,
+        hunks: [
+          `${entry.path} cannot be read through its git filters at ${options.baseCommit.slice(0, 12)} (a missing git-lfs object is the usual cause)`,
+          "restore it (git lfs pull), then land again; the checkout's copy is left untouched",
+        ].join("\n"),
+        reason: "filter-failed",
+        oursSha: oursEntry.sha,
+        theirsSha: contentSha(working),
+      });
       continue;
     }
     if (deleted.some((gone) => gone.content.equals(working))) {

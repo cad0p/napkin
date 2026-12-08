@@ -80,6 +80,7 @@ export interface Conflict {
     | "template-missing"
     | "invalid-path"
     | "not-text"
+    | "filter-failed"
     | "merge";
   /** What the agent needs to see: both sides, the headings, the anchor. */
   detail: string;
