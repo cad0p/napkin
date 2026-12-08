@@ -29,6 +29,7 @@ All notable changes to this project will be documented in this file.
 - *(search)* Keep basename BM25 stats exact across incremental updates (closes #100) ([#103](https://github.com/cad0p/napkin/pull/103))
 - *(ignore)* Key the cache fingerprint on ignore-file content, not absolute path and mtime (closes #128) ([#129](https://github.com/cad0p/napkin/pull/129))
 - *(frontmatter)* Parse without gray-matter's unbounded cache by default (closes #132) ([#134](https://github.com/cad0p/napkin/pull/134))
+- *(land)* A daily op on a missing note creates it without a template (closes #137) ([#144](https://github.com/cad0p/napkin/pull/144))
 
 ### 💼 Other
 
