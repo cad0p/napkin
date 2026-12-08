@@ -1,6 +1,7 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+  canonicalPath,
   continueCommand,
   continueOptions,
   LandConflictError,
@@ -272,7 +273,10 @@ function baseOptions(
   return {
     ...paths,
     opsPath,
-    scratchDir,
+    // One physical spelling for the scratch: land compares it with git's
+    // paths (neverCarried) and records it in the private state a --continue
+    // reads back, and a symlinked --scratch must not read as a second dir.
+    scratchDir: canonicalPath(scratchDir),
     run: options.run,
     // The wrapper pins the boundary in the environment (the fence refuses a
     // --through it did not name); the flag wins when it is given.

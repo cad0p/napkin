@@ -240,10 +240,66 @@ export function landStatePath(
   return path.join(landStateDir(paths, run), STATE_FILE);
 }
 
+/**
+ * The physical spelling of a path, as git reports every path it hands back
+ * (`--show-toplevel` resolves the cwd's symlinks). A path that does not
+ * exist yet — a scratch dir land will create — keeps its missing tail on top
+ * of the deepest ancestor that does.
+ *
+ * Only ENOENT walks up: a missing tail is land's own ("a scratch dir it will
+ * create"). Every other `realpath` failure (a file used as a directory, a
+ * symlink loop, an unreadable ancestor) leaves the physical spelling unknown,
+ * and every caller compares this value with git's physical paths or
+ * `repoRoot` joins — the never-carried exclusion among them. Returning the
+ * lexical spelling there is fail-open (the scratch would read as a second
+ * directory and its ops file could ride commit (a)), so it fails closed.
+ */
+export function canonicalPath(target: string): string {
+  const absolute = path.resolve(target);
+  const missing: string[] = [];
+  let current = absolute;
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync(current), ...missing.reverse());
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT") {
+        throw new LandError(
+          `cannot resolve ${current} to its physical path (${code ?? "unknown"}): ${target} is compared with git's physical paths, so an unresolved spelling is refused`,
+        );
+      }
+      const parent = path.dirname(current);
+      if (parent === current) return absolute;
+      missing.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+/** True when a repo-relative path leaves the checkout (or is absolute). */
+function escapesRepo(relative: string): boolean {
+  return (
+    path.isAbsolute(relative) ||
+    relative === ".." ||
+    relative.startsWith(`..${path.sep}`)
+  );
+}
+
 /** Resolve the vault-in-checkout geometry from the vault root. */
 export function landPaths(vaultRoot: string, configPath: string): LandPaths {
-  const repo = resolveRepo(vaultRoot);
-  const relative = path.relative(repo.root, vaultRoot);
+  // #138: git's paths are physical, so the caller's spelling is resolved
+  // before the prefix is computed from it. A --vault that reaches the vault
+  // through a symlink otherwise yields a prefix that climbs out of the repo
+  // and back in through the link ("../../link/vault/"), which no op path and
+  // no checkout path can ever match.
+  const root = canonicalPath(vaultRoot);
+  const repo = resolveRepo(root);
+  const relative = path.relative(repo.root, root);
+  if (escapesRepo(relative)) {
+    throw new LandError(
+      `the vault ${root} is not inside the checkout ${repo.root}: land commits a vault only from the repository that holds it`,
+    );
+  }
   const prefix =
     relative === "" ? "" : `${relative.split(path.sep).join("/")}/`;
   // The private state's guarantee is the #171 fence: it refuses a write
@@ -258,8 +314,8 @@ export function landPaths(vaultRoot: string, configPath: string): LandPaths {
     );
   }
   return {
-    vaultRoot,
-    configPath,
+    vaultRoot: root,
+    configPath: canonicalPath(configPath),
     repoRoot: repo.root,
     prefix,
     commonDir,
@@ -419,11 +475,14 @@ function writeState(paths: LandPaths, state: LandState): void {
   // not take the file over: the blocked land would lose the state its
   // printed --continue needs. An ops file rewritten inside the same scratch
   // is the same run workspace (the fence lets the child write it anyway).
+  // Both sides are resolved physically, like every other comparison land
+  // makes: a state written before #138 records the caller's spelling, and
+  // the same directory must not read as two.
   const existing = readState(paths, run);
   if (
     existing !== undefined &&
-    (path.resolve(existing.repoRoot) !== path.resolve(state.repoRoot) ||
-      path.resolve(existing.scratch) !== path.resolve(state.scratch) ||
+    (canonicalPath(existing.repoRoot) !== canonicalPath(state.repoRoot) ||
+      canonicalPath(existing.scratch) !== canonicalPath(state.scratch) ||
       existing.prefix !== state.prefix)
   ) {
     throw new LandError(
@@ -531,14 +590,21 @@ function forgetRunState(
 ): void {
   if (run === undefined || run.trim().length === 0) return;
   const existing = readState(options, run);
-  if (
-    existing !== undefined &&
-    (path.resolve(existing.repoRoot) !== path.resolve(options.repoRoot) ||
-      path.resolve(existing.scratch) !== path.resolve(options.scratchDir) ||
-      existing.prefix !== options.prefix)
-  ) {
+  // The same guard writeState applies, resolved the same way: a state that
+  // records the scratch through a symlink spelling is this run's to remove.
+  // canonicalPath throws on an unresolvable path; the push already landed,
+  // so that keeps the state (reclaimed by age) instead of failing the run.
+  let ours: boolean;
+  try {
+    ours =
+      existing === undefined ||
+      (canonicalPath(existing.repoRoot) === canonicalPath(options.repoRoot) &&
+        canonicalPath(existing.scratch) === canonicalPath(options.scratchDir) &&
+        existing.prefix === options.prefix);
+  } catch {
     return;
   }
+  if (!ours) return;
   try {
     fs.rmSync(landStateDir(options, run), { recursive: true, force: true });
   } catch {
@@ -746,9 +812,13 @@ function insideVault(prefix: string, repoPath: string): boolean {
  * config file is metadata, not the whole dir.
  */
 function neverCarried(options: LandOptions): string[] {
-  const scratch = path.resolve(options.scratchDir);
-  const configDir = path.resolve(options.configPath);
-  const vaultRoot = path.resolve(options.vaultRoot);
+  // Every root here is compared with physical repoRoot joins, so every one
+  // of them is canonicalized: a --scratch (or a vault) spelled through a
+  // symlink would otherwise never match its checkout path and the scratch
+  // would ride commit (a) (#138).
+  const scratch = canonicalPath(options.scratchDir);
+  const configDir = canonicalPath(options.configPath);
+  const vaultRoot = canonicalPath(options.vaultRoot);
   return [
     scratch,
     configDir === vaultRoot ? path.join(configDir, "config.json") : configDir,
@@ -1771,7 +1841,7 @@ export function continueOptions(options: LandOptions): LandOptions {
     );
   }
   if (
-    path.resolve(state.repoRoot) !== path.resolve(options.repoRoot) ||
+    canonicalPath(state.repoRoot) !== canonicalPath(options.repoRoot) ||
     state.prefix !== options.prefix
   ) {
     throw new LandError(
@@ -1780,8 +1850,11 @@ export function continueOptions(options: LandOptions): LandOptions {
   }
   // The scratch holds the sides and the resolutions, so it must be the one
   // the blocked land recorded; the value itself is land's, not the child's.
-  const stateScratch = path.resolve(state.scratch);
-  if (stateScratch !== path.resolve(options.scratchDir)) {
+  // Both sides resolve physically: a state written before #138 records the
+  // caller's spelling (and the printed --continue command carries it), so
+  // comparing the spellings would refuse the scratch the state itself names.
+  const stateScratch = canonicalPath(state.scratch);
+  if (stateScratch !== canonicalPath(options.scratchDir)) {
     throw new LandError(
       `the private state names scratch ${state.scratch}, not ${options.scratchDir}; pass the scratch the blocked land used`,
     );
