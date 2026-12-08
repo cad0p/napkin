@@ -423,8 +423,15 @@ export function appendText(
     if (content.trimEnd().endsWith(text.trimEnd())) {
       return { alreadyPresent: true, headings: headingList };
     }
+    const block = text.replace(/\n+$/, "");
+    // An empty note (a daily note created without a template) is the text
+    // itself: normalizeDocument("") is "\n", and the separator before the
+    // first line would leave two blank lines at the top of the note.
+    if (content.trim().length === 0) {
+      return { content: `${block}\n`, headings: headingList };
+    }
     return {
-      content: `${normalizeDocument(content)}\n${text.replace(/\n+$/, "")}\n`,
+      content: `${normalizeDocument(content)}\n${block}\n`,
       headings: headingList,
     };
   }
@@ -675,25 +682,24 @@ export function applyOps(
       applied.push({ index, op: "replace", path, outcome: "replaced" });
       return;
     }
-    // append and daily share the append contract.
+    // append and daily share the append contract. A `daily` op on a missing
+    // note creates it, as `dailyEnsure` does: seeded from the vault's
+    // Daily Note template when it has one, empty when it does not.
+    const createsDaily = op.op === "daily" && current === undefined;
     let seed = current;
-    if (op.op === "daily" && current === undefined) {
-      seed =
-        options.dailyTemplate === undefined
-          ? undefined
-          : resolveTemplateVariables(
-              splitFrontmatter(options.dailyTemplate).body,
-              noteTitle(path),
-              dateOf(op, options),
-            );
-      const templateLines = splitFrontmatter(
-        options.dailyTemplate ?? "",
-      ).lines?.map((line) =>
-        resolveTemplateVariables(line, noteTitle(path), dateOf(op, options)),
-      );
-      if (seed !== undefined) {
+    if (createsDaily) {
+      if (options.dailyTemplate === undefined) {
+        seed = "";
+      } else {
+        const split = splitFrontmatter(options.dailyTemplate);
+        const title = noteTitle(path);
+        const date = dateOf(op, options);
+        const body = resolveTemplateVariables(split.body, title, date);
+        const templateLines = split.lines?.map((line) =>
+          resolveTemplateVariables(line, title, date),
+        );
         const frontmatter = mergeFrontmatter(templateLines, undefined);
-        seed = frontmatter === undefined ? seed : `${frontmatter}\n\n${seed}`;
+        seed = frontmatter === undefined ? body : `${frontmatter}\n\n${body}`;
       }
     }
     if (seed === undefined) {
@@ -723,7 +729,11 @@ export function applyOps(
       op: op.op,
       path,
       outcome:
-        appended.alreadyPresent === true ? "already-present" : "appended",
+        appended.alreadyPresent === true
+          ? "already-present"
+          : createsDaily
+            ? "created"
+            : "appended",
     });
   });
   return { files, applied, conflicts };

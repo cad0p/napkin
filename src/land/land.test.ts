@@ -1058,6 +1058,22 @@ describe("the commits and the report", () => {
     expect(daily).toContain("- daily line");
   });
 
+  test("a daily op creates the note when the vault has no Daily Note template", () => {
+    const w = world();
+    fs.rmSync(path.join(w.checkout, "Templates/Daily Note.md"));
+    git(w.checkout, "add", "-A");
+    git(w.checkout, "commit", "-q", "-m", "no daily template");
+    git(w.checkout, "push", "-q", "origin", "HEAD:refs/heads/main");
+    writeOps(w, {
+      version: 1,
+      ops: [{ op: "daily", namespace: "work", text: "- d" }],
+    });
+    const result = landIt(w);
+    expect(result.status).toBe("landed");
+    // dailyEnsure creates the note empty; the op's text is its first content
+    expect(read(w.checkout, `work/daily/${todayLocal()}.md`)).toBe("- d\n");
+  });
+
   test("--status scopes the previous boundary to --run", () => {
     const w = world();
     writeOps(w, appendOps("notes/a.md", "- first run"));
