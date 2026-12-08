@@ -88,6 +88,7 @@ import {
   readFileWithBudget,
   readFileWithIndexedSize,
   retryOnBusy,
+  SLICE_FOLDERS,
   SliceMeter,
   SNIPPET_SLICE_CHARS,
   SNIPPET_SLICE_FILES,
@@ -694,9 +695,15 @@ export async function walkStoreDiffAsync(
   // Re-read after the walk (#148, F3): a folder deleted on disk, pruned by the
   // ignore rules, or created mid-walk still holds rows, and no visit will
   // bring it into the diff. Asking by path again cannot mis-attribute them.
+  // Sliced on the walk's own clock (#148, N1): this pass reads one row per
+  // directory the store has ever seen, a count nothing prunes yet (#154), so
+  // without the check the loop-block promise is bounded by the folder count.
+  let unvisited = 0;
   for (const folder of store.storedFolders()) {
     if (visited.has(folder)) continue;
     acc.add(diffDirectoryFiles(store.folderEntries(folder), []));
+    unvisited += 1;
+    if (unvisited % SLICE_FOLDERS === 0) await tick();
   }
   return acc.finish();
 }

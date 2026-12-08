@@ -110,6 +110,16 @@ export const SLICE_FILES = 64;
 export const SLICE_ENTRIES = 256;
 
 /**
+ * Stored folders diffed between two slice-clock checks (#148, N1).
+ *
+ * The walk's post-pass reads one row per directory the store has ever seen —
+ * deleted, newly ignored, or left behind by the unpruned `folders` rows
+ * (#154) — so it is bounded by the folder count, not the note count. It is
+ * the last scale-dependent section that has to check the clock.
+ */
+export const SLICE_FOLDERS = 64;
+
+/**
  * One slice clock for a whole walk (#148, P1).
  *
  * Callers check the returned function every `SLICE_FILES` files and every

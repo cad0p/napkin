@@ -1,6 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
+// The loop-delay sampler the gate rows in scripts/search-eval measure
+// "longest event-loop block" with (#102, #148 N1): reused so a block measured
+// here means the same thing as the published one.
+import { startLoopDelay } from "../../scripts/search-eval/harness.js";
 import { listFiles } from "../utils/files.js";
 import { type Ignorer, loadIgnorer } from "../utils/ignore.js";
 import { type FileDiff, statAllFiles } from "../utils/search-cache.js";
@@ -22,8 +26,19 @@ import { walkStoreDiffAsync } from "./search-async.js";
 let vault: { path: string; vaultPath: string; cleanup: () => void } | null =
   null;
 let store: SqliteStore | null = null;
+/**
+ * Set by `afterEach`, i.e. the moment this test's vault and store stop being
+ * valid (#148, N3).
+ *
+ * A test that times out keeps running inside vitest's abandoned promise: with
+ * no flag it would dereference the nulled `store` (an unhandled rejection) and
+ * keep `mutate`-ing a directory tree the cleanup already removed (a leftover
+ * temp dir, and a vault the NEXT test does not own). Long loops check it.
+ */
+let stopped = false;
 
 afterEach(() => {
+  stopped = true;
   store?.close();
   store = null;
   vault?.cleanup();
@@ -191,8 +206,7 @@ function vaultSignatures(
  * store's per-folder rows versus one fresh stat. A fault shared by the walk
  * and `diffAgainst` would still show up here (#148, F4).
  */
-function expectStoreMatchesVault(vaultPath: string): void {
-  const opened = store as SqliteStore;
+function expectStoreMatchesVault(opened: SqliteStore, vaultPath: string): void {
   const want = vaultSignatures(vaultPath);
   const got = storeSignatures(opened);
   expect([...got.keys()].sort()).toEqual([...want.keys()].sort());
@@ -202,8 +216,11 @@ function expectStoreMatchesVault(vaultPath: string): void {
 }
 
 /** Apply a diff the way a refresh does: read the notes, then `saveDiff`. */
-function applyDiff(vaultPath: string, diff: FileDiff): void {
-  const opened = store as SqliteStore;
+function applyDiff(
+  opened: SqliteStore,
+  vaultPath: string,
+  diff: FileDiff,
+): void {
   if (diff.unchanged) return;
   const upsert = diff.toAdd.map((entry) => {
     const stat = fs.statSync(path.join(vaultPath, entry.file));
@@ -226,10 +243,10 @@ function applyDiff(vaultPath: string, diff: FileDiff): void {
 }
 
 async function compareWalkToDiffAgainst(
+  opened: SqliteStore,
   vaultPath: string,
   ignorer: Ignorer,
 ): Promise<void> {
-  const opened = store as SqliteStore;
   const perDirectory = walkStoreDiff(opened, vaultPath, ignorer);
   const perDirectoryAsync = await walkStoreDiffAsync(
     opened,
@@ -251,7 +268,11 @@ describe("the per-directory freshness diff (#148)", () => {
     const rnd = mulberry32(148_000);
 
     // The untouched vault: nothing to add, nothing to remove.
-    await compareWalkToDiffAgainst(vault.vaultPath, ignorer);
+    await compareWalkToDiffAgainst(
+      store as SqliteStore,
+      vault.vaultPath,
+      ignorer,
+    );
     expect(canon(walkStoreDiff(store, vault.vaultPath, ignorer))).toEqual({
       add: [],
       remove: [],
@@ -263,7 +284,11 @@ describe("the per-directory freshness diff (#148)", () => {
       const diff = walkStoreDiff(store, vault.vaultPath, ignorer);
       // Every round mutates the vault, so a diff must have something to say.
       expect(diff.unchanged, applied).toBe(false);
-      await compareWalkToDiffAgainst(vault.vaultPath, ignorer);
+      await compareWalkToDiffAgainst(
+        store as SqliteStore,
+        vault.vaultPath,
+        ignorer,
+      );
     }
   });
 
@@ -278,7 +303,11 @@ describe("the per-directory freshness diff (#148)", () => {
     vault = createTempVault(FIXTURE);
     const vaultPath = vault.vaultPath;
     const { ignorer } = loadIgnorer(vaultPath, vaultPath);
-    store = buildStore(vaultPath, ignorer);
+    // Captured locally: a zombie loop must not read the module global that
+    // `afterEach` nulls, nor write through it (#148, N3).
+    const s = buildStore(vaultPath, ignorer);
+    store = s;
+    stopped = false;
     const rnd = mulberry32(151_000);
     const kinds = { renameFolder: 0, moveNote: 0, deleteFolder: 0 };
     // Ported from the r151-review fuzz (#148, F4): rounds of 1-3 mutations,
@@ -286,6 +315,9 @@ describe("the per-directory freshness diff (#148)", () => {
     // APPLIED through saveDiff so the store evolves the way production does,
     // then the store compared to a fresh stat of the vault.
     for (let round = 1; round <= 60; round++) {
+      // A timed-out test's loop stops here, before it mutates — and so before
+      // it recreates — a temp dir it no longer owns (#148, N3).
+      if (stopped) return;
       const applied: string[] = [];
       const count = 1 + Math.floor(rnd() * 3);
       for (let step = 0; step < count; step++) {
@@ -296,24 +328,26 @@ describe("the per-directory freshness diff (#148)", () => {
         applied.push(label);
       }
       // Both walks must still agree with the whole-vault diff...
-      await compareWalkToDiffAgainst(vaultPath, ignorer);
+      await compareWalkToDiffAgainst(s, vaultPath, ignorer);
       // ...and whichever shape applies, the next walk is empty and the store
       // equals the vault.
       const diff =
         round % 2 === 0
-          ? walkStoreDiff(store, vaultPath, ignorer)
-          : await walkStoreDiffAsync(store, vaultPath, ignorer);
-      applyDiff(vaultPath, diff);
-      expectStoreMatchesVault(vaultPath);
+          ? walkStoreDiff(s, vaultPath, ignorer)
+          : await walkStoreDiffAsync(s, vaultPath, ignorer);
+      applyDiff(s, vaultPath, diff);
+      expectStoreMatchesVault(s, vaultPath);
       const idle = { toAdd: [], toRemove: [], unchanged: true };
+      expect(walkStoreDiff(s, vaultPath, ignorer), applied.join("; ")).toEqual(
+        idle,
+      );
       expect(
-        walkStoreDiff(store, vaultPath, ignorer),
+        await walkStoreDiffAsync(s, vaultPath, ignorer),
         applied.join("; "),
       ).toEqual(idle);
-      expect(
-        await walkStoreDiffAsync(store, vaultPath, ignorer),
-        applied.join("; "),
-      ).toEqual(idle);
+      // The walk above is the round's last await: a loop abandoned by the
+      // timeout stops here rather than re-entering with a closed store.
+      if (stopped) return;
     }
     // The fuzz is only worth its runtime if it reaches the shapes that make a
     // per-directory diff interesting; a generator that degenerates to "edit a
@@ -337,7 +371,57 @@ describe("the per-directory freshness diff (#148)", () => {
       "Projects/Archive/old.md",
     ]);
     expect(diff.toAdd).toEqual([]);
-    await compareWalkToDiffAgainst(vault.vaultPath, ignorer);
+    await compareWalkToDiffAgainst(
+      store as SqliteStore,
+      vault.vaultPath,
+      ignorer,
+    );
+  });
+
+  // The post-walk pass over `storedFolders()` reads one row per directory
+  // the store has ever seen (#148, N1): a directory deleted outside napkin, one
+  // a new ignore rule prunes, and the dead `folders` row F2's leak leaves
+  // behind (#154 prunes those) are visited by no walk, so each is diffed as an
+  // empty directory. That makes the pass the one scale-dependent section of the
+  // walk bounded by the FOLDER count rather than the note count, so it has to
+  // yield on the walk's own clock like the listing and the stat loop do: before
+  // the slice, 10,000 dead folders were one 252 ms block on this fixture.
+  test("10,000 stored folders that are gone are diffed in slices, not one block", {
+    timeout: 60_000,
+  }, async () => {
+    const dead = 10_000;
+    const files: Record<string, string> = { "root.md": "# root\n" };
+    for (let i = 0; i < dead; i++) {
+      files[`dead-${i}/note.md`] = `# note ${i}\n`;
+    }
+    vault = createTempVault(files);
+    const { ignorer } = loadIgnorer(vault.vaultPath, vault.vaultPath);
+    store = buildStore(vault.vaultPath, ignorer);
+    // One folder row per directory, then every directory vanishes from disk
+    // and only its rows are left: the vault holds ONE note, the store holds
+    // 10,001.
+    expect(store.storedFolders()).toHaveLength(dead + 1);
+    for (let i = 0; i < dead; i++) {
+      fs.rmSync(path.join(vault.vaultPath, `dead-${i}`), {
+        recursive: true,
+        force: true,
+      });
+    }
+
+    const [settle, readLoopDelay] = startLoopDelay();
+    await settle();
+    const diff = await walkStoreDiffAsync(store, vault.vaultPath, ignorer);
+    await settle();
+    const maxBlockMs = readLoopDelay();
+
+    expect(diff.toAdd).toEqual([]);
+    expect(diff.toRemove).toHaveLength(dead);
+    // 50 ms is the walk's acceptance criterion: the folder pass must slice on
+    // the same 8 ms clock, not turn 10,000 rows into one block.
+    expect(
+      maxBlockMs,
+      "longest event-loop block while closing 10,000 dead folders",
+    ).toBeLessThanOrEqual(50);
   });
 
   test("a note whose mtime and size are unchanged is not re-indexed", () => {
