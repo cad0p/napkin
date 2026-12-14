@@ -111,6 +111,12 @@ export interface LandOptions extends LandPaths {
 export interface CheckoutOutcome {
   state: "fast-forwarded" | "already-at-tip" | "skipped" | "behind";
   detail?: string;
+  /**
+   * Paths the checkout had already moved past the snapshot: their newer bytes
+   * were parked for the fast-forward and put back afterwards, so the checkout
+   * is at the tip and the session's bytes are still on disk (and dirty).
+   */
+  kept?: readonly string[];
 }
 
 export interface LandResult {
@@ -1341,6 +1347,60 @@ export function syncCheckout(
     write: boolean;
   }
   const syncs: Sync[] = [];
+  /**
+   * A path the checkout moved past the snapshot.
+   *
+   * The fast-forward needs the landed bytes in the worktree, but the bytes on
+   * disk are the session's and newer than the snapshot land read. They are
+   * parked here and written back after the fast-forward, so two things a
+   * refused ff got wrong are both true at the end: the checkout is at the tip,
+   * and the session's bytes are still on disk (dirty against the new HEAD).
+   * Before that, one live write was enough to strand the checkout a snapshot
+   * behind — and every later land stranded it again (on 2026-12-14 the vault
+   * checkout sat 131 commits behind, with 155 such files in it).
+   */
+  interface Parked {
+    absolute: string;
+    bytes: Buffer;
+    /** What this sync left in the path (null: removed), for the restore check. */
+    landed?: Buffer | null;
+  }
+  const parked = new Map<string, Parked>();
+  const parkFile = (path: string, absolute: string, bytes: Buffer): void => {
+    parked.set(path, { absolute, bytes });
+  };
+  /**
+   * Put the parked bytes back, but only where the path still holds exactly what
+   * this sync left there: a write that came after it is the session's and wins.
+   */
+  const restoreParked = (): void => {
+    for (const [, item] of parked) {
+      if (item.landed === undefined) continue;
+      let current: Buffer | undefined;
+      try {
+        current = fs.readFileSync(item.absolute);
+      } catch {
+        current = undefined;
+      }
+      const untouched =
+        item.landed === null
+          ? current === undefined
+          : current?.equals(item.landed) === true;
+      if (!untouched) continue;
+      const temp = `${item.absolute}.napkin-land-parked-${process.pid}`;
+      try {
+        fs.writeFileSync(temp, item.bytes);
+        fs.renameSync(temp, item.absolute);
+      } catch {
+        try {
+          fs.rmSync(temp, { force: true });
+        } catch {
+          // Best effort: the landed bytes stay in the path.
+        }
+      }
+    }
+    parked.clear();
+  };
   // One attribute batch for the carried paths (#139 NIT): a path with a
   // filter or a text/eol attribute is compared by its CLEAN blob id, never by
   // reading the smudged blob. A git-lfs asset can exceed the 64 MiB spawn
@@ -1391,15 +1451,15 @@ export function syncCheckout(
         syncs.push({ file, absolute, entry, write: false });
         continue;
       }
-      // A deleted or rewritten file after the snapshot is the session's, not
-      // ours: never resurrect it, never overwrite it.
-      if (disk === undefined || !disk.equals(file.source)) {
+      // A deleted file after the snapshot is the session's, not ours: never
+      // resurrect it. A rewritten one is parked and put back after the ff.
+      if (disk === undefined) {
         return {
           state: "behind",
-          detail:
-            file.path + " changed after the snapshot; the newer file was kept",
+          detail: `${file.path} was deleted after the snapshot; not resurrected`,
         };
       }
+      if (!disk.equals(file.source)) parkFile(file.path, absolute, disk);
       // The path's bytes changed in this land (a 3-way merge, or an op). The
       // worktree form is known without smudging the landed blob back: it is
       // the bytes this land wrote into the commit, and its clean id must be
@@ -1452,15 +1512,15 @@ export function syncCheckout(
       syncs.push({ file, absolute, entry, desired, write: false });
       continue;
     }
-    // A deleted or rewritten file after the snapshot is the session's, not
-    // ours: never resurrect it, never overwrite it.
-    if (disk === undefined || !disk.equals(file.source)) {
+    // A deleted file after the snapshot is the session's, not ours: never
+    // resurrect it. A rewritten one is parked and put back after the ff.
+    if (disk === undefined) {
       return {
         state: "behind",
-        detail:
-          file.path + " changed after the snapshot; the newer file was kept",
+        detail: `${file.path} was deleted after the snapshot; not resurrected`,
       };
     }
+    if (!disk.equals(file.source)) parkFile(file.path, absolute, disk);
     // The path may have become a symlink in the push window: a write would
     // follow it out of the checkout. lstat, and require the real parent to
     // stay inside the checkout.
@@ -1486,6 +1546,8 @@ export function syncCheckout(
       if (!sync.write) continue;
       if (sync.desired === undefined) {
         fs.rmSync(sync.absolute, { force: true });
+        const removed = parked.get(sync.file.path);
+        if (removed !== undefined) removed.landed = null;
         continue;
       }
       fs.mkdirSync(path.dirname(sync.absolute), { recursive: true });
@@ -1497,26 +1559,46 @@ export function syncCheckout(
       // Re-check immediately before the rename: a session write in the
       // window since the plan's read is never discarded (the remaining gap
       // is the read-to-rename syscall pair, which no portable CAS closes).
-      let still = false;
+      // It is parked, not refused: the landed bytes go in for the ff and the
+      // session's bytes come back after it.
+      const expected = parked.get(sync.file.path)?.bytes ?? sync.file.source;
+      let current: Buffer | undefined;
       try {
-        still = fs.readFileSync(sync.absolute).equals(sync.file.source);
+        current = fs.readFileSync(sync.absolute);
       } catch {
-        still = false;
+        current = undefined;
       }
-      if (!still) {
+      if (current === undefined) {
         fs.rmSync(temp, { force: true });
         return {
           state: "behind",
-          detail:
-            sync.file.path +
-            " changed after the snapshot; the newer file was kept",
+          detail: `${sync.file.path} was removed after the snapshot; not resurrected`,
         };
+      }
+      if (!current.equals(expected)) {
+        parkFile(sync.file.path, sync.absolute, current);
       }
       try {
         fs.renameSync(temp, sync.absolute);
       } catch (error) {
         fs.rmSync(temp, { force: true });
         throw error;
+      }
+    }
+    // What each parked path holds from here on: the bytes this sync left, which
+    // is the only state restoreParked() will overwrite.
+    for (const [parkedPath, item] of parked) {
+      const sync = syncs.find(
+        (candidate) => candidate.file.path === parkedPath,
+      );
+      if (sync?.write === true) {
+        item.landed = sync.desired ?? null;
+      } else {
+        try {
+          item.landed = fs.readFileSync(item.absolute);
+        } catch {
+          item.landed = null;
+        }
       }
     }
     // index == worktree == tip: the ff may then move those paths.
@@ -1548,7 +1630,9 @@ export function syncCheckout(
       }
     }
   } catch (error) {
-    // The push already landed: never throw the run away after the fact.
+    // The push already landed: never throw the run away after the fact, and
+    // never leave the parked bytes in the path.
+    restoreParked();
     return {
       state: "behind",
       detail: `the checkout could not be staged (${(error as Error).message}); run git merge --ff-only ${tip.slice(0, 12)} by hand`,
@@ -1559,7 +1643,13 @@ export function syncCheckout(
     const merge = git(["merge", "--ff-only", "--quiet", tip], {
       cwd: options.repoRoot,
     });
-    if (merge.status === 0) return { state: "fast-forwarded" };
+    if (merge.status === 0) {
+      const kept = [...parked.keys()];
+      restoreParked();
+      return kept.length === 0
+        ? { state: "fast-forwarded" }
+        : { state: "fast-forwarded", kept };
+    }
     stderr = merge.stderr.trim();
     if (!/index\.lock/i.test(stderr)) break;
     sleep(100);
@@ -1575,6 +1665,7 @@ export function syncCheckout(
       resetError = `; the staged paths could not be unstaged (${reset.stderr.trim() || "git reset failed"})`;
     }
   }
+  restoreParked();
   return {
     state: "behind",
     detail:
