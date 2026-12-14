@@ -656,7 +656,7 @@ describe("what commit (a) refuses", () => {
     expect(run(w.checkout, ["status", "--porcelain"]).stdout).toBe("");
   });
 
-  test("a newer edit inside the push window is not clobbered", () => {
+  test("a newer edit inside the push window is kept, and the checkout still reaches the tip", () => {
     const w = world();
     write(w.checkout, "notes/mine.md", "# Mine\nplanned bytes\n");
     writeOps(w, appendOps("notes/b.md", "- window"));
@@ -666,13 +666,21 @@ describe("what commit (a) refuses", () => {
       },
     });
     expect(result.status).toBe("landed");
-    expect(result.checkout.state).toBe("behind");
-    // the landed commit holds the planned bytes; the worktree keeps the
-    // newer edit (the ff could not run over it) and nobody was reverted
+    // The landed commit holds the planned bytes, the worktree keeps the newer
+    // edit — and the checkout no longer stops one snapshot short of the tip:
+    // the newer bytes are parked for the ff and put back after it (2026-12-14:
+    // every such refusal left the vault checkout another commit behind, 131 of
+    // them, with 155 files whose bytes only existed on disk).
+    expect(result.checkout.state).toBe("fast-forwarded");
+    expect(result.checkout.kept).toEqual(["notes/mine.md"]);
     expect(show(w.origin as string, "main", "notes/mine.md")).toContain(
       "planned bytes",
     );
     expect(read(w.checkout, "notes/mine.md")).toContain("newer bytes");
+    expect(branchHead(w.checkout)).toBe(branchHead(w.origin as string, "main"));
+    expect(run(w.checkout, ["status", "--porcelain"]).stdout).toContain(
+      "notes/mine.md",
+    );
   });
 });
 

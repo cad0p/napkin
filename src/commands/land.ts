@@ -320,7 +320,7 @@ function printIgnored(result: { ignoredResolutions?: string[] }): void {
 function printCarried(result: {
   carried: Array<{ path: string; content: Buffer }>;
   applied: Array<{ path: string; outcome: string }>;
-  checkout: { state: string; detail?: string };
+  checkout: { state: string; detail?: string; kept?: readonly string[] };
 }): void {
   if (result.carried.length > 0) {
     hint(`carried: ${result.carried.length} file(s)`);
@@ -337,6 +337,14 @@ function printCarried(result: {
     warn(
       `checkout: ${result.checkout.state}${result.checkout.detail ? ` (${result.checkout.detail})` : ""}`,
     );
+  }
+  if (result.checkout.kept !== undefined && result.checkout.kept.length > 0) {
+    // The checkout reached the tip and these paths still hold the bytes their
+    // session wrote after the snapshot: dirty on disk, never dropped.
+    hint(
+      `checkout: at the tip; ${result.checkout.kept.length} path(s) kept their newer bytes`,
+    );
+    for (const keptPath of result.checkout.kept) hint(`  ${keptPath}`);
   }
 }
 
