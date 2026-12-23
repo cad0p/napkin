@@ -51,7 +51,7 @@ describe("ignore config defaults", () => {
   });
 });
 
-describe("the search engine default (#163)", () => {
+describe("the search engine default (#164)", () => {
   const write = (raw: Record<string, unknown>) => {
     fs.writeFileSync(
       path.join(vault.vaultPath, "config.json"),
@@ -79,7 +79,7 @@ describe("the search engine default (#163)", () => {
     expect(loadConfig(vault.vaultPath).search.engine).toBe("fts");
   });
 
-  test("a pre-#163 file's persisted DEFAULT engine is not an opt-out", () => {
+  test("a pre-#164 file's persisted DEFAULT engine is not an opt-out", () => {
     // saveConfig has always written the merged config, so napkin init and
     // every config set since #142 put "engine": "scan" on disk. A file with
     // no version is one of those: the key is the old default, not a choice.

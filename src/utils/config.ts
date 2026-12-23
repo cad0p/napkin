@@ -156,21 +156,21 @@ export function loadConfig(napkinDir: string): NapkinConfig {
 }
 
 /**
- * The config schema version this release writes (#163).
+ * The config schema version this release writes (#164).
  *
  * It exists for ONE reason: `saveConfig` has always written the merged
  * config, so `napkin init` and every `napkin config set` since #142 put
  * `"engine": "scan"` on disk — the default, not a choice anybody made. A file
  * with no version is one of those, and its engine key must not be read as an
  * opt-out of the index: that would leave every vault ever initialised on the
- * engine #163 flips away from, and only a vault whose config.json was written
+ * engine #164 flips away from, and only a vault whose config.json was written
  * by hand (no key at all) would get the fix. A versioned file's "scan" IS a
  * choice, and stays one.
  */
 export const CONFIG_VERSION = 2;
 
 /**
- * Drop a pre-#163 file's persisted default engine, so the merge below gives it
+ * Drop a pre-#164 file's persisted default engine, so the merge below gives it
  * the current default. The schema version is dropped for every file: it
  * belongs to the file, not to the typed config a caller reads back. Returns
  * the raw value untouched in every other shape — a malformed config keeps
@@ -209,7 +209,7 @@ export function saveConfig(
   const configPath = path.join(napkinDir, "config.json");
   // The schema version rides alongside the typed config: it is how a later
   // release tells a value a person chose from one this file inherited from a
-  // default (#163), and it is why a written "scan" survives the next flip.
+  // default (#164), and it is why a written "scan" survives the next flip.
   const written = { ...config, version: CONFIG_VERSION };
   fs.writeFileSync(configPath, JSON.stringify(written, null, 2));
   const resolvedObsidian =
