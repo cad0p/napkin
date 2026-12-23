@@ -41,14 +41,19 @@ export interface NapkinConfig {
     contextLines: number;
     resultsPerPage: number;
     /**
-     * Which engine answers a search (#142, part of #96 step 2).
+     * Which engine answers a search (#142, part of #96; default flipped in
+     * step 3).
      *
-     * - "scan" (the default): the metadata store plus the per-query content
-     *   scan — today's results, today's latency;
-     * - "fts": the SQLite FTS5 index, which napkin builds in a child process
-     *   and keeps fresh incrementally. It needs FTS5 in the host's SQLite
-     *   (Node >= 22.16); a host without it keeps the scan engine and prints
-     *   one warning naming the floor.
+     * - "fts" (the default): the SQLite FTS5 index, which napkin builds in a
+     *   child process and keeps fresh incrementally. It reads the index
+     *   instead of every note, so a query costs milliseconds on a vault of
+     *   any size, and it ranks by bm25 over the notes that really contain the
+     *   words. It needs FTS5 in the host's SQLite (Node >= 22.16); a host
+     *   without it keeps the scan engine and prints one warning naming the
+     *   floor;
+     * - "scan": the metadata store plus the per-query content scan, the
+     *   engine every vault used before step 3. Kept one release as the
+     *   escape hatch; #143 removes it.
      */
     engine: "scan" | "fts";
     /**
@@ -95,9 +100,14 @@ export const DEFAULT_CONFIG: NapkinConfig = {
     limit: 30,
     contextLines: 5,
     resultsPerPage: DEFAULT_SEARCH_RESULTS_PER_PAGE,
-    // No default change (#142): FTS5 has no ranking or snippet work behind
-    // it yet, so a vault keeps the engine whose results it already trusts.
-    engine: "scan",
+    // The FTS5 index answers by default (#96 step 3). The scan engine read
+    // every note on every query — on the owner's vault (48,487 notes, 3.0 GB)
+    // a query spent 52% of its CPU in countTermHits and took 1.6–5.5 s — and
+    // ranked by a composite whose unnormalized backlink term put the vault's
+    // most-linked note first on 19 of 20 real queries, whatever they asked
+    // (#44). The same 20 queries through the index: a 27 ms median, and the
+    // note the query is about at the top.
+    engine: "fts",
     // Never skip the walk by default: the CLI and a plain SDK instance keep
     // the pre-#93 behaviour (a search always reflects disk).
     freshnessMs: 0,
@@ -119,12 +129,15 @@ export const DEFAULT_CONFIG: NapkinConfig = {
 };
 
 /**
- * Normalize the configured search engine (#142): only the exact string "fts"
- * selects the FTS5 index, so a typo or an older config keeps today's engine
- * instead of silently changing results.
+ * Normalize the configured search engine (#142): only the exact string
+ * "scan" selects the metadata store's per-query scan. Everything else — an
+ * absent key, a typo, a config written before #96 step 3 — is the FTS5 index,
+ * which is the engine that answers by default. A host without FTS5 falls back
+ * to the scan engine inside the search itself, with one warning, so the flip
+ * cannot leave an old Node with no search at all.
  */
 export function resolveSearchEngine(value: unknown): "scan" | "fts" {
-  return value === "fts" ? "fts" : "scan";
+  return value === "scan" ? "scan" : "fts";
 }
 
 /**
@@ -136,10 +149,52 @@ export function loadConfig(napkinDir: string): NapkinConfig {
   if (!fs.existsSync(configPath)) return { ...DEFAULT_CONFIG };
   try {
     const raw = JSON.parse(fs.readFileSync(configPath, "utf-8"));
-    return deepMerge(DEFAULT_CONFIG, raw);
+    return deepMerge(DEFAULT_CONFIG, withoutLegacyEngineDefault(raw));
   } catch {
     return { ...DEFAULT_CONFIG };
   }
+}
+
+/**
+ * The config schema version this release writes (#164).
+ *
+ * It exists for ONE reason: `saveConfig` has always written the merged
+ * config, so `napkin init` and every `napkin config set` since #142 put
+ * `"engine": "scan"` on disk — the default, not a choice anybody made. A file
+ * with no version is one of those, and its engine key must not be read as an
+ * opt-out of the index: that would leave every vault ever initialised on the
+ * engine #164 flips away from, and only a vault whose config.json was written
+ * by hand (no key at all) would get the fix. A versioned file's "scan" IS a
+ * choice, and stays one.
+ */
+export const CONFIG_VERSION = 2;
+
+/**
+ * Drop a pre-#164 file's persisted default engine, so the merge below gives it
+ * the current default. The schema version is dropped for every file: it
+ * belongs to the file, not to the typed config a caller reads back. Returns
+ * the raw value untouched in every other shape — a malformed config keeps
+ * going through the merge exactly as before.
+ */
+function withoutLegacyEngineDefault(raw: unknown): Record<string, any> {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return raw as Record<string, any>;
+  }
+  const { version, ...config } = raw as Record<string, any>;
+  if (typeof version === "number" && version >= CONFIG_VERSION) {
+    return config;
+  }
+  const search = config.search;
+  if (
+    search === null ||
+    typeof search !== "object" ||
+    Array.isArray(search) ||
+    search.engine !== "scan"
+  ) {
+    return config;
+  }
+  const { engine: _legacyDefault, ...rest } = search;
+  return { ...config, search: rest };
 }
 
 /**
@@ -152,7 +207,11 @@ export function saveConfig(
   obsidianDir?: string,
 ): void {
   const configPath = path.join(napkinDir, "config.json");
-  fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
+  // The schema version rides alongside the typed config: it is how a later
+  // release tells a value a person chose from one this file inherited from a
+  // default (#164), and it is why a written "scan" survives the next flip.
+  const written = { ...config, version: CONFIG_VERSION };
+  fs.writeFileSync(configPath, JSON.stringify(written, null, 2));
   const resolvedObsidian =
     obsidianDir ||
     (config.vault?.obsidian

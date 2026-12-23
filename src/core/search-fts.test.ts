@@ -256,7 +256,22 @@ describe("the FTS5 engine (#142)", () => {
     );
   });
 
-  test("the default engine never builds FTS5 columns", () => {
+  test("a config with no engine key searches the FTS5 index", () => {
+    // The flip (#96 step 3). A vault written before it has a config.json with
+    // no `engine` key — every vault on disk today — and that shape now
+    // answers from the index instead of reading every note per query.
+    const v = createTempVault(NOTES, { engine: "default" });
+    vaults.push(v);
+    const results = searchVault(v.vaultPath, v.vaultPath, "documented");
+    expect(results.map((r) => r.file)).toContain("notes/camel.md");
+    const state = inspect(v);
+    expect(state.tokenizer).toBe(FTS_TOKENIZER);
+    expect(state.ftsRows).toBe(state.fileCount);
+  });
+
+  test("a vault that asks for scan keeps the scan engine", () => {
+    // "scan" is the escape hatch after the flip, not the default: it still
+    // answers, and it still builds no FTS5 columns.
     const v = vault();
     const results = searchVault(v.vaultPath, v.vaultPath, "documented");
     expect(results.length).toBeGreaterThan(0);
@@ -266,6 +281,22 @@ describe("the FTS5 engine (#142)", () => {
     // The FTS table exists (the schema is always v3 on an FTS5 host) but is
     // never claimed.
     expect(state.fileCount).toBe(3);
+  });
+
+  test("the async search (a long-lived host) defaults to the index too", async () => {
+    // pi-napkin's kb_search calls searchPaginatedAsync, so the flip has to
+    // reach the async engine's own branch, not only the sync one above.
+    const v = createTempVault(NOTES, { engine: "default" });
+    vaults.push(v);
+    const results = await searchVaultAsync(
+      v.vaultPath,
+      v.vaultPath,
+      "documented",
+    );
+    expect(results.map((r) => r.file)).toContain("notes/camel.md");
+    const state = inspect(v);
+    expect(state.tokenizer).toBe(FTS_TOKENIZER);
+    expect(state.ftsRows).toBe(state.fileCount);
   });
 
   test("porter matching finds a word the scan engine cannot", () => {

@@ -10,6 +10,12 @@ import {
 } from "./overview-store.js";
 import { NAPKIN_MARKER } from "./vault.js";
 
+/** A search config with no `engine` key: what a vault written earlier has. */
+function withoutEngineKey(search: typeof DEFAULT_CONFIG.search) {
+  const { engine: _unused, ...rest } = search;
+  return rest as typeof DEFAULT_CONFIG.search;
+}
+
 /**
  * Create a temporary vault for testing.
  * Embedded layout with an EXPLICIT root: .napkin/ is the vault root (content
@@ -19,8 +25,18 @@ import { NAPKIN_MARKER } from "./vault.js";
  *   - path: parent dir (pass to --vault for commands, findVault walks up from here)
  *   - vaultPath: the .napkin/ dir (pass directly to utility functions like listFiles)
  *   - cleanup: removes everything
+ *
+ * The search engine is written into the config, "scan" unless asked for:
+ * the scan engine became opt-in in #96 step 3, so a case that searches a
+ * vault it never configured is pinned to the engine it was written for
+ * (basename bm25, content semantics, the freshness walk, backlink ranking).
+ * Pass `engine: "default"` for the config-less shape a person's vault has —
+ * no engine key at all — which is the only shape that exercises the flip.
  */
-export function createTempVault(files?: Record<string, string>): {
+export function createTempVault(
+  files?: Record<string, string>,
+  opts?: { engine?: "scan" | "fts" | "default" },
+): {
   path: string;
   vaultPath: string;
   cleanup: () => void;
@@ -32,12 +48,17 @@ export function createTempVault(files?: Record<string, string>): {
   fs.mkdirSync(napkinDir, { recursive: true });
 
   // Write config.json which also syncs .obsidian/
+  const engine = opts?.engine ?? "scan";
   const testConfig = {
     ...DEFAULT_CONFIG,
     daily: {
       ...DEFAULT_CONFIG.daily,
       folder: "Inbox/Daily",
     },
+    search:
+      engine === "default"
+        ? withoutEngineKey(DEFAULT_CONFIG.search)
+        : { ...DEFAULT_CONFIG.search, engine },
     vault: { root: "." },
   };
   saveConfig(napkinDir, testConfig);
