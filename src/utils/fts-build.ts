@@ -661,6 +661,19 @@ const MAX_CHILD_OUTPUT = 8 * 1024;
  * semi-space flag and reported 252 MB instead of 195 MB, #142).
  */
 export function buildChildArgv(opts: SpawnBuildOptions): string[] {
+  return childArgv(opts, []);
+}
+
+/** The node arguments of the refresh child (the builder, in refresh mode). */
+export function refreshChildArgv(opts: SpawnBuildOptions): string[] {
+  return childArgv(opts, ["--refresh"]);
+}
+
+/** The node arguments every index child shares. */
+function childArgv(
+  opts: SpawnBuildOptions,
+  extra: readonly string[],
+): string[] {
   const { file, loader } = resolveBuildEntry();
   return [
     "--max-old-space-size=" + (opts.maxOldSpaceMb ?? BUILD_MAX_OLD_SPACE_MB),
@@ -670,12 +683,40 @@ export function buildChildArgv(opts: SpawnBuildOptions): string[] {
     "--max-semi-space-size=16",
     ...loader,
     file,
+    ...extra,
     "--config",
     opts.configPath,
     "--vault",
     opts.vaultPath,
     ...(opts.chunk === undefined ? [] : ["--chunk", String(opts.chunk)]),
   ];
+}
+
+/**
+ * Spawn ONE background index refresh and return without waiting (#188).
+ *
+ * The child walks the vault, diffs it against the published generation and
+ * applies the result, under the builder's own lock. It is detached and
+ * unref'd on purpose: the host that asked for it gets nothing back, so a
+ * one-shot process (`pi -p`, a script) may exit with the refresh still
+ * running, and a search never waits for maintenance work. Costs one node
+ * start (~40 ms) per host, not per search — the caller schedules at most one
+ * per freshness window.
+ */
+export function spawnIndexRefreshDetached(opts: SpawnBuildOptions): boolean {
+  try {
+    const child = spawn(process.execPath, refreshChildArgv(opts), {
+      stdio: "ignore",
+      detached: true,
+    });
+    child.on("error", () => {
+      // A failed refresh is retried by the next host that asks for one.
+    });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

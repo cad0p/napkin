@@ -10,4 +10,15 @@
 
 import { runBuildFromArgv } from "./fts-build.js";
 
-process.exitCode = runBuildFromArgv(process.argv.slice(2));
+// One entry, two jobs (#188): a build publishes a new generation, a refresh
+// walks the vault and applies the diff to the published one — the walk a
+// search used to do on the caller's path, moved off it. The refresh module is
+// imported dynamically on purpose: a build keeps the light graph this entry
+// was created for (builder + store, no search engine).
+const argv = process.argv.slice(2);
+if (argv.includes("--refresh")) {
+  const { runRefreshFromArgv } = await import("./index-refresh.js");
+  process.exitCode = await runRefreshFromArgv(argv);
+} else {
+  process.exitCode = runBuildFromArgv(argv);
+}

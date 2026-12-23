@@ -109,6 +109,29 @@ export interface SearchOptions {
    * search. Overrides `search.freshnessMs` from the vault config.
    */
   freshnessMs?: number;
+  /**
+   * Answer the FIRST search of a process from the published generation and
+   * walk the vault in a background child afterwards (#188).
+   *
+   * Without it, the first search of a process has no freshness state yet, so
+   * the whole-vault stat walk runs before the query answers: measured 5.4 s at
+   * load 13 and 14.1 s at load 32 on the owner's 48,844-note vault, against a
+   * 1.0-1.4 s FTS query — the walk is 80% of a first search and its file I/O
+   * floor alone exceeds any interactive budget. With it, that answer comes
+   * from the generation on disk (a complete index of the same vault) and the
+   * walk runs in a detached child, applying its diff for every later search of
+   * every process.
+   *
+   * The cost is bounded staleness: a note changed by ANOTHER process since the
+   * last completed walk is missing from the first search of a session, and
+   * appears from the next one after the child lands. Notes written through
+   * napkin in this process are still seen immediately (read-your-writes).
+   *
+   * For a long-lived host that cannot afford a multi-second pause on the call
+   * a user is waiting for — the async search path only; the sync path (the
+   * CLI) always validates before answering.
+   */
+  backgroundRefresh?: boolean;
 }
 
 export interface PaginatedSearchResults {

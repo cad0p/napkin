@@ -102,6 +102,7 @@ import {
   noteBuildFailure,
   spawnFtsBuild,
   spawnFtsBuildDetached,
+  spawnIndexRefreshDetached,
 } from "../utils/fts-build.js";
 import { hasFts5, readBuildLock, warnOnce } from "../utils/fts-index.js";
 import { type Ignorer, loadIgnorer } from "../utils/ignore.js";
@@ -625,6 +626,128 @@ async function refreshStoreAsync(
 }
 
 /**
+ * Refresh the published generation WITHOUT putting the whole-vault walk on
+ * this search's path (#188).
+ *
+ * `refreshStoreAsync` above validates before answering, so the first search of
+ * a process — the one with no freshness state, and therefore a closed window —
+ * pays the walk. Measured on the owner vault (48,844 notes, one fresh `pi`
+ * session per run): walk 5.4 s of a 6.8 s first search at load 13, 14.1 s of a
+ * 17.2 s first search at load 32, while the FTS query was 1.0–1.4 s and the
+ * store open 0.1–0.2 s. A bare `statSync` of the same notes took 14.6 s in the
+ * second run, so the file I/O floor alone is over any interactive budget; the
+ * walk cannot be optimised into a sub-second first answer.
+ *
+ * So the first answer comes from the generation on disk — a complete index of
+ * the same vault, published by the builder — and the walk runs in a detached
+ * child right after it (`spawnIndexRefreshDetached`), applying its diff to
+ * that generation. Nothing is skipped:
+ *
+ *  - a note THIS process wrote is still readable by its own next search, from
+ *    the dirty-path diff below, which is a handful of stats;
+ *  - the walk still happens, once per freshness window per host, and its
+ *    difference lands in the published generation for every later search of
+ *    every process — the same rows a walk before the query would have found;
+ *  - a cold store is untouched: with no generation to answer from, the walk IS
+ *    the build and it still runs here (see the `!isReady` branch of
+ *    `refreshStoreAsync`).
+ *
+ * The cost is bounded staleness: the first search of a session answers with the
+ * generation as of the last completed walk instead of blocking up to 15 s to
+ * prove it current.
+ *
+ * The spawn is throttled PER VAULT, not by the freshness window (#169 review):
+ * recording a walk here would be a lie — no walk has happened — and
+ * `recordSearchWalk` is process-global, so a window opened at spawn time would
+ * also make the SYNC path, the CLI, whose contract is validating before
+ * answering, skip the walk it owes. The throttle lives in
+ * {@link refreshSpawnDue} instead: one child per vault per
+ * `max(freshnessMs, REFRESH_SPAWN_FLOOR_MS)`, which also keeps a host that
+ * passes `freshnessMs: 0` from spawning a process per search.
+ */
+async function refreshStoreDeferredAsync(
+  store: QueryableIndexStore,
+  contentPath: string,
+  configPath: string,
+  ignorer: Ignorer,
+  ignoreFp: string,
+  freshnessMs: number,
+): Promise<void> {
+  const memKey = memoryCacheKey(contentPath, ignoreFp);
+  const pending = takeSearchFreshness(contentPath);
+
+  if (!store.isReady(ignoreFp)) {
+    // No generation to answer from: the walk is the build, and it stays.
+    await refreshStoreAsync(
+      store,
+      contentPath,
+      configPath,
+      ignorer,
+      ignoreFp,
+      freshnessMs,
+    );
+    return;
+  }
+
+  // Read-your-writes first: cheap, and it is the only kind of change this
+  // session can know about without walking.
+  if (pending.dirty.length > 0) {
+    await applyDiffOrRebuildAsync(
+      store,
+      contentPath,
+      configPath,
+      ignoreFp,
+      await diffFromDirtyPathsAsync(
+        contentPath,
+        (file) => store.hasFile(file),
+        pending.dirty,
+        ignorer,
+      ),
+    );
+  }
+
+  if (
+    !pending.forceWalk &&
+    isFreshnessWindowOpen(contentPath, memKey, freshnessMs)
+  ) {
+    return;
+  }
+
+  // Spawned, not awaited: the child holds the builder's lock, so a second host
+  // asking at the same moment spawns a child that exits at once instead of
+  // walking twice.
+  if (!refreshSpawnDue(contentPath, freshnessMs)) return;
+  if (spawnIndexRefreshDetached({ configPath, vaultPath: contentPath })) {
+    lastRefreshSpawnAt.set(contentPath, Date.now());
+  }
+}
+
+/**
+ * Minimum spacing between two background refreshes of one vault (#188).
+ *
+ * A host that passes `freshnessMs: 0` — "validate on every search", which the
+ * async path now answers from the generation — would otherwise spawn a child
+ * per search: the freshness window never opens, so nothing else throttles it.
+ * 30 s is far below the interval at which a knowledge vault changes usefully
+ * and far above any search rate.
+ */
+const REFRESH_SPAWN_FLOOR_MS = 30_000;
+
+/** When this process last spawned a background refresh, per vault. */
+const lastRefreshSpawnAt = new Map<string, number>();
+
+/** One spawn per vault per `max(freshnessMs, REFRESH_SPAWN_FLOOR_MS)`. */
+function refreshSpawnDue(
+  contentPath: string,
+  freshnessMs: number,
+  now: number = Date.now(),
+): boolean {
+  const last = lastRefreshSpawnAt.get(contentPath);
+  if (last === undefined) return true;
+  return now - last >= Math.max(freshnessMs, REFRESH_SPAWN_FLOOR_MS);
+}
+
+/**
  * The freshness walk on the async path, one directory at a time (#148).
  *
  * Same answer as the sync `walkStoreDiff`, a different way there. The first
@@ -877,6 +1000,7 @@ async function ensureFtsReadyAsync(
   ignorer: Ignorer,
   ignoreFp: string,
   freshnessMs: number,
+  backgroundRefresh: boolean,
 ): Promise<boolean> {
   const ready = () => store.isReady(ignoreFp) && store.ftsPopulated();
   const deadline = Date.now() + COLD_BUILD_WAIT_MS;
@@ -905,14 +1029,28 @@ async function ensureFtsReadyAsync(
     }
   }
   if (!ready()) return false;
-  await refreshStoreAsync(
-    store,
-    contentPath,
-    configPath,
-    ignorer,
-    ignoreFp,
-    freshnessMs,
-  );
+  // #188: with `backgroundRefresh`, the walk goes to a child AFTER this search
+  // answers and the answer comes from the generation; otherwise the walk runs
+  // here, before the query, exactly as it always has.
+  if (backgroundRefresh) {
+    await refreshStoreDeferredAsync(
+      store,
+      contentPath,
+      configPath,
+      ignorer,
+      ignoreFp,
+      freshnessMs,
+    );
+  } else {
+    await refreshStoreAsync(
+      store,
+      contentPath,
+      configPath,
+      ignorer,
+      ignoreFp,
+      freshnessMs,
+    );
+  }
   return store.ftsPopulated();
 }
 
@@ -936,6 +1074,9 @@ async function searchViaFtsAsync(
   query: string,
   opts: SearchOptions | undefined,
 ): Promise<SearchResult[] | null> {
+  // #188: a long-lived host answers its first search from the published
+  // generation and walks in a child; a strict host (the CLI, a test) still
+  // validates before answering.
   const ready = await withVaultRefreshLock(contentPath, () =>
     ensureFtsReadyAsync(
       store,
@@ -944,6 +1085,7 @@ async function searchViaFtsAsync(
       ignorer,
       ignoreFp,
       freshnessMs,
+      opts?.backgroundRefresh === true,
     ),
   );
   if (!ready) return null;
