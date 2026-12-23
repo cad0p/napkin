@@ -25,7 +25,19 @@ export type { WordCount } from "./core/wordcount.js";
 export type { NapkinOptions } from "./sdk.js";
 export { Napkin } from "./sdk.js";
 export type { VaultTemplate } from "./templates/types.js";
+export {
+  type ParsedFrontmatter,
+  parseFrontmatter,
+} from "./utils/frontmatter.js";
 export type { Heading } from "./utils/markdown.js";
+export {
+  assertValidNote,
+  formatIssue,
+  type NoteIssue,
+  type NoteValidation,
+  referencesOf,
+  validateNote,
+} from "./utils/note-validate.js";
 export type { VaultInfo } from "./utils/vault.js";
 export {
   findAncestorConfigDir,

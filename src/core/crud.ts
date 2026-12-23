@@ -5,6 +5,7 @@ import { listFiles, resolveFile } from "../utils/files.js";
 import { parseFrontmatter } from "../utils/frontmatter.js";
 import { type Ignorer, loadIgnorer } from "../utils/ignore.js";
 import { extractSection } from "../utils/markdown.js";
+import { assertValidNote } from "../utils/note-validate.js";
 import { markSearchPathsDirty } from "../utils/search-freshness.js";
 import type { VaultInfo } from "../utils/vault.js";
 
@@ -190,6 +191,8 @@ export function createFile(v: VaultInfo, opts: CreateOptions): CreateResult {
     }
   }
 
+  assertValidNote(targetPath, content);
+
   fs.mkdirSync(path.dirname(fullPath), { recursive: true });
   fs.writeFileSync(fullPath, content);
   markSearchPathsDirty(v.contentPath, targetPath);
@@ -212,6 +215,7 @@ export function appendFile(
   const fullPath = path.join(vaultPath, resolved.path);
   const existing = fs.readFileSync(fullPath, "utf-8");
   const separator = inline ? "" : "\n";
+  assertValidNote(resolved.path, existing + separator + content);
   fs.writeFileSync(fullPath, existing + separator + content);
   markSearchPathsDirty(vaultPath, resolved.path);
 
