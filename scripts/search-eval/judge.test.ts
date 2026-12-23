@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -359,24 +359,21 @@ describe("CLI judge mode end-to-end", () => {
   const cli = path.join(repoRoot, "scripts/search-eval/cli.ts");
 
   function run(args: string[]): { status: number; output: string } {
-    try {
-      const output = execFileSync(
-        process.execPath,
-        ["--import", "tsx", cli, ...args],
-        { cwd: repoRoot, encoding: "utf-8", stdio: "pipe" },
-      );
-      return { status: 0, output };
-    } catch (error) {
-      const failure = error as {
-        status?: number;
-        stdout?: string;
-        stderr?: string;
-      };
-      return {
-        status: failure.status ?? -1,
-        output: `${failure.stdout ?? ""}${failure.stderr ?? ""}`,
-      };
-    }
+    // Both streams, on every exit code (#164): the CLI announces the live
+    // candidate and the judge it is about to run on STDERR, then writes the
+    // report on stdout, and whether it ends 0 or 1 is the verdict's answer —
+    // so a case that asserts on an announcement must not see only one stream
+    // for one of the two outcomes. execFileSync could not: it hands back
+    // stderr only when the process fails.
+    const result = spawnSync(
+      process.execPath,
+      ["--import", "tsx", cli, ...args],
+      { cwd: repoRoot, encoding: "utf-8" },
+    );
+    return {
+      status: result.status ?? -1,
+      output: `${result.stdout ?? ""}${result.stderr ?? ""}`,
+    };
   }
 
   test(

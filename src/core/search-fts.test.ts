@@ -283,15 +283,20 @@ describe("the FTS5 engine (#142)", () => {
     expect(state.fileCount).toBe(3);
   });
 
-  test('resolveSearchEngine reads anything but "scan" as the index', () => {
-    // A typo, a missing key and an unknown value all mean the index, and only
-    // the exact word "scan" selects the per-query scan. A host without FTS5
-    // still falls back inside the search, with one warning.
-    expect(resolveSearchEngine(undefined)).toBe("fts");
-    expect(resolveSearchEngine("")).toBe("fts");
-    expect(resolveSearchEngine("scna")).toBe("fts");
-    expect(resolveSearchEngine("fts")).toBe("fts");
-    expect(resolveSearchEngine("scan")).toBe("scan");
+  test("the async search (a long-lived host) defaults to the index too", async () => {
+    // pi-napkin's kb_search calls searchPaginatedAsync, so the flip has to
+    // reach the async engine's own branch, not only the sync one above.
+    const v = createTempVault(NOTES, { engine: "default" });
+    vaults.push(v);
+    const results = await searchVaultAsync(
+      v.vaultPath,
+      v.vaultPath,
+      "documented",
+    );
+    expect(results.map((r) => r.file)).toContain("notes/camel.md");
+    const state = inspect(v);
+    expect(state.tokenizer).toBe(FTS_TOKENIZER);
+    expect(state.ftsRows).toBe(state.fileCount);
   });
 
   test("porter matching finds a word the scan engine cannot", () => {
