@@ -22,6 +22,11 @@
       "import": "./dist/utils/vault.js",
       "default": "./dist/utils/vault.js"
     },
+    "./validate": {
+      "types": "./dist/validate-entry.d.ts",
+      "import": "./dist/validate-entry.js",
+      "default": "./dist/validate-entry.js"
+    },
     "./overview": {
       "types": "./dist/overview-entry.d.ts",
       "import": "./dist/overview-entry.js",

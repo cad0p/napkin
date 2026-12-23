@@ -16,6 +16,7 @@ import {
   canvasRead,
   canvasRemoveNode,
 } from "./commands/canvas.js";
+import { check } from "./commands/check.js";
 import { configGet, configSet, configShow } from "./commands/config.js";
 import {
   append,
@@ -277,6 +278,16 @@ program
   .action(async (fileRef, opts, cmd) => {
     const root = { ...cmd.optsWithGlobals(), ...opts };
     await read(fileRef, root);
+  });
+
+program
+  .command("check <files...>")
+  .description(
+    "Validate a note's frontmatter (YAML, tags for Obsidian and SilverBullet, references)",
+  )
+  .action(async (files: string[], _opts, cmd) => {
+    const root = { ...cmd.optsWithGlobals(), ..._opts };
+    await check(files, root);
   });
 
 program
