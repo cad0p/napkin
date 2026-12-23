@@ -12,17 +12,33 @@ pnpm add -g @cad0p/napkin
 npm install -g @cad0p/napkin
 ```
 
-Requires Node.js 22.13 or later.
+Requires Node.js 22.16 or later.
 
-Search indexes filenames with [MiniSearch](https://github.com/lucaong/minisearch)
-(BM25) and scans note contents from disk for substring matches, ranking by a
-composite of basename BM25, content term frequency, backlink count, and
-recency. The index is cached with incremental invalidation
-(`.napkin/search-cache.json`) and holds metadata only — note text is read
-per query and never retained, so a large vault does not pin its contents in
-every process; repeat searches stay fast. The cache is a full snapshot,
-re-written atomically (temp file + rename) after a change is detected — at
-most once every 30 s per process.
+**22.16 is a hard floor for the search index** (the FTS5 engine, the
+default): Node 22.13–22.15 ship SQLite builds without the FTS5 module. Those
+versions, and a host that reports no FTS5, keep the scan engine described
+below with one warning per process — napkin still works, it is only slower.
+npm prints `EBADENGINE` on them, and `engine-strict` refuses the install.
+
+A search queries an SQLite FTS5 index (`.napkin/cache/search-v3/`) that
+napkin builds once and keeps fresh incrementally — the default since #96
+step 3. A query reads the index instead of every note, so on a 48,487-note
+vault it took a **median 40 ms** (an unedited vault, inside the freshness
+window) instead of 1,986 ms, and it is ranked by the notes that really contain
+the words. Outside the window the freshness walk still stats the vault
+(0.4 s on 28.7k notes, ~2 s at 48.5k under load), which is why a long-lived
+host passes `searchFreshnessMs`.
+
+On a host without FTS5 napkin falls back to the scan engine: an index of
+filenames with [MiniSearch](https://github.com/lucaong/minisearch) (BM25) plus
+a per-query substring scan of every note, ranked by a composite of basename
+BM25, content term frequency, an unnormalized backlink count, and recency
+(`search.engine: "scan"` selects it outright). That index is cached with
+incremental invalidation (`.napkin/search-cache.json`) and holds metadata
+only — note text is read per query and never retained, so a large vault does
+not pin its contents in every process; repeat searches stay fast. The cache is
+a full snapshot, re-written atomically (temp file + rename) after a change is
+detected — at most once every 30 s per process.
 
 The package ships a compiled `dist/` (JS + `.d.ts` + source maps) built by the
 `prepare` script — no jiti runtime; the CLI and the SDK both run on plain Node.
@@ -109,6 +125,27 @@ immediately, other processes' writes appear after at most the window:
 const n = new Napkin("/path/to/project", { searchFreshnessMs: 5000 });
 n.search("auth", { freshnessMs: 0 }); // per-call override: walk now
 ```
+
+A host that shares its event loop with something else (a TUI, a socket, a
+model turn) should call the async search instead. Same query, same results,
+same options and freshness semantics — but the vault walk and every note read
+use `fs.promises` with bounded concurrency, and the CPU work (term counting,
+link extraction, snippets) is sliced with a yield between slices, so timers
+and I/O keep running while the search is in flight:
+
+```typescript
+const results = await n.searchAsync("authentication", { limit: 20 });
+const page = await n.searchPaginatedAsync("authentication", { page: 2 });
+```
+
+What stays synchronous: the index store's SQLite calls (`node:sqlite` has no
+async driver). Reads are short indexed queries, a normal search writes
+nothing, and the one long synchronous step is a cold build's write
+transaction, which is atomic by design. On a vault where the SQLite store
+cannot be used (read-only or network cache dir), the whole-vault in-memory
+fallback resolves synchronously; only its content scan is async there. The
+async and sync methods may be mixed freely in one process — they share the
+index store and the freshness window.
 
 Scaffold with a template (the only API that creates a vault):
 
@@ -258,6 +295,23 @@ napkin search "meeting"               # Ranked search with snippets
 napkin search "TODO" --no-snippets    # Files only
 echo "piped content" | napkin append "Note"  # Stdin support
 ```
+
+### Landing - `napkin land`
+
+The deterministic integration step of a distill run: it autocommits the main checkout into commit (a), replays a run's note ops onto a fresh `origin` tip into commit (b), pushes with a plain push as the compare-and-swap, and fast-forwards the checkout. Never force-pushes, never rewrites a path it did not change, never commits a stale copy.
+
+```bash
+napkin land --ops <file> --run <id> --scratch <dir>  # Land a run's ops (prints "landed <sha>")
+napkin land --status                                # Base, files commit (a) would carry, previous run
+napkin land --continue --run <id>                   # Resume after a conflict (use the printed command)
+napkin land --explain conflicts                     # Also: --help <topic>
+```
+
+A conflict writes the sides to `<scratch>/land/conflicts/` and the authoritative state to `<git-common-dir>/napkin-land/<run>-<hash>/state.json` (outside the child-writable scratch), prints the sides and the exact next command, and exits 13. The printed `--continue` carries `--run`, which names the private state. A side a filter could not produce is written as `<path>.<side>.unavailable`, never as an empty file that reads like the real side.
+
+A path under a `filter` or a `text`/`eol` attribute is stored and read through git's own conversion, as `git add` and a checkout would: a carried file enters history as its clean form (a git-lfs pointer), the git-side reads that a merge or an op replays come back smudged, and attributes are taken from the tree being read (git 2.41+) rather than the checkout's stale ones. Below git 2.41 land reads the checkout's attributes and refuses, as a `LandError` with the fast-forward remedy in both land and `--status`, only a base whose `.gitattributes` differ. An attribute that names a filter driver this machine never configured (`git lfs install` not run) is refused the same way, never stored as raw bytes: git silently ignores an undefined driver. A path a filter cannot produce — a missing git-lfs object, a filter program that is not installed — is refused as a `filter-failed` conflict instead of pushing raw bytes or writing pointer text over a note, and land never commits the raw fallback git uses when a filter with `required` unset fails. Landing a filtered path needs git 2.11 or newer (`cat-file --filters`); below that, unfiltered paths still land byte for byte and a filtered one is refused with the version named. Attribute reads are batched per tree: a land takes at most five `check-attr` calls (the plan's worktree, HEAD and base, commit (b)'s tree, and the sync's tip), and the round-2 review's 35k-note LFS vault measured two to three per land, constant in the vault's size.
+
+A successful land keeps no state for its run: the directory is removed with the run, a re-run of the same ops is reported already-present instead of doubling a line, and `--status` reads the previous boundary from the commit trailers. Only a blocked run has state, and it is kept for 14 days after its last attempt (longer than the 7 days pi-napkin keeps a conflicted scratch) before the next land reclaims it, best-effort.
 
 ### Files & Folders - `napkin file`
 
@@ -453,7 +507,16 @@ pnpm eval:search --vault /path/to/vault --compare /data/eval/baseline.json \
   recall@10, top-10 Jaccard, rank-biased overlap (p=0.9) and Kendall tau on
   the shared files, aggregated as mean/median/p10, plus the worst 20 queries
   with the baseline files missing from the candidate top-10.
-- Both modes report latency (cold first query, p50, p95) and peak RSS.
+- Both modes report latency (cold first query, p50, p95), the longest
+  event-loop block the run imposed (`perf_hooks.monitorEventLoopDelay` max)
+  and peak RSS.
+- `--async` runs the queries through `Napkin.searchAsync` instead (#102).
+  Identity mode then gates the async path against a sync baseline; the
+  latency line reports both runs' wall time and longest event-loop block, so
+  "same results, different blocking" is one command:
+  `pnpm eval:search --vault V --compare baseline.json --async`.
+  `scripts/search-async-bench.mjs` does the same measurement without a
+  baseline (per query: wall time and longest block).
 - Search goes through `Napkin.search`, so the harness measures what SDK and
   CLI users get; snippets are disabled because they do not affect ranking.
 - Record and compare must see the same vault. Each baseline stores a
@@ -500,6 +563,24 @@ pnpm eval:search --vault /path/to/vault --compare /data/eval/baseline.json \
   go to whatever model `--judge-model` names. Run judge mode locally on
   private vaults only — never in CI. CI exercises it with a fake judge
   command on the synthetic fixture vault.
+- **signal modes** (#141) measure the engine itself rather than compare two
+  runs. `--clicks <sessions-dir>` mines pi session logs for `kb_search` calls
+  followed by a `kb_read` of a note (native calls and calls nested in
+  `codemode`), re-runs the clicked queries and reports MRR@30, R@10 and R@30;
+  `--share` reports the largest single-file share of top-10 lists over
+  `--queries`; `--rss N` runs N sequential searches in one process and
+  samples RSS, anonymous (`RssAnon`), heapUsed and external after each one and
+  after a forced GC (the CLI re-executes itself with `--expose-gc`, and
+  reuses the on-disk index because a probe measures steady state). Each mode
+  writes its machine-readable report with `--json`, and
+  `scripts/search-eval/README.md` records today's numbers with the commands
+  that produce them.
+- `--beir <dataset-dir> --beir-vault <dir>` converts a downloaded BEIR
+  dataset to a vault and scores nDCG@10, R@100, MRR@10 and empty results with
+  trec_eval conventions. It needs the dataset on disk, so
+  `.github/workflows/search-eval-beir.yml` runs it on `workflow_dispatch`
+  only, while `ci.yml` runs the three signal modes on the fixture vault with
+  no network.
 - CI runs the harness tests on a synthetic fixture vault in
   `scripts/fixtures/search-eval`; real query sets and real vaults stay
   outside the repo, and judge tests always inject a fake judge command — no

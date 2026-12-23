@@ -7,7 +7,12 @@ import {
   forceJsonIndexStoreForTests,
 } from "./index-store.js";
 import { JsonStore } from "./json-store.js";
-import { loadSqlite, prefixUpperBound, SqliteStore } from "./sqlite-store.js";
+import {
+  loadSqlite,
+  prefixUpperBound,
+  SqliteStore,
+  searchStoreDbPath,
+} from "./sqlite-store.js";
 import { createTempVault } from "./test-helpers.js";
 
 /**
@@ -16,7 +21,12 @@ import { createTempVault } from "./test-helpers.js";
  * schema-version skew, and a mid-diff write failure.
  */
 
-const DB_REL = path.join("cache", "index-v2.db");
+/** The published generation's database (v3: cache/search-v3/<gen>.db). */
+function dbPathOf(vaultPath: string): string {
+  const db = searchStoreDbPath(vaultPath);
+  if (db === null) throw new Error("no published search-store generation");
+  return db;
+}
 
 const vaults: { cleanup: () => void }[] = [];
 const stores: SqliteStore[] = [];
@@ -86,11 +96,86 @@ function snapshot(ignoreFingerprint = "fp") {
   };
 }
 
+describe("per-directory diff support (#148)", () => {
+  test("storedFolders and folderEntries describe one folder at a time", () => {
+    const v = makeVault();
+    const store = openStore(v.vaultPath);
+    store.replaceAll(
+      [
+        doc("a/one.md"),
+        doc("a/two.md", [], 2000),
+        doc("b/three.md"),
+        doc("root.md"),
+      ],
+      "fp",
+    );
+    // Not a single folder row is dropped from the list: the walk needs every
+    // stored directory, including ones it will never reach on disk.
+    expect(store.storedFolders()).toEqual(["", "a", "b"]);
+    // Looked up BY PATH, at the moment it is asked for (#148, F3) — no folder
+    // id survives from an earlier list that a generation refresh could
+    // renumber.
+    expect(store.folderEntries("a")).toEqual([
+      { file: "a/one.md", mtime: 1000, size: 10 },
+      { file: "a/two.md", mtime: 2000, size: 10 },
+    ]);
+    // A folder the index has never seen has no rows, so its files are all
+    // additions on the next walk.
+    expect(store.folderEntries("nope")).toEqual([]);
+    // A renamed directory: the stale row's path answers for the old spelling
+    // only, which is what makes a folder rename a removal plus additions.
+    expect(store.folderEntries("")).toEqual([
+      { file: "root.md", mtime: 1000, size: 10 },
+    ]);
+  });
+
+  test("folderEntries is answered by the files_folder index, unsorted", () => {
+    const v = makeVault();
+    const store = openStore(v.vaultPath);
+    store.replaceAll([doc("a/one.md"), doc("b/two.md")], "fp");
+    const sqlite = loadSqlite();
+    if (sqlite === null) throw new Error("no node:sqlite in this runtime");
+    const db = new sqlite.DatabaseSync(dbPathOf(v.vaultPath), {
+      readOnly: true,
+    });
+    try {
+      const plan = (
+        db
+          .prepare(
+            "EXPLAIN QUERY PLAN SELECT f.path AS file, f.mtime AS mtime, " +
+              "f.size AS size FROM files f JOIN folders d ON d.id = f.folder_id " +
+              "WHERE d.path = ?",
+          )
+          .all("a") as unknown as { detail: string }[]
+      )
+        .map((row) => row.detail)
+        .join(" ");
+      expect(plan).toContain("files_folder");
+      // Sorted removal (#148, P4): the diff reads through a Map, so an
+      // ORDER BY here would only add a temp B-tree over every row.
+      expect(plan).not.toContain("TEMP B-TREE");
+    } finally {
+      db.close();
+    }
+  });
+});
 describe("SqliteStore", () => {
-  test("open creates .napkin/cache/index-v2.db and a '*' .gitignore", () => {
+  test("open publishes a search-v3 generation and a '*' .gitignore", () => {
     const v = makeVault();
     openStore(v.vaultPath);
-    expect(fs.existsSync(path.join(v.vaultPath, DB_REL))).toBe(true);
+    // #142: the store is one database per published generation, and CURRENT
+    // names it by rename.
+    const db = dbPathOf(v.vaultPath);
+    expect(path.dirname(db)).toBe(path.join(v.vaultPath, "cache", "search-v3"));
+    expect(db.endsWith(".db")).toBe(true);
+    expect(fs.existsSync(db)).toBe(true);
+    expect(
+      fs
+        .readFileSync(path.join(v.vaultPath, "cache", "search-v3", "CURRENT"), {
+          encoding: "utf-8",
+        })
+        .trim(),
+    ).toBe(path.basename(db, ".db"));
     expect(
       fs.readFileSync(path.join(v.vaultPath, "cache", ".gitignore"), "utf-8"),
     ).toBe("*\n");
@@ -242,7 +327,7 @@ describe("SqliteStore", () => {
     // exists it shadows the main file, and corrupting only the .db is not
     // corruption at all (SQLite recovers the live pages from the WAL).
     first.close();
-    const dbPath = path.join(v.vaultPath, DB_REL);
+    const dbPath = dbPathOf(v.vaultPath);
     fs.writeFileSync(dbPath, "this is not a sqlite database");
 
     const store = openStore(v.vaultPath);
@@ -250,8 +335,8 @@ describe("SqliteStore", () => {
     expect(store.load()).toBeNull();
     expect(
       fs
-        .readdirSync(path.join(v.vaultPath, "cache"))
-        .some((f) => f.startsWith("index-v2.db.corrupt-")),
+        .readdirSync(path.dirname(dbPath))
+        .some((f) => f.includes(".db.corrupt-")),
     ).toBe(true);
 
     store.save(snapshot());
@@ -261,7 +346,7 @@ describe("SqliteStore", () => {
   test("a schema-version mismatch rebuilds instead of loading", () => {
     const v = makeVault();
     openStore(v.vaultPath).save(snapshot());
-    const dbPath = path.join(v.vaultPath, DB_REL);
+    const dbPath = dbPathOf(v.vaultPath);
 
     const sqlite = loadSqlite();
     if (sqlite === null) throw new Error("node:sqlite unavailable in test");
@@ -279,7 +364,7 @@ describe("SqliteStore", () => {
     const v = makeVault();
     const store = openStore(v.vaultPath);
     store.save(snapshot());
-    const dbPath = path.join(v.vaultPath, DB_REL);
+    const dbPath = dbPathOf(v.vaultPath);
 
     // A second process starts a transaction and dies holding it. The WAL
     // recovery on our next read rolls the partial transaction back — the

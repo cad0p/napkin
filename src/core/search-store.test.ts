@@ -1,14 +1,21 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { loadIgnorer } from "../utils/ignore.js";
 import {
+  acquireQueryStore,
   createIndexStore,
+  indexStoreFailureCountForTests,
   isQueryableIndexStore,
+  releaseQueryStore,
   resetIndexStoresForTests,
 } from "../utils/index-store.js";
 import { markSearchPathsDirty } from "../utils/search-freshness.js";
-import { SqliteStore, setBusyTimeoutForTests } from "../utils/sqlite-store.js";
+import {
+  SqliteStore,
+  searchStoreDbPath,
+  setBusyTimeoutForTests,
+} from "../utils/sqlite-store.js";
 import {
   createTempVault,
   dropSearchStoreFiles,
@@ -19,6 +26,7 @@ import {
   resetSearchIndexForTests,
   searchVault,
 } from "./search.js";
+import { searchVaultAsync } from "./search-async.js";
 
 /**
  * Search served from the SQLite store per query (#109): the store is queried
@@ -27,6 +35,16 @@ import {
  */
 
 type TempVault = { path: string; vaultPath: string; cleanup: () => void };
+
+/**
+ * The current generation's database path (#142). A test must call a search
+ * first: the store publishes its first generation when it opens.
+ */
+function currentDb(vaultPath: string): string {
+  const db = searchStoreDbPath(vaultPath);
+  if (db === null) throw new Error("no published search-store generation");
+  return db;
+}
 const vaults: TempVault[] = [];
 
 afterEach(() => {
@@ -253,6 +271,88 @@ describe("SQLite search path (#109)", () => {
   });
 });
 
+describe("store leases (#140, F4)", () => {
+  test("overlapping searches open the store once and close it on the last lease", async () => {
+    const v = vault(corpus());
+    resetIndexStoresForTests();
+    dropSearchStoreFiles(v.vaultPath);
+    const open = vi.spyOn(SqliteStore, "open");
+    const release = vi.spyOn(SqliteStore.prototype, "release");
+    try {
+      const results = await Promise.all(
+        Array.from({ length: 4 }, () =>
+          searchVaultAsync(v.vaultPath, v.vaultPath, "alpha roadmap"),
+        ),
+      );
+      for (const rows of results) expect(rows).toEqual(results[0]);
+      expect(open).toHaveBeenCalledTimes(1);
+      // Ref-counted: no search closes the connection under another; the last
+      // lease closes it, once.
+      expect(release).toHaveBeenCalledTimes(1);
+    } finally {
+      open.mockRestore();
+      release.mockRestore();
+    }
+  });
+
+  test("a failed reopen drops the handle at once, one strike, discard on the last lease", async () => {
+    const v = vault(corpus());
+    run(v, "alpha"); // warm the store (closed between searches)
+    const db = currentDb(v.vaultPath);
+    for (const suffix of ["-wal", "-shm"]) {
+      fs.rmSync(`${db}${suffix}`, { force: true });
+    }
+
+    // Hold a lease while the cached handle is made unusable, so the failing
+    // searches share it and one close is deferred until we are done.
+    const held = acquireQueryStore(v.vaultPath);
+    if (held === null) throw new Error("expected a queryable store");
+    fs.writeFileSync(db, "this is not a sqlite database at all");
+
+    const [a, b] = await Promise.all([
+      searchVaultAsync(v.vaultPath, v.vaultPath, "alpha roadmap"),
+      searchVaultAsync(v.vaultPath, v.vaultPath, "beta"),
+    ]);
+    expect(a.length).toBeGreaterThan(0);
+    expect(b.length).toBeGreaterThan(0);
+    // Two searches failed on ONE handle: one strike, not two.
+    expect(indexStoreFailureCountForTests(v.vaultPath)).toBe(1);
+    const genDir = path.dirname(db);
+    const parked = () =>
+      fs.readdirSync(genDir).some((f) => f.includes(".corrupt-"));
+    // The handle was dropped from the cache, but nothing closed or parked the
+    // file while our lease is live.
+    expect(parked()).toBe(false);
+
+    releaseQueryStore(held);
+    expect(parked()).toBe(true);
+    // The next search rebuilds a clean store and answers normally.
+    expect(run(v, "alpha roadmap").map((r) => r.file)).toContain(
+      "Projects/alpha-roadmap.md",
+    );
+  });
+
+  test("releasing a store that was never leased does not close it (R2-5)", () => {
+    const v = vault(corpus());
+    run(v, "alpha"); // build, so the store it created is cached
+    const store = createIndexStore(v.vaultPath);
+    if (!isQueryableIndexStore(store)) throw new Error("expected a store");
+
+    const release = vi.spyOn(SqliteStore.prototype, "release");
+    try {
+      // A release with no lease to give back: the store may be a handle a
+      // fresh acquire is using, so closing it here would pull the store out
+      // from under that search. It is a no-op now.
+      releaseQueryStore(store);
+      expect(release).not.toHaveBeenCalled();
+    } finally {
+      release.mockRestore();
+    }
+    // The store still answers, and the next search still finds the notes.
+    expect(run(v, "alpha").length).toBeGreaterThan(0);
+  });
+});
+
 test("a basename containing U+10FFFF matches the in-memory path", () => {
   const v = vault({
     "Misc/note\u{10FFFF}x.md": "# odd\nbody\n",
@@ -273,7 +373,7 @@ describe("SQLite search path failure modes (#109)", () => {
     const v = vault(corpus());
     const expected = canonical(run(v, "alpha roadmap"));
     // Corrupt the file under the live (closed-between-searches) store.
-    const db = path.join(v.vaultPath, "cache", "index-v2.db");
+    const db = currentDb(v.vaultPath);
     for (const suffix of ["-wal", "-shm"])
       fs.rmSync(`${db}${suffix}`, { force: true });
     fs.writeFileSync(db, "this is not a sqlite database at all");
@@ -287,9 +387,7 @@ describe("SQLite search path failure modes (#109)", () => {
     );
     // The bad file was parked; the next search rebuilds a clean database.
     expect(
-      fs
-        .readdirSync(path.join(v.vaultPath, "cache"))
-        .some((f) => f.includes(".corrupt-")),
+      fs.readdirSync(path.dirname(db)).some((f) => f.includes(".corrupt-")),
     ).toBe(true);
     expect(canonical(run(v, "alpha roadmap"))).toEqual(expected);
   });
@@ -303,7 +401,7 @@ describe("SQLite search path failure modes (#109)", () => {
 
     // Another connection holds the write lock while a note changes.
     const raw = new (require("node:sqlite").DatabaseSync)(
-      path.join(v.vaultPath, "cache", "index-v2.db"),
+      currentDb(v.vaultPath),
     );
     raw.exec("BEGIN IMMEDIATE");
     try {
@@ -357,7 +455,7 @@ describe("SQLite search path failure modes (#109)", () => {
       "# Fresh\nwindowmarker\n",
     );
     markSearchPathsDirty(v.vaultPath, "Projects/fresh-note.md");
-    const db = path.join(v.vaultPath, "cache", "index-v2.db");
+    const db = currentDb(v.vaultPath);
     for (const suffix of ["-wal", "-shm"])
       fs.rmSync(`${db}${suffix}`, { force: true });
     fs.writeFileSync(db, "this is not a sqlite database at all");

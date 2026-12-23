@@ -1,16 +1,31 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import MiniSearch from "minisearch";
-import { loadConfig } from "../utils/config.js";
-import { listFiles, SKIP_DIRS } from "../utils/files.js";
+import { loadConfig, resolveSearchEngine } from "../utils/config.js";
+import { listFiles, SKIP_DIRS, walkDirectories } from "../utils/files.js";
+import {
+  buildBackoffActive,
+  buildSearchGeneration,
+  inProcessBuildsAllowed,
+  noteBuildFailure,
+  spawnFtsBuildSync,
+} from "../utils/fts-build.js";
+import {
+  acquireBuildLock,
+  hasFts5,
+  ownsBuildLock,
+  warnOnce,
+} from "../utils/fts-index.js";
+import { ftsQuery, roundFtsScore } from "../utils/fts-search.js";
 import { type Ignorer, loadIgnorer } from "../utils/ignore.js";
 import {
+  acquireQueryStore,
   createIndexStore,
   type IndexDiffDoc,
   type IndexSnapshot,
   type IndexStore,
-  isQueryableIndexStore,
   type QueryableIndexStore,
+  releaseQueryStore,
   reportIndexStoreFailure,
   resetIndexStoresForTests,
 } from "../utils/index-store.js";
@@ -18,13 +33,16 @@ import { JsonStore } from "../utils/json-store.js";
 import { extractLinks } from "../utils/markdown.js";
 import { searchNames } from "../utils/name-search.js";
 import {
+  diffDirectoryFiles,
   diffFileMtimes,
   type FileDiff,
+  FileDiffAccumulator,
   type FileMtimeEntry,
   type FileStatSig,
   type LinkTarget,
   linkTarget,
   statAllFiles,
+  statDirectory,
 } from "../utils/search-cache.js";
 import {
   isFreshnessWindowOpen,
@@ -33,6 +51,7 @@ import {
   resetSearchFreshnessForTests,
   takeSearchFreshness,
 } from "../utils/search-freshness.js";
+import { setBusyTimeoutProfile } from "../utils/sqlite-store.js";
 
 /**
  * Maximum snippet lines returned per file. Prevents broad queries from
@@ -90,6 +109,29 @@ export interface SearchOptions {
    * search. Overrides `search.freshnessMs` from the vault config.
    */
   freshnessMs?: number;
+  /**
+   * Answer the FIRST search of a process from the published generation and
+   * walk the vault in a background child afterwards (#188).
+   *
+   * Without it, the first search of a process has no freshness state yet, so
+   * the whole-vault stat walk runs before the query answers: measured 5.4 s at
+   * load 13 and 14.1 s at load 32 on the owner's 48,844-note vault, against a
+   * 1.0-1.4 s FTS query — the walk is 80% of a first search and its file I/O
+   * floor alone exceeds any interactive budget. With it, that answer comes
+   * from the generation on disk (a complete index of the same vault) and the
+   * walk runs in a detached child, applying its diff for every later search of
+   * every process.
+   *
+   * The cost is bounded staleness: a note changed by ANOTHER process since the
+   * last completed walk is missing from the first search of a session, and
+   * appears from the next one after the child lands. Notes written through
+   * napkin in this process are still seen immediately (read-your-writes).
+   *
+   * For a long-lived host that cannot afford a multi-second pause on the call
+   * a user is waiting for — the async search path only; the sync path (the
+   * CLI) always validates before answering.
+   */
+  backgroundRefresh?: boolean;
 }
 
 export interface PaginatedSearchResults {
@@ -99,7 +141,8 @@ export interface PaginatedSearchResults {
   totalResults: number;
 }
 
-interface DocRecord {
+/** One indexed note's metadata. Shared with the async path (#102). */
+export interface DocRecord {
   /** Vault-relative file path (used as id). */
   file: string;
   basename: string;
@@ -167,7 +210,7 @@ interface CachedVaultIndex extends LinkCounterState {
 
 const memoryCache = new Map<string, CachedVaultIndex>();
 
-function memoryCacheKey(contentPath: string, ignoreFp: string): string {
+export function memoryCacheKey(contentPath: string, ignoreFp: string): string {
   return `${contentPath}\0${ignoreFp}`;
 }
 
@@ -225,16 +268,19 @@ export function getCachedDocForTests(
   }
   // SQLite-backed (#109): nothing is cached in memory, the signature lives
   // in the store. Test vaults use the content path as their config dir.
-  const store = createIndexStore(contentPath);
-  if (isQueryableIndexStore(store) && "fileForTests" in store) {
-    const row = (store as unknown as SqliteStoreTestView).fileForTests(file);
-    store.release();
-    if (row) {
-      return {
-        ...row,
-        basename: path.basename(file, ".md"),
-        outgoingLinks: [],
-      };
+  const store = acquireQueryStore(contentPath);
+  if (store !== null && "fileForTests" in store) {
+    try {
+      const row = (store as unknown as SqliteStoreTestView).fileForTests(file);
+      if (row) {
+        return {
+          ...row,
+          basename: path.basename(file, ".md"),
+          outgoingLinks: [],
+        };
+      }
+    } finally {
+      releaseQueryStore(store);
     }
   }
   return undefined;
@@ -271,13 +317,13 @@ export function getBasenameScoresForTests(
   const config = loadConfig(configPath);
   const { ignorer, fingerprint } = loadIgnorer(contentPath, configPath);
   const freshnessMs = resolveFreshnessMs(config.search.freshnessMs, undefined);
-  const store = createIndexStore(configPath);
-  if (isQueryableIndexStore(store)) {
+  const store = acquireQueryStore(configPath);
+  if (store !== null) {
     try {
       refreshStore(store, contentPath, ignorer, fingerprint, freshnessMs);
       return searchNames(store, query);
     } finally {
-      store.release();
+      releaseQueryStore(store);
     }
   }
   const { basenameIndex } = resolveVaultIndex(
@@ -307,8 +353,8 @@ export function getCachedBacklinkCountsForTests(
     }
   }
   // SQLite-backed (#109): resolve every file's count from link_counts.
-  const store = createIndexStore(contentPath);
-  if (!isQueryableIndexStore(store)) return undefined;
+  const store = acquireQueryStore(contentPath);
+  if (store === null) return undefined;
   try {
     const files = [...store.scanPaths(null)];
     const counts = new Map<string, number>();
@@ -322,7 +368,7 @@ export function getCachedBacklinkCountsForTests(
     }
     return counts;
   } finally {
-    store.release();
+    releaseQueryStore(store);
   }
 }
 
@@ -347,7 +393,7 @@ interface BuildResult extends LinkCounterState {
  * Re-encoding through a Buffer yields a fresh sequential string that owns its
  * bytes. Link targets are tiny, so the copy is cheap.
  */
-function ownString(value: string): string {
+export function ownString(value: string): string {
   return Buffer.from(value, "utf-8").toString("utf-8");
 }
 
@@ -358,7 +404,11 @@ function ownString(value: string): string {
  * dropped: the memory cache and the disk cache hold metadata only (#85).
  * Content is read again, per query, by `contentScan` and snippet extraction.
  */
-function readDoc(vaultPath: string, file: string): DocRecord {
+function readDoc(
+  vaultPath: string,
+  file: string,
+  withContent = false,
+): DocRecord {
   const fullPath = path.join(vaultPath, file);
   const content = fs.readFileSync(fullPath, "utf-8");
   const stat = fs.statSync(fullPath);
@@ -371,6 +421,9 @@ function readDoc(vaultPath: string, file: string): DocRecord {
     size: stat.size,
     // Own the targets: see ownString — sliced strings would retain content.
     outgoingLinks: wikilinks.map(ownString),
+    // Only the FTS write path keeps the text, and only as far as the
+    // transaction that indexes it (#142).
+    ...(withContent ? { content } : {}),
   };
 }
 
@@ -581,6 +634,20 @@ function recomputeAllLinks(
 
 // ── Snippet extraction ───────────────────────────────────────────
 
+/**
+ * Copy a snippet line so it does not retain the whole note text (#140).
+ *
+ * `String.prototype.split` yields sliced strings that keep the parent alive:
+ * a 6 MB note represented by a 20-character snippet still pins all 6 MB for as
+ * long as the caller holds the result, so the top 30 hits of a large-note
+ * vault retained ~180 MB after the search and after a GC. The UTF-16
+ * round-trip copies the code units unchanged, so a lone surrogate (which a
+ * vault's notes can contain) survives — a UTF-8 round-trip would replace it.
+ */
+function ownSnippet(value: string): string {
+  return Buffer.from(value, "utf16le").toString("utf16le");
+}
+
 function extractSnippets(
   content: string,
   query: string,
@@ -621,7 +688,7 @@ function extractSnippets(
     for (let i = start; i <= end; i++) {
       const line = lines[i];
       if (line.trim() === "") continue;
-      snippets.push({ line: i + 1, text: line });
+      snippets.push({ line: i + 1, text: ownSnippet(line) });
       if (maxSnippetLines && snippets.length >= maxSnippetLines) {
         const shownMatches = new Set<number>();
         for (const s of snippets) {
@@ -681,34 +748,49 @@ function contentScan(
   for (const file of files) {
     const content = readNoteContent(contentPath, file);
     if (content === null) continue;
-    const lo = content.toLowerCase();
-    let total = 0;
-    for (const term of lowerTerms) {
-      const i = 0;
-      let count = 0;
-      const len = term.length;
-      // Fast path: single-char terms use split (faster than indexOf loop)
-      if (len <= 1) {
-        count = lo.split(term).length - 1;
-      } else {
-        let idx = i;
-        for (;;) {
-          idx = lo.indexOf(term, idx);
-          if (idx === -1) break;
-          count++;
-          idx += len;
-        }
-      }
-      total += count;
-    }
+    const total = countTermHits(content, lowerTerms);
     if (total > 0) tf.set(file, total);
   }
   return tf;
 }
 
+/**
+ * Count every lowercased-term occurrence in one note's text.
+ *
+ * The pure half of the content scan, shared with the async path (#102), which
+ * reads the note off the event loop and only runs this part on it. Case
+ * folding happens here rather than at the call site so both paths compare
+ * exactly the same bytes: `contentScan` lowercases once per note, the async
+ * scanner does too, and neither may drift from the other or their
+ * term-frequency maps stop being identical.
+ */
+export function countTermHits(content: string, lowerTerms: string[]): number {
+  const lo = content.toLowerCase();
+  let total = 0;
+  for (const term of lowerTerms) {
+    let count = 0;
+    const len = term.length;
+    // Fast path: single-char terms use split (faster than indexOf loop)
+    if (len <= 1) {
+      count = lo.split(term).length - 1;
+    } else {
+      let idx = 0;
+      for (;;) {
+        idx = lo.indexOf(term, idx);
+        if (idx === -1) break;
+        count++;
+        idx += len;
+      }
+    }
+    total += count;
+  }
+  return total;
+}
+
 // ── Vault index resolution (cold / warm / incremental) ───────────
 
-interface ResolvedIndex {
+/** The in-memory (JsonStore fallback) view of a vault's index. */
+export interface ResolvedIndex {
   basenameIndex: MiniSearch;
   docs: Map<string, DocRecord>;
   backlinkCounts: Map<string, number>;
@@ -726,7 +808,7 @@ interface ResolvedIndex {
  * non-empty incremental diff is persisted (throttled) so the next process
  * does not have to re-read the changed notes.
  */
-function resolveVaultIndex(
+export function resolveVaultIndex(
   contentPath: string,
   configPath: string,
   ignorer: Ignorer,
@@ -950,7 +1032,7 @@ function statFile(contentPath: string, file: string): FileStatSig | null {
  * a dir-only pattern (`build/`) prunes a subtree without matching the files
  * inside it.
  */
-function isEnumeratedPath(file: string, ignore?: Ignorer): boolean {
+export function isEnumeratedPath(file: string, ignore?: Ignorer): boolean {
   if (!file.endsWith(".md")) return false;
   const segments = file.split("/");
   const name = segments[segments.length - 1];
@@ -1422,7 +1504,7 @@ function persistCacheThrottled(
  * whole-vault index cannot serve external directories the way the old
  * folder-scoped walk could.
  */
-function normalizeFolderScope(
+export function normalizeFolderScope(
   contentPath: string,
   folder: string | undefined,
 ): string | null {
@@ -1444,7 +1526,7 @@ function normalizeFolderScope(
  * long-lived consumer asks for a window. Negative or non-finite values fall
  * back to 0: never skipping the walk is the safe reading of a bad number.
  */
-function resolveFreshnessMs(
+export function resolveFreshnessMs(
   configValue: number | undefined,
   optionValue: number | undefined,
 ): number {
@@ -1458,6 +1540,10 @@ export function searchVault(
   query: string,
   opts?: SearchOptions,
 ): SearchResult[] {
+  // The sync API is the CLI's: a one-shot process with no event loop to
+  // protect, so a blocking busy timeout is the simplest correct thing
+  // (#142). The async API selects the non-blocking profile.
+  setBusyTimeoutProfile("cli");
   const config = loadConfig(configPath);
   // Single fingerprint computation: loadIgnorer computes it for its memo key
   // and returns it, so the disk-cache validity check, memoryCacheKey, and
@@ -1477,9 +1563,9 @@ export function searchVault(
   // yields no in-scope files — same empty result listFiles produced.
   const folderScope = normalizeFolderScope(contentPath, opts?.path);
 
-  const store = createIndexStore(configPath);
+  const store = acquireQueryStore(configPath);
   let fallback: IndexStore | undefined;
-  if (isQueryableIndexStore(store)) {
+  if (store !== null) {
     // #109: the SQLite store is queried per search; nothing of the index is
     // held in this process afterwards. Any failure (locked, corrupt, I/O)
     // answers THIS search from the in-memory path below — never a crash.
@@ -1487,6 +1573,7 @@ export function searchVault(
       return searchViaStore(
         store,
         contentPath,
+        configPath,
         config,
         ignorer,
         ignoreFp,
@@ -1504,7 +1591,7 @@ export function searchVault(
       // can be arbitrarily old), so the fallback walks the vault.
       markSearchWalkStale(contentPath);
     } finally {
-      store.release();
+      releaseQueryStore(store);
     }
   }
 
@@ -1517,25 +1604,17 @@ export function searchVault(
     fallback,
   );
 
-  // Basename BM25 search (fast), restricted to in-scope files.
-  const inScope =
-    folderScope === null
-      ? null
-      : (file: string) => file.startsWith(`${folderScope}/`);
-  const basenameScores = new Map<string, number>();
-  for (const r of basenameIndex.search(query)) {
-    const id = r.id as string;
-    if (inScope && !inScope(id)) continue;
-    basenameScores.set(id, r.score);
-  }
-
-  // Content substring scan (one note at a time, read from disk), restricted
-  // to in-scope docs — out-of-folder docs are never candidates.
-  const scanFiles: string[] = [];
-  for (const file of docs.keys()) {
-    if (!inScope || inScope(file)) scanFiles.push(file);
-  }
-  const contentTf = contentScan(contentPath, scanFiles, queryTerms(query));
+  const view = {
+    basenameIndex,
+    docs,
+    backlinkCounts,
+  };
+  const { basenameScores, scanFiles } = planInMemorySearch(
+    view,
+    folderScope,
+    query,
+  );
+  const contentTf = contentScan(contentPath, scanFiles, contentTerms(query));
 
   const results = rankAndRender(
     contentPath,
@@ -1544,55 +1623,120 @@ export function searchVault(
     opts,
     basenameScores,
     contentTf,
-    (files) => {
-      const info = new Map<string, HitInfo>();
-      for (const file of files) {
-        const doc = docs.get(file);
-        if (!doc) continue;
-        // Backlink counts are whole-vault by design (#87): links from outside
-        // a folder scope still count — they reflect a note's real importance.
-        info.set(file, {
-          mtime: doc.mtime,
-          links: backlinkCounts.get(file) || 0,
-        });
-      }
-      return info;
-    },
+    docHitInfo(docs, backlinkCounts),
   );
   // A one-off fallback must not leave a whole-vault index in the heap.
-  if (fallback) memoryCache.delete(memoryCacheKey(contentPath, ignoreFp));
+  if (fallback) forgetInMemoryIndex(contentPath, ignoreFp);
   return results;
 }
 
+/**
+ * The candidate set of one in-memory search: basename BM25 scores restricted
+ * to the folder scope, and the files whose text the content scan must read.
+ *
+ * Shared with the async path (#102) so both build the same candidates in the
+ * same order — the score map's insertion order breaks ties after the stable
+ * sort in `rankHits`, exactly as the pre-#102 code did.
+ */
+export function planInMemorySearch(
+  index: ResolvedIndex,
+  folderScope: string | null,
+  query: string,
+): { basenameScores: Map<string, number>; scanFiles: string[] } {
+  // Basename BM25 search (fast), restricted to in-scope files.
+  const inScope =
+    folderScope === null
+      ? null
+      : (file: string) => file.startsWith(`${folderScope}/`);
+  const basenameScores = new Map<string, number>();
+  for (const r of index.basenameIndex.search(query)) {
+    const id = r.id as string;
+    if (inScope && !inScope(id)) continue;
+    basenameScores.set(id, r.score);
+  }
+
+  // Content substring scan (one note at a time, read from disk), restricted
+  // to in-scope docs — out-of-folder docs are never candidates.
+  const scanFiles: string[] = [];
+  for (const file of index.docs.keys()) {
+    if (!inScope || inScope(file)) scanFiles.push(file);
+  }
+  return { basenameScores, scanFiles };
+}
+
+/** Per-hit facts (recency, backlinks) for the in-memory index path. */
+export function docHitInfo(
+  docs: Map<string, DocRecord>,
+  backlinkCounts: Map<string, number>,
+): (files: string[]) => Map<string, HitInfo> {
+  return (files) => {
+    const info = new Map<string, HitInfo>();
+    for (const file of files) {
+      const doc = docs.get(file);
+      if (!doc) continue;
+      // Backlink counts are whole-vault by design (#87): links from outside
+      // a folder scope still count — they reflect a note's real importance.
+      info.set(file, {
+        mtime: doc.mtime,
+        links: backlinkCounts.get(file) || 0,
+      });
+    }
+    return info;
+  };
+}
+
+/**
+ * Drop the in-memory index for a vault.
+ *
+ * A search answered from a one-off fallback (the store failed for this query)
+ * must not leave a whole-vault index in the heap for the process lifetime.
+ */
+export function forgetInMemoryIndex(
+  contentPath: string,
+  ignoreFp: string,
+): void {
+  memoryCache.delete(memoryCacheKey(contentPath, ignoreFp));
+}
+
 /** Whitespace-split, lowercased content-scan terms. */
-function queryTerms(query: string): string[] {
+export function contentTerms(query: string): string[] {
   return query
     .toLowerCase()
     .split(/\s+/)
     .filter((t) => t.length > 0);
 }
 
-interface HitInfo {
+export interface HitInfo {
   mtime: number;
   /** Resolved inbound link count. */
   links: number;
 }
 
+/** One hit after scoring and ranking, before its note text is read. */
+export interface RankedHit {
+  file: string;
+  /** Composite score, rounded the way the public API reports it. */
+  score: number;
+  links: number;
+  /** Raw mtime — recency is already folded into `score`. */
+  mtime: number;
+}
+
 /**
- * Merge basename + content hits, score, rank and render the top results.
+ * Merge basename + content hits, score, and rank the top results.
  *
  * Shared by the in-memory path and the store path: both hand over the same
  * two score maps and a lookup for the per-hit facts (recency, backlinks).
+ * Rendering is a separate step (`renderHit`) so the async path (#102) can
+ * read the notes off the event loop while scoring what it already has.
  */
-function rankAndRender(
-  contentPath: string,
+export function rankHits(
   config: ReturnType<typeof loadConfig>,
-  query: string,
   opts: SearchOptions | undefined,
   basenameScores: Map<string, number>,
   contentTf: Map<string, number>,
   infoOf: (files: string[]) => Map<string, HitInfo>,
-): SearchResult[] {
+): RankedHit[] {
   // Merge basename + content hits.
   const allHits = new Set([...basenameScores.keys(), ...contentTf.keys()]);
   if (allHits.size === 0) return [];
@@ -1636,28 +1780,232 @@ function rankAndRender(
   const limit = opts?.limit ?? config.search.limit;
   const topN = scored.slice(0, Math.min(limit, scored.length));
 
-  const contextLines = opts?.contextLines ?? config.search.contextLines;
+  return topN.map((s) => ({
+    file: s.file,
+    score: Math.round(s.composite * 10) / 10,
+    links: s.links,
+    mtime: s._mtime,
+  }));
+}
 
-  // Read content + extract snippets ONLY for the top-N results. Note text is
-  // never cached, so this is always a disk read (top-N files, not the vault).
-  return topN.map((s) => {
-    const content = readNoteContent(contentPath, s.file) ?? "";
-    return {
-      file: s.file,
-      score: Math.round(s.composite * 10) / 10,
-      links: s.links,
-      modified: relativeTime(s._mtime),
-      snippets:
-        opts?.snippets === false
-          ? []
-          : extractSnippets(
-              content,
-              query,
-              contextLines,
-              MAX_SNIPPET_LINES_PER_FILE,
-            ),
-    };
+/**
+ * Render one ranked hit: the public shape, with snippets built from the note's
+ * text. The caller supplies the text — read synchronously by `rankAndRender`,
+ * with `fs.promises` by the async path.
+ */
+export function renderHit(
+  hit: RankedHit,
+  content: string,
+  query: string,
+  opts: SearchOptions | undefined,
+  contextLines: number,
+): SearchResult {
+  return {
+    file: hit.file,
+    score: hit.score,
+    links: hit.links,
+    modified: relativeTime(hit.mtime),
+    snippets:
+      opts?.snippets === false
+        ? []
+        : extractSnippets(
+            content,
+            query,
+            contextLines,
+            MAX_SNIPPET_LINES_PER_FILE,
+          ),
+  };
+}
+
+/**
+ * Rank and render in one pass — the sync path's entry to the two steps above.
+ *
+ * Note text is never cached, so reading the top-N notes is always a disk read
+ * (top-N files, not the vault): one at a time, in rank order.
+ */
+function rankAndRender(
+  contentPath: string,
+  config: ReturnType<typeof loadConfig>,
+  query: string,
+  opts: SearchOptions | undefined,
+  basenameScores: Map<string, number>,
+  contentTf: Map<string, number>,
+  infoOf: (files: string[]) => Map<string, HitInfo>,
+): SearchResult[] {
+  const contextLines = opts?.contextLines ?? config.search.contextLines;
+  return rankHits(config, opts, basenameScores, contentTf, infoOf).map((hit) =>
+    renderHit(
+      hit,
+      readNoteContent(contentPath, hit.file) ?? "",
+      query,
+      opts,
+      contextLines,
+    ),
+  );
+}
+
+// ── FTS5 search (#142, #96 step 2) ───────────────────────────────
+
+// ── Two-list rank fusion (#166) ─────────────────────────────────
+
+/**
+ * How deep each list is read before fusing.
+ *
+ * The word list's tail is where a query's real answer hides when bm25 sinks a
+ * long note (issue #166): at 30 the fusion only ever reorders the head. 300
+ * is where the recipe was measured — deeper adds tail noise without moving
+ * the top ten.
+ */
+const FUSE_DEPTH = 300;
+
+/**
+ * The reciprocal-rank constant.
+ *
+ * 20 flattens the head of each list enough that a note BOTH lists found
+ * outranks a note that is merely first in one: 1/(20+3) + 1/(20+7) beats
+ * 1/(20+1). Smaller values make the fusion a coin toss between two heads.
+ */
+const FUSE_K = 20;
+
+/** Weight of the basename BM25 in the name list (the scan engine's BOOST). */
+const FUSE_NAME_BOOST = 2;
+/** Weight of a note's resolved inbound links in the name list. */
+const FUSE_LINK_WEIGHT = 0.5;
+
+/**
+ * Rank one search by fusing the two candidate lists the index can build.
+ *
+ * A single ranking signal cannot answer both failures #166 measured. The
+ * word list (bm25 over title, path, meta, body and the camel-case parts) is
+ * precise at the top and finds notes that never say the query in their name;
+ * it loses long notes that match every word because bm25 divides by length.
+ * The name list — basename BM25, doubled, plus the note's inbound links — is
+ * what the scan engine's ranking mostly was, and it puts a note whose name
+ * IS the query first.
+ *
+ * Reciprocal-rank fusion needs only the two orders, so neither list's score
+ * scale has to be comparable to the other's: a note's score is
+ * `1/(K + rank in list 1) + 1/(K + rank in list 2)`, a list that does not
+ * contain the note adding nothing. That is why this replaced the re-rank
+ * attempt: it moves the *coverage* of the head, not the weights of one list.
+ *
+ * Returns null when FTS5 cannot express the query, which is the caller's
+ * signal to answer this search from the scan engine.
+ */
+export function fusedFtsHits(
+  store: QueryableIndexStore,
+  config: ReturnType<typeof loadConfig>,
+  opts: SearchOptions | undefined,
+  query: string,
+  folderScope: string | null,
+): RankedHit[] | null {
+  const limit = Math.max(1, opts?.limit ?? config.search.limit);
+  const rows = ftsQuery(store, query, folderScope, FUSE_DEPTH);
+  if (rows === null) return null;
+
+  const inScope = (file: string) =>
+    folderScope === null || file.startsWith(`${folderScope}/`);
+  const named: { file: string; score: number }[] = [];
+  for (const [file, score] of searchNames(store, query)) {
+    if (!inScope(file)) continue;
+    named.push({ file, score: score * FUSE_NAME_BOOST });
+  }
+  // One facts lookup for both lists: links feed the name list's score, and
+  // both lists report links and modified on the hit.
+  const info = store.hitInfo([
+    ...new Set([...rows.map((row) => row.file), ...named.map((n) => n.file)]),
+  ]);
+  for (const n of named) {
+    n.score += (info.get(n.file)?.links ?? 0) * FUSE_LINK_WEIGHT;
+  }
+  named.sort((a, b) => b.score - a.score);
+
+  const fused = new Map<string, number>();
+  rows.forEach((row, index) => {
+    fused.set(row.file, 1 / (FUSE_K + index + 1));
   });
+  named.slice(0, FUSE_DEPTH).forEach((n, index) => {
+    fused.set(n.file, (fused.get(n.file) ?? 0) + 1 / (FUSE_K + index + 1));
+  });
+
+  return [...fused.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, limit)
+    .map(([file, score]) => ({
+      file,
+      score: Math.round(score * 1e6) / 1e6,
+      links: info.get(file)?.links ?? 0,
+      mtime: info.get(file)?.mtime ?? 0,
+    }));
+}
+
+/** Render ranked hits by reading the notes from disk (top-N, never the vault). */
+function renderRankedHits(
+  contentPath: string,
+  config: ReturnType<typeof loadConfig>,
+  query: string,
+  opts: SearchOptions | undefined,
+  hits: RankedHit[],
+): SearchResult[] {
+  const contextLines = opts?.contextLines ?? config.search.contextLines;
+  return hits.map((hit) =>
+    renderHit(
+      hit,
+      readNoteContent(contentPath, hit.file) ?? "",
+      query,
+      opts,
+      contextLines,
+    ),
+  );
+}
+
+/**
+ * Build the FTS index for a synchronous search (#142, #149 A5).
+ *
+ * The sync API is the CLI's path AND the SDK's, so "build here" cannot be the
+ * only answer: a one-shot CLI builds in process (nothing to protect, it is
+ * about to exit), while a long-lived host gets the same CHILD the async path
+ * spawns — heap-capped, OOM-isolated, and blocking only because its caller is.
+ *
+ * The lock makes an in-process build a no-op when another process is already
+ * building: the caller then serves whatever CURRENT holds. A failed build is
+ * remembered for {@link BUILD_FAILURE_BACKOFF_MS}, so a vault that cannot
+ * build is not re-walked on every search. Either way the scan engine answers.
+ */
+function buildFtsForSyncSearch(
+  store: QueryableIndexStore,
+  contentPath: string,
+  configPath: string,
+): void {
+  if (!buildBackoffActive()) {
+    if (inProcessBuildsAllowed()) {
+      const lock = acquireBuildLock(configPath);
+      if (lock !== null) {
+        try {
+          buildSearchGeneration({
+            configPath,
+            vaultPath: contentPath,
+            heartbeat: () => lock.heartbeat(),
+            isLockOwner: () => ownsBuildLock(configPath),
+          });
+        } catch {
+          noteBuildFailure();
+        } finally {
+          lock.release();
+        }
+      }
+    } else {
+      // No lock here: the child takes it itself, and a parent holding it
+      // would make its own child skip the build.
+      const result = spawnFtsBuildSync({ configPath, vaultPath: contentPath });
+      if (!result.built && !result.skipped) noteBuildFailure();
+    }
+  }
+  try {
+    store.refreshGeneration();
+  } catch {
+    // The old handle keeps working; the next search retries the reopen.
+  }
 }
 
 // ── Store-backed search (#109) ───────────────────────────────────
@@ -1671,6 +2019,7 @@ function rankAndRender(
 function searchViaStore(
   store: QueryableIndexStore,
   contentPath: string,
+  configPath: string,
   config: ReturnType<typeof loadConfig>,
   ignorer: Ignorer,
   ignoreFp: string,
@@ -1679,7 +2028,35 @@ function searchViaStore(
   query: string,
   opts: SearchOptions | undefined,
 ): SearchResult[] {
+  // #142: the engine switch. "fts" answers from the FTS5 index; the CLI is a
+  // one-shot process with no event loop to protect, so it builds the index in
+  // process when this generation does not have a complete one yet.
+  const engine = resolveSearchEngine(config.search.engine);
+  const ftsUsable = engine === "fts" && hasFts5();
+  if (engine === "fts" && !hasFts5()) {
+    warnOnce(
+      "fts-unavailable",
+      'the SQLite in this Node build has no FTS5 module, so search.engine "fts" ' +
+        "cannot be served; using the scan engine instead. Napkin needs " +
+        "Node >= 22.16 for the FTS5 index (the engines floor).",
+    );
+  }
+  if (ftsUsable && (!store.isReady(ignoreFp) || !store.ftsPopulated())) {
+    buildFtsForSyncSearch(store, contentPath, configPath);
+  }
+
   refreshStore(store, contentPath, ignorer, ignoreFp, freshnessMs);
+
+  if (ftsUsable && store.ftsPopulated()) {
+    const hits = store.readSnapshot(() =>
+      fusedFtsHits(store, config, opts, query, folderScope),
+    );
+    // A query FTS5 cannot express (no token at all, or a rejected MATCH)
+    // falls through to the scan engine below, never to an error.
+    if (hits !== null) {
+      return renderRankedHits(contentPath, config, query, opts, hits);
+    }
+  }
 
   return store.readSnapshot(() => {
     // Basename BM25 over the SQL postings. Statistics (document count, mean
@@ -1696,7 +2073,7 @@ function searchViaStore(
     const contentTf = contentScan(
       contentPath,
       store.scanPaths(folderScope),
-      queryTerms(query),
+      contentTerms(query),
     );
 
     return rankAndRender(
@@ -1712,9 +2089,13 @@ function searchViaStore(
 }
 
 /** Read one note's index record; null when it vanished or is unreadable. */
-function tryReadDoc(vaultPath: string, file: string): IndexDiffDoc | null {
+function tryReadDoc(
+  vaultPath: string,
+  file: string,
+  withContent = false,
+): IndexDiffDoc | null {
   try {
-    return readDoc(vaultPath, file);
+    return readDoc(vaultPath, file, withContent);
   } catch {
     return null;
   }
@@ -1770,10 +2151,83 @@ function refreshStore(
     return;
   }
 
-  const current = statAllFiles(contentPath, undefined, ignorer);
-  applyStoreDiff(store, contentPath, ignoreFp, store.diffAgainst(current));
+  applyStoreDiff(
+    store,
+    contentPath,
+    ignoreFp,
+    walkStoreDiff(store, contentPath, ignorer),
+  );
   // Recorded after the apply, so the window opens on a completed walk.
   recordSearchWalk(contentPath, memKey);
+}
+
+/**
+ * The freshness walk, one directory at a time (#148).
+ *
+ * Every closed window used to stat the whole vault into one array, then diff it
+ * through `diffAgainst`: a vault-wide Map, a Set of unchanged paths and a
+ * second filter of the same array. Those are live per-walk structures, and on
+ * 36,052 notes they cost V8 a bigger heap that it never hands back.
+ *
+ * Instead: list one directory, stat its files, diff it against the rows the
+ * store keeps for that folder (`folderEntries`, the `files_folder` index) and
+ * drop both before the next directory. Peak extra memory is the largest
+ * directory's entry list; the contract is `diffAgainst`'s exactly.
+ *
+ * Folders the walk does not reach are walked as empty: a directory deleted
+ * outside napkin, or one the ignore rules now prune, keeps rows no walk visits
+ * and they have to be removed. Renames stay remove + add, because nothing here
+ * pairs an old path with a new one.
+ */
+export function walkStoreDiff(
+  store: QueryableIndexStore,
+  contentPath: string,
+  ignorer: Ignorer,
+): FileDiff {
+  const visited = new Set<string>();
+  const acc = new FileDiffAccumulator();
+  walkDirectories(
+    contentPath,
+    { ext: "md", ignore: ignorer },
+    (folder, files) => {
+      visited.add(folder);
+      acc.add(
+        diffDirectoryFiles(
+          store.folderEntries(folder),
+          statDirectory(contentPath, files),
+        ),
+      );
+    },
+  );
+  // Folders the walk did not reach: deleted on disk, or pruned by the ignore
+  // rules while their rows are still in the store. This walk is one unbroken
+  // slice — there is no yield for a generation to be republished under it —
+  // so the list it started with is still the list to close out. The async walk
+  // re-reads it instead (#148, F3).
+  for (const folder of store.storedFolders()) {
+    if (visited.has(folder)) continue;
+    acc.add(diffDirectoryFiles(store.folderEntries(folder), []));
+  }
+  return acc.finish();
+}
+
+/**
+ * Keep only the removals whose note is still gone (#140, R2-2).
+ *
+ * The diff's `toRemove` comes from a listing that can predate a write by the
+ * OTHER search path: the async refresh holds the per-vault mutex, a sync
+ * search cannot wait on it, and either path's write can land between the
+ * other's stat walk and its `saveDiff`. The listing then says "not there"
+ * while the store says "indexed", and writing that diff deletes the row the
+ * other path just wrote — the note stays invisible for the rest of the
+ * freshness window, which is F1's symptom reached through the sync API.
+ *
+ * One stat per removal settles it, and it does not weaken the ENOENT
+ * tolerance: a path that really is gone stays in the list.
+ */
+function vanishedPaths(contentPath: string, files: string[]): string[] {
+  if (files.length === 0) return files;
+  return files.filter((file) => statFile(contentPath, file) === null);
 }
 
 function applyStoreDiff(
@@ -1785,17 +2239,20 @@ function applyStoreDiff(
   if (diff.unchanged) return;
   const upsert: IndexDiffDoc[] = [];
   const vanished: string[] = [];
+  // The FTS columns are derived from the note's text, and a note's metadata
+  // and FTS rows must land in one transaction (#142). The text is held only
+  // until the saveDiff transaction commits.
+  const withContent = store.ftsPopulated();
   for (const entry of diff.toAdd) {
-    const doc = tryReadDoc(contentPath, entry.file);
+    const doc = tryReadDoc(contentPath, entry.file, withContent);
     if (doc) upsert.push(doc);
     else if (store.hasFile(entry.file)) vanished.push(entry.file);
   }
   store.saveDiff({
     upsert,
-    remove: [...diff.toRemove, ...vanished].map((file) => ({
-      file,
-      basename: path.basename(file, ".md"),
-    })),
+    remove: [...vanishedPaths(contentPath, diff.toRemove), ...vanished].map(
+      (file) => ({ file, basename: path.basename(file, ".md") }),
+    ),
     ignoreFingerprint: ignoreFp,
   });
 }
@@ -1807,23 +2264,37 @@ export function searchVaultPaginated(
   opts?: SearchOptions,
 ): PaginatedSearchResults {
   const config = loadConfig(configPath);
-  const resultsPerPage = config.search.resultsPerPage;
-  const totalResults = searchVault(contentPath, configPath, query, opts);
+  return paginateResults(
+    searchVault(contentPath, configPath, query, opts),
+    config.search.resultsPerPage,
+    opts?.page,
+  );
+}
+
+/**
+ * Slice a full ranked list into one page. Shared with `searchVaultPaginatedAsync`
+ * (#102) so the two cannot disagree about page bounds or the error text.
+ */
+export function paginateResults(
+  totalResults: SearchResult[],
+  resultsPerPage: number,
+  page: number | undefined,
+): PaginatedSearchResults {
   const pageSize = resultsPerPage;
   const totalPages = Math.max(1, Math.ceil(totalResults.length / pageSize));
-  const page = opts?.page ?? 1;
+  const current = page ?? 1;
 
-  if (page < 1) {
+  if (current < 1) {
     throw new Error("Page must be >= 1");
   }
-  if (page > totalPages) {
-    throw new Error(`Page ${page} exceeds total pages (${totalPages})`);
+  if (current > totalPages) {
+    throw new Error(`Page ${current} exceeds total pages (${totalPages})`);
   }
 
   return {
-    results: totalResults.slice((page - 1) * pageSize, page * pageSize),
+    results: totalResults.slice((current - 1) * pageSize, current * pageSize),
     totalPages,
-    currentPage: page,
+    currentPage: current,
     totalResults: totalResults.length,
   };
 }

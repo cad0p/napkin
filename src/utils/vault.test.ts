@@ -8,6 +8,7 @@ import {
   findAncestorVault,
   findVault,
   getVaultConfig,
+  globalConfigPath,
   NAPKIN_MARKER,
   setGlobalVaultIfUnset,
   VaultNotFoundError,
@@ -431,6 +432,28 @@ describe("findVault", () => {
       );
       expect(result.obsidianPath).toBe(path.join(tmpDir, ".obsidian"));
     });
+  });
+});
+
+describe("global-config fallback is off in the test run (#152)", () => {
+  // src/vitest-setup.ts points XDG_CONFIG_HOME at an empty per-run directory
+  // before this file loads. Without it, findVault on a directory with no
+  // marker falls back to the developer's real vault — which the run then
+  // walks, indexes and can write (#149 review, #151 review).
+  test("XDG_CONFIG_HOME names a directory with no napkin config", () => {
+    expect(process.env.XDG_CONFIG_HOME).toBeTruthy();
+    expect(fs.existsSync(globalConfigPath())).toBe(false);
+  });
+
+  test("findVault on a directory with no marker throws VaultNotFoundError", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "napkin-guard-"));
+    try {
+      expect(() => findVault(tmpDir)).toThrow(VaultNotFoundError);
+      // No fallback, and no stray vault created in the directory it was given.
+      expect(fs.existsSync(path.join(tmpDir, NAPKIN_MARKER))).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 

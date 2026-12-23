@@ -1,5 +1,7 @@
 import * as fs from "node:fs";
+import { promises as fsp } from "node:fs";
 import * as path from "node:path";
+import { SLICE_ENTRIES } from "./async-io.js";
 import type { Ignorer } from "./ignore.js";
 import { NAPKIN_MARKER } from "./vault.js";
 
@@ -78,6 +80,18 @@ export const SKIP_DIRS: ReadonlySet<string> = new Set([
   ".nanny",
   NAPKIN_MARKER,
   "node_modules",
+]);
+
+/**
+ * Internal napkin files that never appear in a vault content listing.
+ * .napkinignore is napkin's own ignore config file — same class as
+ * config.json/search-cache.json — and must not leak into listings even when
+ * the dotfiles rule is disabled (ignore.dotfiles: false).
+ */
+const ROOT_SKIP_FILES: ReadonlySet<string> = new Set([
+  "config.json",
+  "search-cache.json",
+  ".napkinignore",
 ]);
 
 /** What a Dirent resolves to, following symlinks to their target. */
@@ -232,6 +246,146 @@ export function walkDir(root: string, opts: WalkDirOptions): void {
   walk(root, false);
 }
 
+/** {@link direntKind}, off the event loop (symlinks are stat'ed). */
+async function direntKindAsync(
+  fullPath: string,
+  entry: fs.Dirent,
+): Promise<EntryKind> {
+  if (entry.isDirectory()) return "dir";
+  if (entry.isFile()) return "file";
+  if (entry.isSymbolicLink()) {
+    try {
+      const stat = await fsp.stat(fullPath); // follows symlinks
+      if (stat.isDirectory()) return "dir";
+      if (stat.isFile()) return "file";
+      return null; // socket / FIFO / device
+    } catch {
+      // Broken symlink or target inaccessible.
+      return null;
+    }
+  }
+  return null;
+}
+
+/** {@link safeRealpath}, off the event loop. */
+async function safeRealpathAsync(dir: string): Promise<string | null> {
+  try {
+    return await fsp.realpath(dir);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * {@link walkDir} with `fs.promises` (async search, #102).
+ *
+ * Same traversal, same filters, same symlink and cycle semantics; only the
+ * syscalls are awaited. Kept beside the sync walker so a change to one is
+ * visibly a change to both — `src/utils/files.test.ts` pins their results to
+ * each other on a corpus with symlinks, cycles and ignore rules.
+ *
+ * Depth-first and sequential on purpose: the search only needs the set of
+ * files (it sorts them before use), and a sequential walk needs no extra
+ * bookkeeping for the cycle-detection stack.
+ */
+export async function walkDirAsync(
+  root: string,
+  opts: WalkDirOptions,
+): Promise<void> {
+  const onStack = new Set<string>();
+  const rootReal = await safeRealpathAsync(root);
+  if (rootReal !== null) onStack.add(rootReal);
+
+  async function walk(dir: string, viaSymlink: boolean): Promise<void> {
+    let stackKey: string | null = null;
+    if (viaSymlink) {
+      stackKey = await safeRealpathAsync(dir);
+      if (stackKey === null) return; // inaccessible symlinked subtree
+      if (onStack.has(stackKey)) return; // cycle
+      onStack.add(stackKey);
+    }
+    try {
+      let entries: fs.Dirent[];
+      try {
+        entries = await fsp.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (SKIP_DIRS.has(entry.name)) continue;
+        const fullPath = path.join(dir, entry.name);
+        const kind = await direntKindAsync(fullPath, entry);
+        if (kind === null) continue;
+        if (kind === "dir") {
+          if (opts.shouldEnter && !opts.shouldEnter(fullPath, entry)) continue;
+          if (opts.ignore?.(path.relative(root, fullPath), "dir")) continue;
+          opts.onEntry(fullPath, entry, kind);
+          await walk(fullPath, viaSymlink || entry.isSymbolicLink());
+        } else {
+          if (opts.ignore?.(path.relative(root, fullPath), "file")) continue;
+          opts.onEntry(fullPath, entry, kind);
+        }
+      }
+    } finally {
+      if (stackKey !== null) onStack.delete(stackKey);
+    }
+  }
+
+  await walk(root, false);
+}
+
+/**
+ * {@link listFiles}, off the event loop: the same vault listing for the async
+ * search path (#102), sorted like the sync one so the index is fed in the same
+ * order (that order decides which score tie wins after the stable sort).
+ */
+export async function listFilesAsync(
+  vaultPath: string,
+  opts?: ListFilesOptions,
+): Promise<string[]> {
+  const results: string[] = [];
+
+  const baseDir = opts?.folder ? path.join(vaultPath, opts.folder) : vaultPath;
+  try {
+    await fsp.access(baseDir);
+  } catch {
+    return results;
+  }
+
+  const ignore = opts?.ignore;
+  const maxDepth = opts?.maxDepth;
+  await walkDirAsync(baseDir, {
+    onEntry: (fullPath, _entry, kind) => {
+      if (kind !== "file") return;
+      if (
+        path.dirname(fullPath) === vaultPath &&
+        ROOT_SKIP_FILES.has(path.basename(fullPath))
+      )
+        return;
+      const rel = path.relative(vaultPath, fullPath);
+      if (opts?.ext) {
+        if (path.extname(fullPath).slice(1) === opts.ext) {
+          results.push(rel);
+        }
+      } else {
+        results.push(rel);
+      }
+    },
+    shouldEnter:
+      maxDepth === undefined
+        ? undefined
+        : (fullPath) =>
+            path.relative(baseDir, fullPath).split(path.sep).length <= maxDepth,
+    ignore: ignore
+      ? (relToRoot, kind) => {
+          const rel = path.relative(vaultPath, path.join(baseDir, relToRoot));
+          return ignore.ignores(kind === "dir" ? `${rel}/` : rel);
+        }
+      : undefined,
+  });
+  return results.sort();
+}
+
 /**
  * Recursively list files in a vault.
  *
@@ -252,15 +406,6 @@ export function listFiles(
   opts?: ListFilesOptions,
 ): string[] {
   const results: string[] = [];
-  // Internal napkin files that shouldn't appear in vault content listings.
-  // .napkinignore is napkin's own ignore config file — same class as
-  // config.json/search-cache.json — and must not leak into listings even
-  // when the dotfiles rule is disabled (ignore.dotfiles: false).
-  const skipFiles = new Set([
-    "config.json",
-    "search-cache.json",
-    ".napkinignore",
-  ]);
 
   const baseDir = opts?.folder ? path.join(vaultPath, opts.folder) : vaultPath;
   if (!fs.existsSync(baseDir)) return results;
@@ -273,7 +418,7 @@ export function listFiles(
       // Skip internal config files at vault root
       if (
         path.dirname(fullPath) === vaultPath &&
-        skipFiles.has(path.basename(fullPath))
+        ROOT_SKIP_FILES.has(path.basename(fullPath))
       )
         return;
       const rel = path.relative(vaultPath, fullPath);
@@ -308,6 +453,193 @@ export function listFiles(
       : undefined,
   });
   return results.sort();
+}
+
+/**
+ * Options for {@link walkDirectories}: the same content filters
+ * {@link listFiles} takes, minus the folder scope (the walk defines it).
+ */
+export interface DirectoryWalkOptions {
+  ext?: string;
+  /** When supplied, ignored files/dirs are excluded from the walk. */
+  ignore?: Ignorer;
+  /**
+   * Slice clock for the ASYNC walk (#148, P1): awaited every
+   * `SLICE_ENTRIES` entries examined, and it yields only when the current
+   * slice has run long enough. Shared with the caller's stat loop, so listing
+   * and statting spend one budget. Ignored by the sync walk.
+   */
+  tick?: () => Promise<void>;
+}
+
+/** One directory's own listed files, vault-relative and sorted. */
+export type DirectoryVisitor = (folder: string, files: string[]) => void;
+
+/** Compare two dirent names, so a walk visits siblings in path order. */
+function byName(a: { name: string }, b: { name: string }): number {
+  return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+}
+
+/**
+ * Walk the vault one directory at a time (#148).
+ *
+ * Same tree, same filters as {@link listFiles} — SKIP_DIRS, the root's
+ * internal files, the extension filter, the ignore rules (vault-relative,
+ * dirs with a trailing "/"), and the symlink-cycle handling of {@link walkDir}
+ * — but the visitor receives ONE directory's own files per call, vault-relative
+ * and sorted, instead of one array for the whole vault.
+ *
+ * A freshness walk can therefore diff a directory and drop its listing before
+ * reading the next one: peak extra memory is the largest directory's entry
+ * list, not the vault's. The vault root is the "" folder; a directory with no
+ * files yields an empty array (it still has to be visited, so a caller can
+ * tell "no notes here" from "not reached").
+ */
+export function walkDirectories(
+  vaultPath: string,
+  opts: DirectoryWalkOptions,
+  visit: DirectoryVisitor,
+): void {
+  const onStack = new Set<string>();
+  const rootReal = safeRealpath(vaultPath);
+  if (rootReal !== null) onStack.add(rootReal);
+
+  function walk(dir: string, folder: string, viaSymlink: boolean): void {
+    let stackKey: string | null = null;
+    if (viaSymlink) {
+      stackKey = safeRealpath(dir);
+      if (stackKey === null) return; // inaccessible symlinked subtree
+      if (onStack.has(stackKey)) return; // cycle
+      onStack.add(stackKey);
+    }
+    try {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return; // unreadable or gone mid-walk, exactly like walkDir
+      }
+      const files: string[] = [];
+      const dirs: { name: string; symlink: boolean }[] = [];
+      for (const entry of entries) {
+        if (SKIP_DIRS.has(entry.name)) continue;
+        const fullPath = path.join(dir, entry.name);
+        const kind = direntKind(fullPath, entry);
+        if (kind === null) continue;
+        const rel = path.relative(vaultPath, fullPath);
+        if (kind === "dir") {
+          if (opts.ignore?.ignores(`${rel}/`)) continue;
+          dirs.push({ name: entry.name, symlink: entry.isSymbolicLink() });
+          continue;
+        }
+        if (dir === vaultPath && ROOT_SKIP_FILES.has(entry.name)) continue;
+        if (
+          opts.ext !== undefined &&
+          path.extname(fullPath).slice(1) !== opts.ext
+        )
+          continue;
+        if (opts.ignore?.ignores(rel)) continue;
+        files.push(rel);
+      }
+      visit(folder, files.sort());
+      for (const sub of dirs.sort(byName)) {
+        walk(
+          path.join(dir, sub.name),
+          folder === "" ? sub.name : `${folder}/${sub.name}`,
+          viaSymlink || sub.symlink,
+        );
+      }
+    } finally {
+      if (stackKey !== null) onStack.delete(stackKey);
+    }
+  }
+
+  walk(vaultPath, "", false);
+}
+
+/**
+ * {@link walkDirectories}, off the event loop (#148): the visitor may be
+ * async, and the walk awaits it between directories — one directory is
+ * listed, stat'ed and diffed, then the event loop gets a turn. Same
+ * traversal, filters and symlink semantics as the sync walk.
+ */
+export async function walkDirectoriesAsync(
+  vaultPath: string,
+  opts: DirectoryWalkOptions,
+  visit: (folder: string, files: string[]) => void | Promise<void>,
+): Promise<void> {
+  const onStack = new Set<string>();
+  const rootReal = await safeRealpathAsync(vaultPath);
+  if (rootReal !== null) onStack.add(rootReal);
+
+  async function walk(
+    dir: string,
+    folder: string,
+    viaSymlink: boolean,
+  ): Promise<void> {
+    let stackKey: string | null = null;
+    if (viaSymlink) {
+      stackKey = await safeRealpathAsync(dir);
+      if (stackKey === null) return;
+      if (onStack.has(stackKey)) return;
+      onStack.add(stackKey);
+    }
+    try {
+      let entries: fs.Dirent[];
+      try {
+        entries = await fsp.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      const files: string[] = [];
+      const dirs: { name: string; symlink: boolean }[] = [];
+      let examined = 0;
+      for (const entry of entries) {
+        if (opts.tick !== undefined && ++examined % SLICE_ENTRIES === 0) {
+          await opts.tick();
+        }
+        if (SKIP_DIRS.has(entry.name)) continue;
+        const fullPath = path.join(dir, entry.name);
+        // The common case needs no symlink resolution, and a per-entry
+        // `direntKindAsync` on a 36k-note vault is 36k promises per walk
+        // (#148): only a symlink pays for the extra stat.
+        const kind = entry.isSymbolicLink()
+          ? await direntKindAsync(fullPath, entry)
+          : entry.isDirectory()
+            ? "dir"
+            : entry.isFile()
+              ? "file"
+              : null;
+        if (kind === null) continue;
+        const rel = path.relative(vaultPath, fullPath);
+        if (kind === "dir") {
+          if (opts.ignore?.ignores(`${rel}/`)) continue;
+          dirs.push({ name: entry.name, symlink: entry.isSymbolicLink() });
+          continue;
+        }
+        if (dir === vaultPath && ROOT_SKIP_FILES.has(entry.name)) continue;
+        if (
+          opts.ext !== undefined &&
+          path.extname(fullPath).slice(1) !== opts.ext
+        )
+          continue;
+        if (opts.ignore?.ignores(rel)) continue;
+        files.push(rel);
+      }
+      await visit(folder, files.sort());
+      for (const sub of dirs.sort(byName)) {
+        await walk(
+          path.join(dir, sub.name),
+          folder === "" ? sub.name : `${folder}/${sub.name}`,
+          viaSymlink || sub.symlink,
+        );
+      }
+    } finally {
+      if (stackKey !== null) onStack.delete(stackKey);
+    }
+  }
+
+  await walk(vaultPath, "", false);
 }
 
 /**

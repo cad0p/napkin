@@ -54,6 +54,19 @@ describe("search", () => {
     const results = n.search("zzzznonexistentzzzz");
     expect(results.length).toBe(0);
   });
+
+  test("searchAsync returns what search returns", async () => {
+    expect(await n.searchAsync("vault")).toEqual(n.search("vault"));
+  });
+
+  test("searchPaginatedAsync pages like searchPaginated", async () => {
+    expect(await n.searchPaginatedAsync("vault")).toEqual(
+      n.searchPaginated("vault"),
+    );
+    await expect(n.searchPaginatedAsync("vault", { page: 99 })).rejects.toThrow(
+      "Page 99 exceeds total pages",
+    );
+  });
 });
 
 // ── CRUD ──────────────────────────────────────────────────────────

@@ -37,6 +37,7 @@ import {
 import { file, files, folder, folders } from "./commands/files.js";
 import { graph } from "./commands/graph.js";
 import { init, initTemplates } from "./commands/init.js";
+import { land } from "./commands/land.js";
 import {
   backlinks,
   deadends,
@@ -53,6 +54,7 @@ import {
   propertySet,
 } from "./commands/properties.js";
 import { search } from "./commands/search.js";
+import { indexBuild } from "./commands/search-index.js";
 import { tag, tags } from "./commands/tags.js";
 import { task, tasks } from "./commands/tasks.js";
 import {
@@ -63,11 +65,18 @@ import {
 import { update } from "./commands/update.js";
 import { vault } from "./commands/vault.js";
 import { wordcount } from "./commands/wordcount.js";
+import { rewriteLandHelpArgv } from "./utils/argv.js";
+import { allowInProcessBuilds } from "./utils/fts-build.js";
 import { VaultNotFoundError } from "./utils/vault.js";
 
 const { version } = packageJson;
 
 const program = new Command();
+
+// This process exits after one command, so an inline FTS index build costs it
+// nothing it was not already paying for. Long-lived hosts (the SDK) must not
+// do this: they spawn the builder child instead (#149 A5).
+allowInProcessBuilds();
 
 program
   .name("napkin")
@@ -101,6 +110,7 @@ Examples:
   $ napkin read '[[file#Heading]]'   Read via wikilink syntax
   $ napkin outline file.md           Show document structure
   $ napkin update                    Update the napkin CLI
+  $ napkin land --status             What a distill landing would do
 
 Workflow: init → overview → search → read
 
@@ -136,6 +146,10 @@ Subcommands:
   base                 Database views over vault files
   canvas               JSON Canvas operations
   bookmark             Bookmarks
+
+Landing:
+  land                 Land a run's note ops: autocommit, CAS push, fast-forward
+                       (--ops, --run, --status, --continue, --explain <topic>)
 
 Options:
   --json               Output as JSON
@@ -200,6 +214,57 @@ program
   .action(async (_opts, cmd) => {
     const root = cmd.optsWithGlobals();
     await update(root);
+  });
+
+program
+  .command("land")
+  .description(
+    "Land a run's note ops: autocommit the checkout, replay on a fresh tip, CAS push",
+  )
+  .option("--ops <file>", "The ops JSON file (inside the run's scratch dir)")
+  .option("--run <id>", "The distill run id (Distill-Run trailer)")
+  .option(
+    "--through <entry-id>",
+    "The boundary entry (Distill-Through trailer)",
+  )
+  .option("--summary <text>", "Commit (b) subject; defaults to the ops summary")
+  .option("--label <text>", "Who wrote the checkout's changes (commit (a))")
+  .option(
+    "--scratch <dir>",
+    "The run's scratch dir (default: $NAPKIN_DISTILL_SCRATCH)",
+  )
+  .option(
+    "--continue",
+    "Resume a blocked land after fixing ops or a resolution",
+  )
+  .option(
+    "--status",
+    "Report the base, the carry, the checkout and the previous run",
+  )
+  .option(
+    "--explain <topic>",
+    "Progressive help: ops, commits, conflicts, status, retry",
+  )
+  .option("--default-branch <name>", "The branch landed onto (default: main)")
+  .option("--origin <name>", "The remote pushed to (default: origin)")
+  .option(
+    "--skip-recent-seconds <n>",
+    "Skip files modified this recently (default: 3)",
+  )
+  .addHelpText(
+    "after",
+    `
+Landing prints "landed <sha>" (the head of commit (b)) and exits 0.
+A conflict writes the sides to the scratch's land/conflicts/ and the
+authoritative state under <git-common-dir>/napkin-land/, prints the hunks
+and the exact next command (which carries --run), and exits 13.
+
+Help topics: napkin land --explain <topic>, or napkin land --help <topic>
+             (ops, commits, conflicts, status, retry)`,
+  )
+  .action(async (opts, cmd) => {
+    const root = { ...cmd.optsWithGlobals(), ...opts };
+    await land(root);
   });
 
 // ── Reading ─────────────────────────────────────────────────────────
@@ -836,6 +901,19 @@ bookmarkCmd
 
 // ── config ──────────────────────────────────────────────────────────
 
+const indexCmd = program
+  .command("index")
+  .description("Search index maintenance");
+
+indexCmd
+  .command("build")
+  .description("Build and publish the FTS5 search index")
+  .option("--chunk <n>", "Notes per transaction (default 500)")
+  .action(async (opts, cmd) => {
+    const root = { ...cmd.optsWithGlobals(), ...opts };
+    await indexBuild(root);
+  });
+
 const configCmd = program.command("config").description("Vault configuration");
 
 configCmd
@@ -887,7 +965,7 @@ program.hook("preAction", () => {
 });
 
 program
-  .parseAsync(process.argv)
+  .parseAsync(rewriteLandHelpArgv(process.argv))
   .then(async () => {
     const opts = program.opts();
     if (opts.copy && capturedOutput.trim()) {

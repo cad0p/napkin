@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { resetSearchIndexForTests } from "../../src/core/search.js";
@@ -12,6 +13,7 @@ import {
   dropSearchCache,
   readQueries,
   recordRun,
+  recordRunAsync,
   sampleQueries,
   summariseRanking,
   vaultFingerprint,
@@ -160,6 +162,35 @@ describe("perturbed results are reported", () => {
   });
 });
 
+describe("loop-delay reporting (#102)", () => {
+  /** Burn `ms` of CPU the way a blocking search does: no loop turns. */
+  function spin(ms: number): void {
+    const end = performance.now() + ms;
+    while (performance.now() < end) {
+      // deliberately blocking
+    }
+  }
+
+  test("a sync run reports its longest call", () => {
+    const run = recordRun(() => {
+      spin(60);
+      return [];
+    }, ["first", "second"]);
+    // The loop never turns inside a sync run, so the histogram cannot sample:
+    // the longest call IS the block, and that is what must be reported.
+    expect(run.latency.maxLoopDelayMs).toBeGreaterThanOrEqual(50);
+  });
+
+  test("an async run measures the loop it turned", async () => {
+    const run = await recordRunAsync(async () => {
+      spin(60);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return [];
+    }, ["first"]);
+    expect(run.latency.maxLoopDelayMs).toBeGreaterThanOrEqual(50);
+  });
+});
+
 describe("query sampling", () => {
   test("is seeded and order-preserving", () => {
     const queries = ["a", "b", "c", "d", "e", "f"];
@@ -235,6 +266,38 @@ describe("CLI", () => {
       const changed = run(["--vault", vault, "--compare", baselinePath]);
       expect(changed.status).toBe(1);
       expect(changed.output).toContain("differing queries");
+    },
+    { timeout: 60_000 },
+  );
+
+  test(
+    "a sync baseline passes the identity gate when compared --async (#102)",
+    () => {
+      const baselinePath = path.join(dir, "async-baseline.json");
+
+      const record = run([
+        "--vault",
+        vault,
+        "--queries",
+        fixtureQueries,
+        "--record",
+        baselinePath,
+      ]);
+      expect(record.status).toBe(0);
+
+      // The async path must answer every recorded query with the same files,
+      // order and scores — and the run reports the loop delay it measured, so
+      // the number is part of the gate's own output.
+      const identical = run([
+        "--vault",
+        vault,
+        "--compare",
+        baselinePath,
+        "--async",
+      ]);
+      expect(identical.status).toBe(0);
+      expect(identical.output).toContain("identical");
+      expect(identical.output).toContain("longest block");
     },
     { timeout: 60_000 },
   );

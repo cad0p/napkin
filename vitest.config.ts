@@ -13,5 +13,9 @@ export default defineConfig({
     // os.tmpdir() for sibling entries, so no singleFork isolation is
     // needed. Tests within a file still run sequentially by default.
     testTimeout: 5_000,
+    // Point XDG_CONFIG_HOME at an empty directory before every file loads,
+    // so findVault's global-config fallback resolves nothing instead of the
+    // developer's real vault (#152).
+    setupFiles: ["src/vitest-setup.ts"],
   },
 });

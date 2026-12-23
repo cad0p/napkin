@@ -142,12 +142,14 @@ export function extractTags(content: string): string[] {
 }
 
 /**
- * Extract links from markdown content.
+ * Wikilink targets in markdown content: `[[target]]` or `[[target|alias]]`.
+ *
+ * Split out of {@link extractLinks} so a caller that cannot hold a whole note
+ * (the index build's streaming pass over an oversized note, #149 r2 N4) can
+ * run exactly the same parser over a chunk instead of a second copy of it.
  */
-export function extractLinks(content: string): LinkInfo {
+export function wikilinksFromText(content: string): string[] {
   const wikilinks: string[] = [];
-  const outgoing: string[] = [];
-
   // Wikilinks: [[target]] or [[target|alias]]
   const wikiRegex = /\[\[([^\]|]+)(?:\|[^\]]+)?\]\]/g;
   for (
@@ -158,11 +160,19 @@ export function extractLinks(content: string): LinkInfo {
     const target = match[1].trim();
     // Strip heading/block refs
     const clean = target.split("#")[0].trim();
-    if (clean) {
-      wikilinks.push(clean);
-      outgoing.push(clean);
-    }
+    if (clean) wikilinks.push(clean);
   }
+  return wikilinks;
+}
+
+/**
+ * Extract links from markdown content.
+ */
+export function extractLinks(content: string): LinkInfo {
+  const wikilinks = wikilinksFromText(content);
+  // Wikilinks keep their position first: the outgoing list is wikilinks then
+  // markdown links, and a caller's diffs rely on that order.
+  const outgoing: string[] = [...wikilinks];
 
   // Markdown links: [text](url)
   const mdRegex = /\[([^\]]*)\]\(([^)]+)\)/g;

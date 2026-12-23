@@ -84,6 +84,10 @@ import {
   searchVault,
   searchVaultPaginated,
 } from "./core/search.js";
+import {
+  searchVaultAsync,
+  searchVaultPaginatedAsync,
+} from "./core/search-async.js";
 import { collectTags, getTagInfo, type TagInfo } from "./core/tags.js";
 import {
   collectTasks,
@@ -109,9 +113,9 @@ import { findVault, type VaultInfo } from "./utils/vault.js";
 
 export interface NapkinOptions {
   /**
-   * Freshness window for `search`/`searchPaginated`, in milliseconds
-   * (#93). A long-lived consumer that searches in a loop (per-call
-   * `new Napkin(cwd)`) can set this so repeat searches on an unchanged
+   * Freshness window for `search`/`searchPaginated` (and their async twins),
+   * in milliseconds (#93). A long-lived consumer that searches in a loop
+   * (per-call `new Napkin(cwd)`) can set this so repeat searches on an unchanged
    * vault skip the whole-vault stat walk — ~0.4 s per query on a 28.7k-note
    * vault, and the walk grows with the vault. Writes made through this
    * process are always seen (read-your-writes); writes from other processes
@@ -122,25 +126,44 @@ export interface NapkinOptions {
    * this.
    */
   searchFreshnessMs?: number;
+  /**
+   * Answer the first search of a process from the published generation and
+   * walk the vault in a background child afterwards (#188).
+   *
+   * The freshness window alone does not help the first call: a fresh process
+   * has no window yet, so the whole-vault stat walk lands on it — measured
+   * 5.4-14.1 s on a 48.8k-note vault at load 13-32, against a 1.0-1.4 s query.
+   * A long-lived host that cannot pause that long on a user's first query sets
+   * this; the walk still happens, once per window, and its diff is in the
+   * published generation for every later search. See
+   * {@link SearchOptions.backgroundRefresh} for the bounded cost (a note
+   * changed by another process appears from the NEXT search of the session).
+   *
+   * Async searches only — the sync path validates before answering.
+   */
+  backgroundRefresh?: boolean;
 }
 
 export class Napkin {
   readonly vault: VaultInfo;
   private readonly searchFreshnessMs: number | undefined;
+  private readonly backgroundRefresh: boolean;
 
   constructor(path: string, opts?: NapkinOptions) {
     this.vault = findVault(path);
     this.searchFreshnessMs = opts?.searchFreshnessMs;
+    this.backgroundRefresh = opts?.backgroundRefresh === true;
   }
 
   /** Per-call search options, with the instance defaults applied. */
   private searchOptions(opts?: SearchOptions): SearchOptions | undefined {
-    if (this.searchFreshnessMs === undefined) {
+    if (this.searchFreshnessMs === undefined && !this.backgroundRefresh) {
       return opts;
     }
     return {
       ...opts,
       freshnessMs: opts?.freshnessMs ?? this.searchFreshnessMs,
+      backgroundRefresh: opts?.backgroundRefresh ?? this.backgroundRefresh,
     };
   }
 
@@ -163,6 +186,18 @@ export class Napkin {
 
   // ── Search ──────────────────────────────────────────────────────
 
+  /**
+   * Search the vault, synchronously.
+   *
+   * With the FTS5 engine — the default since #96 step 3 — and no usable
+   * index yet, this call BUILDS one first (in a heap-capped child, so the
+   * host's memory is not at stake) and BLOCKS the event loop until that child
+   * exits — ~14 s on a 36k-note vault, capped at 5 minutes (#149 r2 A5). A one-shot CLI has nothing to starve; a
+   * long-lived host does, and should call {@link searchAsync} /
+   * {@link searchPaginatedAsync}, which spawn the same child without holding
+   * the loop (pi-napkin moves `kb_search` there in pi-napkin #187). Building
+   * ahead of time with `napkin index build` keeps even this call short.
+   */
   search(query: string, opts?: SearchOptions): SearchResult[] {
     return searchVault(
       this.vault.contentPath,
@@ -174,6 +209,63 @@ export class Napkin {
 
   searchPaginated(query: string, opts?: SearchOptions): PaginatedSearchResults {
     return searchVaultPaginated(
+      this.vault.contentPath,
+      this.vault.configPath,
+      query,
+      this.searchOptions(opts),
+    );
+  }
+
+  /**
+   * `search`, off the event loop (#102): the same query, the same results,
+   * without holding the host's loop for the duration.
+   *
+   * A sync search on a 34k-note vault is ~2 s, and a long-lived host (the pi
+   * extension's `kb_search`) pays it on a loop it shares with a TUI and a
+   * model turn. This method reads the vault with `fs.promises` (bounded
+   * concurrency), slices the CPU work and yields between slices, so timers
+   * and sockets keep running while a search is in flight. It is the call a
+   * long-lived host should make; the sync `search` stays for the CLI, where
+   * a one-shot process has nothing to starve.
+   *
+   * Results are identical to `search` — same files, same order, same scores,
+   * same snippets — including the order of exact score ties: both paths feed
+   * the index and the term-frequency map in walk order. The freshness window
+   * (#93) and read-your-writes behave the same, and the two methods may be
+   * mixed freely in one process (they share the index store and the walk
+   * timestamps).
+   *
+   * What is still synchronous: the index store's SQLite calls (`node:sqlite`
+   * has no async driver). Reads are short indexed queries; a normal search
+   * writes nothing; the one long synchronous step is a COLD build's write
+   * transaction, which is atomic by design — see `core/search-async.ts` for
+   * the full accounting. On a vault where the SQLite store cannot be used
+   * (read-only or network cache dir), the whole-vault in-memory fallback
+   * resolves synchronously and only its content scan is async.
+   */
+  async searchAsync(
+    query: string,
+    opts?: SearchOptions,
+  ): Promise<SearchResult[]> {
+    return searchVaultAsync(
+      this.vault.contentPath,
+      this.vault.configPath,
+      query,
+      this.searchOptions(opts),
+    );
+  }
+
+  /**
+   * `searchPaginated`, off the event loop (#102).
+   *
+   * Same paging contract as the sync method (page bounds, error text, total
+   * count); this is the call `kb_search` should make.
+   */
+  async searchPaginatedAsync(
+    query: string,
+    opts?: SearchOptions,
+  ): Promise<PaginatedSearchResults> {
+    return searchVaultPaginatedAsync(
       this.vault.contentPath,
       this.vault.configPath,
       query,

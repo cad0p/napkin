@@ -2,7 +2,12 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { loadSearchCache, saveSearchCache } from "./json-store.js";
-import { computeFingerprint, diffFileMtimes } from "./search-cache.js";
+import {
+  computeFingerprint,
+  diffDirectoryFiles,
+  diffFileMtimes,
+  FileDiffAccumulator,
+} from "./search-cache.js";
 import { createTempVault } from "./test-helpers.js";
 
 let vault: { path: string; vaultPath: string; cleanup: () => void };
@@ -98,6 +103,89 @@ describe("diffFileMtimes", () => {
   });
 });
 
+describe("diffDirectoryFiles (#148)", () => {
+  const entry = (
+    file: string,
+    mtime: number,
+    size: number,
+  ): { file: string; mtime: number; size: number } => ({ file, mtime, size });
+
+  test("a size change with an identical mtime is a change (same-tick edit)", () => {
+    const stored = [entry("a/one.md", 1000, 10)];
+    const current = [entry("a/one.md", 1000, 11)];
+    expect(diffDirectoryFiles(stored, current)).toEqual({
+      toAdd: current,
+      toRemove: [],
+      unchanged: false,
+    });
+  });
+
+  test("identical mtime AND size is unchanged, and the row is not re-added", () => {
+    const stored = [entry("a/one.md", 1000, 10), entry("a/two.md", 2000, 20)];
+    const current = [entry("a/one.md", 1000, 10), entry("a/two.md", 2000, 20)];
+    expect(diffDirectoryFiles(stored, current)).toEqual({
+      toAdd: [],
+      toRemove: [],
+      unchanged: true,
+    });
+  });
+
+  test("a stored path missing from the walk is removed; a new path is added", () => {
+    const stored = [entry("a/gone.md", 1000, 10), entry("a/keep.md", 1000, 10)];
+    const current = [entry("a/keep.md", 1000, 10), entry("a/new.md", 3000, 30)];
+    expect(diffDirectoryFiles(stored, current)).toEqual({
+      toAdd: [entry("a/new.md", 3000, 30)],
+      toRemove: ["a/gone.md"],
+      unchanged: false,
+    });
+  });
+
+  test("a folder the index does not know is all additions", () => {
+    const current = [entry("new/one.md", 1000, 10)];
+    expect(diffDirectoryFiles([], current)).toEqual({
+      toAdd: current,
+      toRemove: [],
+      unchanged: false,
+    });
+  });
+
+  test("a folder the walk does not reach is all removals", () => {
+    const stored = [
+      entry("old/one.md", 1000, 10),
+      entry("old/two.md", 2000, 20),
+    ];
+    expect(diffDirectoryFiles(stored, [])).toEqual({
+      toAdd: [],
+      toRemove: ["old/one.md", "old/two.md"],
+      unchanged: false,
+    });
+  });
+
+  test("the accumulator keeps only changed paths, in walk order", () => {
+    const acc = new FileDiffAccumulator();
+    acc.add({ toAdd: [], toRemove: [], unchanged: true });
+    acc.add({
+      toAdd: [entry("b/one.md", 1, 1)],
+      toRemove: ["b/gone.md"],
+      unchanged: false,
+    });
+    acc.add({
+      toAdd: [entry("c/one.md", 2, 2)],
+      toRemove: [],
+      unchanged: false,
+    });
+    expect(acc.finish()).toEqual({
+      toAdd: [entry("b/one.md", 1, 1), entry("c/one.md", 2, 2)],
+      toRemove: ["b/gone.md"],
+      unchanged: false,
+    });
+    expect(new FileDiffAccumulator().finish()).toEqual({
+      toAdd: [],
+      toRemove: [],
+      unchanged: true,
+    });
+  });
+});
 describe("saveSearchCache / loadSearchCache", () => {
   test("round-trips cache data", () => {
     const data = {
