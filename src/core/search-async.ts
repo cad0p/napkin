@@ -104,7 +104,6 @@ import {
   spawnFtsBuildDetached,
 } from "../utils/fts-build.js";
 import { hasFts5, readBuildLock, warnOnce } from "../utils/fts-index.js";
-import { ftsQuery, roundFtsScore } from "../utils/fts-search.js";
 import { type Ignorer, loadIgnorer } from "../utils/ignore.js";
 import {
   acquireQueryStoreAsync,
@@ -141,6 +140,7 @@ import {
   countTermHits,
   docHitInfo,
   forgetInMemoryIndex,
+  fusedFtsHits,
   type HitInfo,
   isEnumeratedPath,
   memoryCacheKey,
@@ -948,26 +948,15 @@ async function searchViaFtsAsync(
   );
   if (!ready) return null;
 
-  const limit = Math.max(1, opts?.limit ?? config.search.limit);
-  const view = store.readSnapshot(() => {
-    const rows = ftsQuery(store, query, folderScope, limit);
-    const info =
-      rows === null ? null : store.hitInfo(rows.map((row) => row.file));
-    return { rows, info };
-  });
-  if (view.rows === null) {
+  const hits = store.readSnapshot(() =>
+    fusedFtsHits(store, config, opts, query, folderScope),
+  );
+  if (hits === null) {
     // No token to search for (or a MATCH this database rejected): the store
     // is already refreshed above, so answer from the scan engine here instead
     // of walking the vault a second time (#149 F11).
     return queryScanAsync(store, contentPath, config, folderScope, query, opts);
   }
-  const hits: RankedHit[] = view.rows.map((row) => ({
-    file: row.file,
-    score: roundFtsScore(row.score),
-    links:
-      (view.info as Map<string, HitInfo> | null)?.get(row.file)?.links ?? 0,
-    mtime: row.mtime,
-  }));
   return renderHitsAsync(contentPath, query, opts, config, hits);
 }
 
