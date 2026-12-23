@@ -21,6 +21,7 @@ All notable changes to this project will be documented in this file.
 - *(sdk)* Async search — searchAsync / searchPaginatedAsync (closes #102) ([#140](https://github.com/cad0p/napkin/pull/140))
 - *(search-eval)* Click metrics, top-10 share, RSS probe and a BEIR job (closes #141) ([#150](https://github.com/cad0p/napkin/pull/150))
 - *(search)* Store v3 with an FTS5 index built in a child process, behind search.engine (closes #142) ([#149](https://github.com/cad0p/napkin/pull/149))
+- *(search)* The FTS5 index answers by default, the scan engine becomes the opt-out (closes #164)
 
 ### 🐛 Bug Fixes
 
