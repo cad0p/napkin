@@ -30,26 +30,39 @@ napkin config set --key search.limit --value 50
 | `search.contextLines` | `5` | Context lines around matches. 0 = match-only |
 | `search.resultsPerPage` | `10` | Max results returned per page. Use `--page N` to paginate. |
 | `search.freshnessMs` | `0` | Freshness window for the search index walk. `0` = validate against disk on every search; N = reuse the index for N ms (see below) |
-| `search.engine` | `"scan"` | Which engine answers a search: `"scan"` (the metadata store plus a per-query content scan) or `"fts"` (the SQLite FTS5 index, see below) |
+| `search.engine` | `"fts"` | Which engine answers a search: `"fts"` (the SQLite FTS5 index, see below) or `"scan"` (the metadata store plus a per-query content scan; opt-in since #96 step 3) |
 
 #### Search engine
 
-`search.engine` selects the query engine. It does not change results for
-`"scan"`, which is the default and behaves exactly as before.
+`search.engine` selects the query engine. `"fts"` is the default: it answers
+from the index, so a query reads the index instead of every note (a median
+40 ms on 48,487 notes inside the freshness window, against 1,986 ms) and is
+ranked by what each note really contains. `"scan"` still works and is what a
+host without FTS5 falls back to; it reads every note on every query, and its
+composite score adds an unnormalized backlink count to each hit, so on a vault
+with a hub note the most-linked note can outrank the notes that match
+(`#44`).
+
+A config file written before this release has no `version` key, and the
+`"engine": "scan"` in it is the default `saveConfig` persisted, not a choice:
+it is read as the current default. A versioned file's `"engine": "scan"` is a
+choice and is kept.
 
 `"fts"` answers from an SQLite FTS5 index stored in
 `.napkin/cache/search-v3/`: one database per published generation, swapped by
-rename, built in a child process (`napkin index build`, 256 MB heap cap,
-niced) and kept fresh incrementally while searches run. A search reads the
-index instead of scanning every note, so it costs milliseconds and holds no
-note text. A query FTS5 cannot express (it has no word to search for) and a
-failed build both fall back to the scan engine for that search.
+rename, built once — in a child process by `napkin index build` (256 MB heap
+cap, niced), in process by the synchronous API and the CLI, which have no
+event loop to protect — and kept fresh incrementally while searches run. A
+search reads the index instead of scanning every note, so it holds no note
+text. A query FTS5 cannot express (it has no word to search for) and a failed
+build both fall back to the scan engine for that search.
 
 A query that has words but matches no note returns **no results** — it does
 not silently re-run the scan engine, which would read the whole vault for a
-query that has none. The prefix retry, the fuzzy basename fallback and the
-bm25 weights are #96 step 3's; this step is the store, the build and the
-switch.
+query that has none. The store, the build and the switch are #96 step 2;
+this default and the freshness work are step 3, which ships AHEAD of step 3's
+remaining ranking work (the fuzzy basename fallback, whether links belong in
+the index ranking).
 
 A sync SDK call (`Napkin.search`, `searchPaginated`) that finds no usable
 index spawns the builder and **blocks the caller's event loop** for the length
@@ -62,7 +75,8 @@ only ever calls the sync API should build the index ahead of time
 
 Requirements: FTS5 in the host's SQLite, i.e. Node 22.16 or later. On an older
 Node, or a build without FTS5, napkin keeps the scan engine and prints one
-warning. Build the index ahead of time with:
+warning per process (the index cannot be built there at all). Build the index
+ahead of time with:
 
 ```bash
 napkin index build
@@ -71,8 +85,9 @@ napkin index build
 #### Search freshness
 
 Every search validates its index by listing and statting the whole vault —
-~0.4 s on a 28.7k-note vault, paid on every query. `search.freshnessMs`
-bounds how often that walk runs in one process:
+~0.4 s on a 28.7k-note vault, ~2 s at 48.5k under load, and the one thing the
+default engine still pays outside the window. `search.freshnessMs` bounds how
+often that walk runs in one process:
 
 - **`0` (default)** — walk on every search, so a `napkin search` reflects the
   disk at the moment it runs. The CLI always behaves this way.

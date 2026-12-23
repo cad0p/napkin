@@ -170,10 +170,10 @@ export class Napkin {
   /**
    * Search the vault, synchronously.
    *
-   * With `search.engine: "fts"` and no usable index yet, this call BUILDS one
-   * first (in a heap-capped child, so the host's memory is not at stake) and
-   * BLOCKS the event loop until that child exits — ~14 s on a 36k-note vault,
-   * capped at 5 minutes (#149 r2 A5). A one-shot CLI has nothing to starve; a
+   * With the FTS5 engine — the default since #96 step 3 — and no usable
+   * index yet, this call BUILDS one first (in a heap-capped child, so the
+   * host's memory is not at stake) and BLOCKS the event loop until that child
+   * exits — ~14 s on a 36k-note vault, capped at 5 minutes (#149 r2 A5). A one-shot CLI has nothing to starve; a
    * long-lived host does, and should call {@link searchAsync} /
    * {@link searchPaginatedAsync}, which spawn the same child without holding
    * the loop (pi-napkin moves `kb_search` there in pi-napkin #187). Building

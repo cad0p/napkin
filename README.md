@@ -14,23 +14,31 @@ npm install -g @cad0p/napkin
 
 Requires Node.js 22.16 or later.
 
-**22.16 is a hard floor for `search.engine: "fts"`** (the FTS5 index): Node
-22.13–22.15 ship SQLite builds without the FTS5 module. Those versions, and a
-host that reports no FTS5, keep the scan engine described below with one
-warning — napkin still works, it is only slower. npm prints `EBADENGINE` on
-them, and `engine-strict` refuses the install.
+**22.16 is a hard floor for the search index** (the FTS5 engine, the
+default): Node 22.13–22.15 ship SQLite builds without the FTS5 module. Those
+versions, and a host that reports no FTS5, keep the scan engine described
+below with one warning per process — napkin still works, it is only slower.
+npm prints `EBADENGINE` on them, and `engine-strict` refuses the install.
 
-Search indexes filenames with [MiniSearch](https://github.com/lucaong/minisearch)
-(BM25) and scans note contents from disk for substring matches, ranking by a
-composite of basename BM25, content term frequency, backlink count, and
-recency. With `search.engine` set to `"fts"` a search instead queries an
-SQLite FTS5 index (`.napkin/cache/search-v3/`), which napkin builds in a
-child process and keeps fresh incrementally; the default stays `"scan"`. The index is cached with incremental invalidation
-(`.napkin/search-cache.json`) and holds metadata only — note text is read
-per query and never retained, so a large vault does not pin its contents in
-every process; repeat searches stay fast. The cache is a full snapshot,
-re-written atomically (temp file + rename) after a change is detected — at
-most once every 30 s per process.
+A search queries an SQLite FTS5 index (`.napkin/cache/search-v3/`) that
+napkin builds once and keeps fresh incrementally — the default since #96
+step 3. A query reads the index instead of every note, so on a 48,487-note
+vault it took a **median 40 ms** (an unedited vault, inside the freshness
+window) instead of 1,986 ms, and it is ranked by the notes that really contain
+the words. Outside the window the freshness walk still stats the vault
+(0.4 s on 28.7k notes, ~2 s at 48.5k under load), which is why a long-lived
+host passes `searchFreshnessMs`.
+
+On a host without FTS5 napkin falls back to the scan engine: an index of
+filenames with [MiniSearch](https://github.com/lucaong/minisearch) (BM25) plus
+a per-query substring scan of every note, ranked by a composite of basename
+BM25, content term frequency, an unnormalized backlink count, and recency
+(`search.engine: "scan"` selects it outright). That index is cached with
+incremental invalidation (`.napkin/search-cache.json`) and holds metadata
+only — note text is read per query and never retained, so a large vault does
+not pin its contents in every process; repeat searches stay fast. The cache is
+a full snapshot, re-written atomically (temp file + rename) after a change is
+detected — at most once every 30 s per process.
 
 The package ships a compiled `dist/` (JS + `.d.ts` + source maps) built by the
 `prepare` script — no jiti runtime; the CLI and the SDK both run on plain Node.
