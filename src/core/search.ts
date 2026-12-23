@@ -1823,35 +1823,97 @@ function rankAndRender(
 
 // ── FTS5 search (#142, #96 step 2) ───────────────────────────────
 
+// ── Two-list rank fusion (#166) ─────────────────────────────────
+
 /**
- * Rank one FTS candidate list into hits.
+ * How deep each list is read before fusing.
  *
- * The score is the negated bm25 with the column weights the design measured
- * (title 10, path 3, meta 1, body 1, parts 0.5); the tie-break — mtime, then
- * path — is decided in SQL, so the same query on the same index is
- * deterministic. `links` and `modified` are still reported, from the same
- * per-hit facts the scan path uses.
+ * The word list's tail is where a query's real answer hides when bm25 sinks a
+ * long note (issue #166): at 30 the fusion only ever reorders the head. 300
+ * is where the recipe was measured — deeper adds tail noise without moving
+ * the top ten.
+ */
+const FUSE_DEPTH = 300;
+
+/**
+ * The reciprocal-rank constant.
+ *
+ * 20 flattens the head of each list enough that a note BOTH lists found
+ * outranks a note that is merely first in one: 1/(20+3) + 1/(20+7) beats
+ * 1/(20+1). Smaller values make the fusion a coin toss between two heads.
+ */
+const FUSE_K = 20;
+
+/** Weight of the basename BM25 in the name list (the scan engine's BOOST). */
+const FUSE_NAME_BOOST = 2;
+/** Weight of a note's resolved inbound links in the name list. */
+const FUSE_LINK_WEIGHT = 0.5;
+
+/**
+ * Rank one search by fusing the two candidate lists the index can build.
+ *
+ * A single ranking signal cannot answer both failures #166 measured. The
+ * word list (bm25 over title, path, meta, body and the camel-case parts) is
+ * precise at the top and finds notes that never say the query in their name;
+ * it loses long notes that match every word because bm25 divides by length.
+ * The name list — basename BM25, doubled, plus the note's inbound links — is
+ * what the scan engine's ranking mostly was, and it puts a note whose name
+ * IS the query first.
+ *
+ * Reciprocal-rank fusion needs only the two orders, so neither list's score
+ * scale has to be comparable to the other's: a note's score is
+ * `1/(K + rank in list 1) + 1/(K + rank in list 2)`, a list that does not
+ * contain the note adding nothing. That is why this replaced the re-rank
+ * attempt: it moves the *coverage* of the head, not the weights of one list.
  *
  * Returns null when FTS5 cannot express the query, which is the caller's
  * signal to answer this search from the scan engine.
  */
-function ftsRankHits(
+export function fusedFtsHits(
   store: QueryableIndexStore,
   config: ReturnType<typeof loadConfig>,
   opts: SearchOptions | undefined,
   query: string,
   folderScope: string | null,
 ): RankedHit[] | null {
-  const limit = opts?.limit ?? config.search.limit;
-  const rows = ftsQuery(store, query, folderScope, Math.max(1, limit));
+  const limit = Math.max(1, opts?.limit ?? config.search.limit);
+  const rows = ftsQuery(store, query, folderScope, FUSE_DEPTH);
   if (rows === null) return null;
-  const info = store.hitInfo(rows.map((row) => row.file));
-  return rows.map((row) => ({
-    file: row.file,
-    score: roundFtsScore(row.score),
-    links: info.get(row.file)?.links ?? 0,
-    mtime: row.mtime,
-  }));
+
+  const inScope = (file: string) =>
+    folderScope === null || file.startsWith(`${folderScope}/`);
+  const named: { file: string; score: number }[] = [];
+  for (const [file, score] of searchNames(store, query)) {
+    if (!inScope(file)) continue;
+    named.push({ file, score: score * FUSE_NAME_BOOST });
+  }
+  // One facts lookup for both lists: links feed the name list's score, and
+  // both lists report links and modified on the hit.
+  const info = store.hitInfo([
+    ...new Set([...rows.map((row) => row.file), ...named.map((n) => n.file)]),
+  ]);
+  for (const n of named) {
+    n.score += (info.get(n.file)?.links ?? 0) * FUSE_LINK_WEIGHT;
+  }
+  named.sort((a, b) => b.score - a.score);
+
+  const fused = new Map<string, number>();
+  rows.forEach((row, index) => {
+    fused.set(row.file, 1 / (FUSE_K + index + 1));
+  });
+  named.slice(0, FUSE_DEPTH).forEach((n, index) => {
+    fused.set(n.file, (fused.get(n.file) ?? 0) + 1 / (FUSE_K + index + 1));
+  });
+
+  return [...fused.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, limit)
+    .map(([file, score]) => ({
+      file,
+      score: Math.round(score * 1e6) / 1e6,
+      links: info.get(file)?.links ?? 0,
+      mtime: info.get(file)?.mtime ?? 0,
+    }));
 }
 
 /** Render ranked hits by reading the notes from disk (top-N, never the vault). */
@@ -1964,7 +2026,7 @@ function searchViaStore(
 
   if (ftsUsable && store.ftsPopulated()) {
     const hits = store.readSnapshot(() =>
-      ftsRankHits(store, config, opts, query, folderScope),
+      fusedFtsHits(store, config, opts, query, folderScope),
     );
     // A query FTS5 cannot express (no token at all, or a rejected MATCH)
     // falls through to the scan engine below, never to an error.
