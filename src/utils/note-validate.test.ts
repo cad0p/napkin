@@ -24,7 +24,13 @@ describe("validateNote - YAML", () => {
     const note = fm(
       [
         'date: "2026-12-23"',
-        'threat-model: "authenticates \u0060manifest.json\u0060 with the release key"',
+        'threat-model: "authenticates ' +
+          String.fromCharCode(92) +
+          String.fromCharCode(96) +
+          "manifest.json" +
+          String.fromCharCode(92) +
+          String.fromCharCode(96) +
+          ' with the release key"',
       ].join("\n"),
     );
     const r = validateNote(note);
