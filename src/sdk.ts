@@ -126,25 +126,44 @@ export interface NapkinOptions {
    * this.
    */
   searchFreshnessMs?: number;
+  /**
+   * Answer the first search of a process from the published generation and
+   * walk the vault in a background child afterwards (#188).
+   *
+   * The freshness window alone does not help the first call: a fresh process
+   * has no window yet, so the whole-vault stat walk lands on it — measured
+   * 5.4-14.1 s on a 48.8k-note vault at load 13-32, against a 1.0-1.4 s query.
+   * A long-lived host that cannot pause that long on a user's first query sets
+   * this; the walk still happens, once per window, and its diff is in the
+   * published generation for every later search. See
+   * {@link SearchOptions.backgroundRefresh} for the bounded cost (a note
+   * changed by another process appears from the NEXT search of the session).
+   *
+   * Async searches only — the sync path validates before answering.
+   */
+  backgroundRefresh?: boolean;
 }
 
 export class Napkin {
   readonly vault: VaultInfo;
   private readonly searchFreshnessMs: number | undefined;
+  private readonly backgroundRefresh: boolean;
 
   constructor(path: string, opts?: NapkinOptions) {
     this.vault = findVault(path);
     this.searchFreshnessMs = opts?.searchFreshnessMs;
+    this.backgroundRefresh = opts?.backgroundRefresh === true;
   }
 
   /** Per-call search options, with the instance defaults applied. */
   private searchOptions(opts?: SearchOptions): SearchOptions | undefined {
-    if (this.searchFreshnessMs === undefined) {
+    if (this.searchFreshnessMs === undefined && !this.backgroundRefresh) {
       return opts;
     }
     return {
       ...opts,
       freshnessMs: opts?.freshnessMs ?? this.searchFreshnessMs,
+      backgroundRefresh: opts?.backgroundRefresh ?? this.backgroundRefresh,
     };
   }
 
