@@ -94,18 +94,31 @@ describe("validateNote - tags", () => {
 
 describe("validateNote - references", () => {
   test("a quoted wikilink followed by prose is refused with the fix", () => {
+    // In a block item YAML itself refuses it first (two nodes on one line);
+    // the hint still names the wikilink fix.
     const r = validateNote(
       fm('related:\n  - "[[personal/x]]" - the explainer that broke the note'),
     );
     expect(r.ok).toBe(false);
-    expect(r.errors[0].code).toBe("reference");
+    expect(r.errors[0].code).toBe("yaml");
     expect(r.errors[0].hint).toContain("|the explainer");
+    // Inside one quoted scalar the YAML parses and the reference rule fires.
+    const r2 = validateNote(
+      fm('status: "implemented [[personal/x]] for the gate"'),
+    );
+    expect(r2.ok).toBe(false);
+    expect(r2.errors[0].code).toBe("reference");
+    expect(r2.errors[0].hint).toContain("|the explainer");
   });
 
   test("two links in one value are refused", () => {
     const r = validateNote(fm("related: [[a]], [[b]]"));
     expect(r.ok).toBe(false);
-    expect(r.errors[0].message).toContain("2 wikilinks");
+    expect(r.errors[0].code).toBe("yaml");
+    const r2 = validateNote(fm('status: "opens [[a]], [[b]] as one value"'));
+    expect(r2.ok).toBe(false);
+    expect(r2.errors[0].code).toBe("reference");
+    expect(r2.errors[0].message).toContain("2 wikilinks");
   });
 
   test("unbalanced brackets are refused", () => {
