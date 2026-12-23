@@ -137,9 +137,11 @@ import {
   setBusyTimeoutProfile,
 } from "../utils/sqlite-store.js";
 import {
+  basenameScores,
   contentTerms,
   countTermHits,
   docHitInfo,
+  FTS_TF_CANDIDATES,
   forgetInMemoryIndex,
   type HitInfo,
   isEnumeratedPath,
@@ -150,8 +152,10 @@ import {
   paginateResults,
   planInMemorySearch,
   type RankedHit,
+  rankFtsCandidates,
   rankHits,
   renderHit,
+  rerankCandidates,
   resolveFreshnessMs,
   resolveVaultIndex,
   type SearchOptions,
@@ -949,8 +953,9 @@ async function searchViaFtsAsync(
   if (!ready) return null;
 
   const limit = Math.max(1, opts?.limit ?? config.search.limit);
+  const candidates = Math.max(rerankCandidates(opts), limit);
   const view = store.readSnapshot(() => {
-    const rows = ftsQuery(store, query, folderScope, limit);
+    const rows = ftsQuery(store, query, folderScope, candidates);
     const info =
       rows === null ? null : store.hitInfo(rows.map((row) => row.file));
     return { rows, info };
@@ -961,7 +966,28 @@ async function searchViaFtsAsync(
     // of walking the vault a second time (#149 F11).
     return queryScanAsync(store, contentPath, config, folderScope, query, opts);
   }
-  const hits: RankedHit[] = view.rows.map((row) => ({
+  // #166: the same content-count re-rank the sync path does, over the same
+  // window, with the notes read off the event loop. Both paths must agree.
+  const counts = new Map<string, number>();
+  const terms = contentTerms(query);
+  const nameScores = basenameScores(view.rows, terms);
+  if (view.rows.length > limit) {
+    const slice = new SliceMeter(CPU_SLICE_CHARS, CPU_SLICE_FILES);
+    for (const row of view.rows.slice(0, FTS_TF_CANDIDATES)) {
+      try {
+        const text = await fsp.readFile(
+          path.join(contentPath, row.file),
+          "utf-8",
+        );
+        counts.set(row.file, countTermHits(text, terms));
+        await slice.charge(text.length);
+      } catch {
+        counts.set(row.file, 0);
+      }
+    }
+  }
+  const ranked = rankFtsCandidates(view.rows, counts, nameScores, limit);
+  const hits: RankedHit[] = ranked.map((row) => ({
     file: row.file,
     score: roundFtsScore(row.score),
     links:

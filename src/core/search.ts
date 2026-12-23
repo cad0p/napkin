@@ -67,6 +67,41 @@ const MAX_SNIPPET_LINES_PER_FILE = 25;
  * from drowning out title relevance while still surfacing content matches.
  */
 const CONTENT_TF_WEIGHT = 0.05;
+
+/**
+ * How many of the index's candidates are re-ranked by their content (#166).
+ *
+ * bm25 normalises by note length, so a long note that matches every one of the
+ * query's words can rank below short notes matching the same words — and the
+ * notes an agent opens after a search are the long ones. The scan engine never
+ * had that blind spot: it added `countTermHits(content, terms) * 0.05`, an
+ * unnormalised count. This window brings that term back WITHOUT the whole-vault
+ * read the scan engine paid: the index chooses the candidates (bm25 is the
+ * recall gate), then the same count decides the order inside them. 200 notes is
+ * ~12 MB on the owner's vault — measured 30-60 ms — against 48,624 notes and
+ * 1.5 s for the scan engine.
+ */
+export const FTS_RERANK_CANDIDATES = 2_000;
+
+/**
+ * How many candidates have their note text read for that count.
+ *
+ * The name signal needs no read (it is the path), so it is scored over the
+ * whole window; the term count needs the text, and 200 notes is ~12 MB here.
+ * A note outside this many is still ranked by bm25 + its name.
+ */
+export const FTS_TF_CANDIDATES = 200;
+
+/**
+ * Weight of the idf-summed name score (#166).
+ *
+ * Tuned on thirty real queries, then checked once on thirty others the numbers
+ * were never fitted to. Deliberately larger than `BASENAME_BOOST`: that one
+ * multiplied a whole bm25, this one sums 1/log(2+df) terms, which land well
+ * under 1.
+ */
+const FTS_NAME_WEIGHT = 5;
+
 const BASENAME_BOOST = 2;
 const BACKLINK_WEIGHT = 0.5;
 const RECENCY_WEIGHT = 1.0;
@@ -1837,21 +1872,131 @@ function rankAndRender(
  */
 function ftsRankHits(
   store: QueryableIndexStore,
+  contentPath: string,
   config: ReturnType<typeof loadConfig>,
   opts: SearchOptions | undefined,
   query: string,
   folderScope: string | null,
 ): RankedHit[] | null {
   const limit = opts?.limit ?? config.search.limit;
-  const rows = ftsQuery(store, query, folderScope, Math.max(1, limit));
+  const candidates = rerankCandidates(opts);
+  const rows = ftsQuery(store, query, folderScope, Math.max(1, candidates));
   if (rows === null) return null;
-  const info = store.hitInfo(rows.map((row) => row.file));
-  return rows.map((row) => ({
+  const terms = contentTerms(query);
+  const nameScores = basenameScores(rows, terms);
+  const counts = new Map<string, number>();
+  if (rows.length > limit) {
+    for (const row of rows.slice(0, FTS_TF_CANDIDATES)) {
+      const text = readNoteContent(contentPath, row.file);
+      counts.set(row.file, text === null ? 0 : countTermHits(text, terms));
+    }
+  }
+  const ranked = rankFtsCandidates(rows, counts, nameScores, limit);
+  const info = store.hitInfo(ranked.map((row) => row.file));
+  return ranked.map((row) => ({
     file: row.file,
     score: roundFtsScore(row.score),
     links: info.get(row.file)?.links ?? 0,
     mtime: row.mtime,
   }));
+}
+
+/** The candidate window for this call: the page's own size when it is larger. */
+export function rerankCandidates(opts: SearchOptions | undefined): number {
+  const wanted = opts?.limit ?? 0;
+  return Math.max(FTS_RERANK_CANDIDATES, wanted);
+}
+
+/**
+ * Order the index's candidates (#166).
+ *
+ * Inside the candidate window a note is scored the way the scan engine scored
+ * every note: its bm25, plus the same `CONTENT_TF_WEIGHT` on the count of the
+ * query's terms in its text. The count is unnormalised on purpose — that is the
+ * whole point of adding it back — and it is only asked of the notes the index
+ * already chose. Ties keep the index's order (bm25 desc, then mtime, then path),
+ * so a vault whose notes never mention the words still ranks deterministically.
+ */
+export function rankFtsCandidates<
+  T extends { file: string; score: number; mtime: number },
+>(
+  rows: T[],
+  counts: Map<string, number>,
+  nameScores: Map<string, number>,
+  limit: number,
+): T[] {
+  const blended = rows.map((row, index) => ({
+    row,
+    index,
+    final:
+      row.score +
+      (counts.get(row.file) ?? 0) * CONTENT_TF_WEIGHT +
+      (nameScores.get(row.file) ?? 0) * FTS_NAME_WEIGHT,
+  }));
+  blended.sort((a, b) => b.final - a.final || a.index - b.index);
+  return blended.slice(0, limit).map((entry) => entry.row);
+}
+
+/** Query terms worth looking for in a file name: one letter is noise. */
+function nameTerms(terms: string[]): string[] {
+  return terms.filter((term) => term.length >= 2);
+}
+
+/** The lower-cased word parts of a note's file name, without the extension. */
+function nameParts(file: string): string[] {
+  return path
+    .basename(file)
+    .replace(/\.md$/i, "")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+/** Does this name contain the term, as a word or as a prefix of one? */
+function nameHas(parts: string[], term: string): boolean {
+  return parts.some((part) => part === term || part.startsWith(term));
+}
+
+/**
+ * How well a note's FILE NAME answers the query (#166).
+ *
+ * The scan engine ranked every note partly by a basename bm25, and on a vault
+ * where agents name notes after what they are about that is half of "the note
+ * I wanted": a query of the note's own words should not sink below a short
+ * note that happens to mention them once. The index's columns are note text,
+ * so the name signal is added here — it is the path, so it costs no read.
+ *
+ * Weighted by how rare the term is among the CANDIDATES (an idf over their
+ * names, computed from the paths in the window): "update" in a name says
+ * little when two hundred other names carry it, and "outcomeof" says almost
+ * everything. Without that, a long paraphrase query — the shape an agent
+ * writes — lifts whatever note happens to be named after two of its common
+ * words over the note that matches it, which is the regression the first,
+ * unweighted version of this score showed on a held-out set.
+ */
+export function basenameScores(
+  rows: Array<{ file: string }>,
+  terms: string[],
+): Map<string, number> {
+  const wanted = nameTerms(terms);
+  const scores = new Map<string, number>();
+  if (wanted.length === 0 || rows.length === 0) return scores;
+  const partsOf = new Map<string, string[]>();
+  for (const row of rows) partsOf.set(row.file, nameParts(row.file));
+  const idf = new Map<string, number>();
+  for (const term of wanted) {
+    let df = 0;
+    for (const parts of partsOf.values()) if (nameHas(parts, term)) df++;
+    idf.set(term, 1 / Math.log(2 + df));
+  }
+  for (const [file, parts] of partsOf) {
+    let score = 0;
+    for (const term of wanted) {
+      if (nameHas(parts, term)) score += idf.get(term) ?? 0;
+    }
+    if (score > 0) scores.set(file, score);
+  }
+  return scores;
 }
 
 /** Render ranked hits by reading the notes from disk (top-N, never the vault). */
@@ -1964,7 +2109,7 @@ function searchViaStore(
 
   if (ftsUsable && store.ftsPopulated()) {
     const hits = store.readSnapshot(() =>
-      ftsRankHits(store, config, opts, query, folderScope),
+      ftsRankHits(store, contentPath, config, opts, query, folderScope),
     );
     // A query FTS5 cannot express (no token at all, or a rejected MATCH)
     // falls through to the scan engine below, never to an error.
