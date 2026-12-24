@@ -1,5 +1,13 @@
 import { findAncestorVault } from "./utils/vault.js";
 
+/** A note's own size limit (max_chars), for the gate and for whoever puts a note into a chat. */
+export {
+  assertNoteSize,
+  NAPKIN_MAX_CHARS,
+  type NoteSize,
+  noteSize,
+  noteTooLong,
+} from "./utils/note-limit.js";
 /**
  * The slim '@cad0p/napkin/validate' entry: the frontmatter validator and
  * nothing else.

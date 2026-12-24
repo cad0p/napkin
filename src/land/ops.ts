@@ -1,4 +1,5 @@
 import { extractHeadings } from "../utils/markdown.js";
+import { noteTooLong } from "../utils/note-limit.js";
 import { resolveTemplateVariables } from "../utils/template-variables.js";
 import { hasControlCharacter } from "../utils/text.js";
 
@@ -78,6 +79,7 @@ export interface Conflict {
     | "anchor-missing"
     | "anchor-ambiguous"
     | "template-missing"
+    | "too-long"
     | "invalid-path"
     | "not-text"
     | "filter-failed"
@@ -737,6 +739,23 @@ export function applyOps(
             : "appended",
     });
   });
+  // After all of them: ops may pass the limit on the way (add, then cut).
+  if (conflicts.length === 0) {
+    for (const [path, content] of files) {
+      const previous = base.get(path);
+      if (content === previous) continue;
+      const detail = noteTooLong(path, content, previous);
+      if (detail === undefined) continue;
+      const opIndex = applied.findLast((op) => op.path === path)?.index;
+      conflicts.push({
+        kind: "ops",
+        path,
+        opIndex,
+        reason: "too-long",
+        detail,
+      });
+    }
+  }
   return { files, applied, conflicts };
 }
 

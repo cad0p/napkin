@@ -20,8 +20,8 @@ import { parseFrontmatter } from "./frontmatter.js";
  */
 export interface NoteIssue {
   severity: "error" | "warning";
-  /** Stable machine code: "fence", "yaml", "tag", "reference". */
-  code: "fence" | "yaml" | "tag" | "reference";
+  /** Stable machine code: "fence", "yaml", "tag", "reference", "size". */
+  code: "fence" | "yaml" | "tag" | "reference" | "size";
   /** The offending value, named. */
   message: string;
   /** What to write instead - the fix, not the complaint. */

@@ -72,7 +72,9 @@ Note template the same way. Ops apply in array order to the tree of commit (a). 
 on a moved file; a replace conflicts when its anchor is gone or ambiguous; a
 create on a path that now exists degrades to an append. An append whose text
 is already at the end of the file or section is reported already-present, so
-a retry cannot double the line. Paths are vault-relative markdown, never
+a retry cannot double the line. A note with max_chars in its frontmatter, and
+NAPKIN.md in the vault's root (1,200 when it says nothing), may not end up
+longer than that. Paths are vault-relative markdown, never
 absolute and never above the vault.
 
 topics: ops, commits, conflicts, status, retry`,
@@ -116,8 +118,9 @@ topics: ops, commits, conflicts, status, retry`,
          and its resolution is written raw too.
 
   ops    an op cannot be applied: path missing, heading missing or not
-         unique, anchor missing or ambiguous, template missing. Fix the ops
-         file (<scratch>/ops.json) and run the printed napkin land
+         unique, anchor missing or ambiguous, template missing, or the note
+         would be longer than its max_chars (shorten the text, or cut lines
+         with replace ops in the same file). Fix the ops file (<scratch>/ops.json) and run the printed napkin land
          --continue command (it carries --run).
 
 --continue re-fetches, rebuilds (a) and replays the ops on the fresh base.

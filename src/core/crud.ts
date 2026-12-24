@@ -5,6 +5,7 @@ import { listFiles, resolveFile } from "../utils/files.js";
 import { parseFrontmatter } from "../utils/frontmatter.js";
 import { type Ignorer, loadIgnorer } from "../utils/ignore.js";
 import { extractSection } from "../utils/markdown.js";
+import { assertNoteSize } from "../utils/note-limit.js";
 import { assertValidNote } from "../utils/note-validate.js";
 import { markSearchPathsDirty } from "../utils/search-freshness.js";
 import type { VaultInfo } from "../utils/vault.js";
@@ -192,6 +193,10 @@ export function createFile(v: VaultInfo, opts: CreateOptions): CreateResult {
   }
 
   assertValidNote(targetPath, content);
+  const replaced = fs.existsSync(fullPath)
+    ? fs.readFileSync(fullPath, "utf-8")
+    : undefined;
+  assertNoteSize(targetPath, content, replaced);
 
   fs.mkdirSync(path.dirname(fullPath), { recursive: true });
   fs.writeFileSync(fullPath, content);
@@ -215,8 +220,10 @@ export function appendFile(
   const fullPath = path.join(vaultPath, resolved.path);
   const existing = fs.readFileSync(fullPath, "utf-8");
   const separator = inline ? "" : "\n";
-  assertValidNote(resolved.path, existing + separator + content);
-  fs.writeFileSync(fullPath, existing + separator + content);
+  const appended = existing + separator + content;
+  assertValidNote(resolved.path, appended);
+  assertNoteSize(resolved.path, appended, existing);
+  fs.writeFileSync(fullPath, appended);
   markSearchPathsDirty(vaultPath, resolved.path);
 
   return resolved.path;
@@ -239,12 +246,12 @@ export function prependFile(
   const separator = inline ? "" : "\n";
 
   const { properties, body, raw } = parseFrontmatter(existing);
-  if (Object.keys(properties).length > 0) {
-    const frontmatter = `---\n${raw}\n---\n`;
-    fs.writeFileSync(fullPath, frontmatter + content + separator + body);
-  } else {
-    fs.writeFileSync(fullPath, content + separator + existing);
-  }
+  const prepended =
+    Object.keys(properties).length > 0
+      ? `---\n${raw}\n---\n${content}${separator}${body}`
+      : content + separator + existing;
+  assertNoteSize(resolved.path, prepended, existing);
+  fs.writeFileSync(fullPath, prepended);
   markSearchPathsDirty(vaultPath, resolved.path);
 
   return resolved.path;

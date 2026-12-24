@@ -31,6 +31,13 @@ export {
 } from "./utils/frontmatter.js";
 export type { Heading } from "./utils/markdown.js";
 export {
+  assertNoteSize,
+  NAPKIN_MAX_CHARS,
+  type NoteSize,
+  noteSize,
+  noteTooLong,
+} from "./utils/note-limit.js";
+export {
   assertValidNote,
   formatIssue,
   type NoteIssue,
