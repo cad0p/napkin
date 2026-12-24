@@ -36,8 +36,8 @@ export function noteSize(file: string, content: string): NoteSize {
 
 /**
  * What is wrong with the size of `content`, or undefined. A change that
- * makes a note shorter always passes: a note that is over its limit today
- * can be brought down in steps.
+ * doesn't make a note longer always passes: one that is over its limit today
+ * can still be corrected, and brought down in steps.
  */
 export function noteTooLong(
   file: string,
@@ -46,10 +46,10 @@ export function noteTooLong(
 ): string | undefined {
   const { length, limit } = noteSize(file, content);
   if (limit === undefined || length <= limit) return undefined;
-  if (previous !== undefined && length < noteSize(file, previous).length) {
+  if (previous !== undefined && length <= noteSize(file, previous).length) {
     return undefined;
   }
-  return `${file} would be ${length} characters and may have ${limit} (max_chars, without the frontmatter): shorten it by ${length - limit}`;
+  return `${file} would be ${length} characters and may have ${limit} (max_chars, without the frontmatter): shorten it by ${length - limit}, or move what not every reader needs into a note it links to`;
 }
 
 /** The write boundary of create, append and prepend. */

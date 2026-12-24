@@ -12,7 +12,7 @@ describe("a note's own size limit", () => {
       length: 10,
       limit: 10,
     });
-    expect(noteTooLong("NAPKIN.md", "x".repeat(1201))).toMatch(/by 1$/);
+    expect(noteTooLong("NAPKIN.md", "x".repeat(1201))).toMatch(/by 1,/);
     expect(noteTooLong("NAPKIN.md", "x".repeat(1200))).toBeUndefined();
     expect(noteTooLong("a/NAPKIN.md", "x".repeat(1201))).toBeUndefined();
     expect(noteTooLong("a.md", "x".repeat(9000))).toBeUndefined();
@@ -20,7 +20,8 @@ describe("a note's own size limit", () => {
 
   test("a note that is over today may get shorter in steps, never longer", () => {
     expect(noteTooLong("a.md", note(15), note(20))).toBeUndefined();
-    expect(noteTooLong("a.md", note(20), note(20))).toBeDefined();
+    expect(noteTooLong("a.md", note(20), note(20))).toBeUndefined();
+    expect(noteTooLong("a.md", note(21), note(20))).toBeDefined();
     expect(noteTooLong("a.md", note(12), note(10))).toBeDefined();
   });
 

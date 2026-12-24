@@ -84,7 +84,7 @@ export async function check(
         severity: "error",
         code: "size",
         message: tooLong,
-        hint: "it is put into every chat that reads it, so keep what every reader needs and move the rest into a note it links to.",
+        hint: "it is put into every chat that reads it.",
         line: 1,
         column: 1,
       });

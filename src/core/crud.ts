@@ -193,7 +193,10 @@ export function createFile(v: VaultInfo, opts: CreateOptions): CreateResult {
   }
 
   assertValidNote(targetPath, content);
-  assertNoteSize(targetPath, content);
+  const replaced = fs.existsSync(fullPath)
+    ? fs.readFileSync(fullPath, "utf-8")
+    : undefined;
+  assertNoteSize(targetPath, content, replaced);
 
   fs.mkdirSync(path.dirname(fullPath), { recursive: true });
   fs.writeFileSync(fullPath, content);
