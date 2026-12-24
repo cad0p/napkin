@@ -23,6 +23,7 @@ All notable changes to this project will be documented in this file.
 - *(search)* Store v3 with an FTS5 index built in a child process, behind search.engine (closes #142) ([#149](https://github.com/cad0p/napkin/pull/149))
 - *(search)* The FTS5 index answers by default, the scan engine becomes the opt-out (closes #164)
 - *(check)* One frontmatter validator for YAML, Obsidian+SilverBullet tags and references (closes #81)
+- *(notes)* Max_chars limits a note's own size, and NAPKIN.md has 1,200 (closes #172)
 
 ### 🐛 Bug Fixes
 
