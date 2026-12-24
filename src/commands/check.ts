@@ -8,6 +8,7 @@ import {
 } from "../utils/exit-codes.js";
 import { resolveFile, suggestFile } from "../utils/files.js";
 import { loadIgnorer } from "../utils/ignore.js";
+import { noteTooLong } from "../utils/note-limit.js";
 import {
   formatIssue,
   type NoteIssue,
@@ -76,6 +77,18 @@ export async function check(
     );
     const result = validateNote(content);
     const warnings: NoteIssue[] = [...result.warnings];
+    const tooLong = noteTooLong(resolved, content);
+    if (tooLong !== undefined) {
+      result.ok = false;
+      result.errors.push({
+        severity: "error",
+        code: "size",
+        message: tooLong,
+        hint: "it is put into every chat that reads it, so keep what every reader needs and move the rest into a note it links to.",
+        line: 1,
+        column: 1,
+      });
+    }
 
     for (const target of referencesOf(content)) {
       const candidates = [
@@ -117,8 +130,8 @@ export async function check(
   output(opts, {
     json: () => report,
     human: () => {
-      if (failed) error("frontmatter check failed");
-      else process.stdout.write("every note checked has valid frontmatter\n");
+      if (failed) error("note check failed");
+      else process.stdout.write("every note checked is valid\n");
     },
   });
 
