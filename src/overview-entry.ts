@@ -1,6 +1,7 @@
 import {
   getOverview,
   type OverviewFolder,
+  type OverviewProblem,
   type VaultOverview,
 } from "./core/overview.js";
 import { findVault, type VaultInfo } from "./utils/vault.js";
@@ -25,7 +26,7 @@ export interface OverviewOptions {
   maxRows?: number;
 }
 
-export type { OverviewFolder, VaultOverview };
+export type { OverviewFolder, OverviewProblem, VaultOverview };
 
 /**
  * `getOverview` plus the vault root — the body shared by

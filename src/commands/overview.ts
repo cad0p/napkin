@@ -1,3 +1,4 @@
+import type { OverviewProblem } from "../core/overview.js";
 import { Napkin } from "../sdk.js";
 import {
   bold,
@@ -6,6 +7,13 @@ import {
   output,
   warn,
 } from "../utils/output.js";
+
+const PROBLEMS: Record<OverviewProblem["state"], string> = {
+  rebuilt: "The overview's database was unusable and has been rebuilt",
+  outdated:
+    "Another process holds the overview's database: this is the last saved overview",
+  unsaved: "The overview could not be saved, so each run builds it again",
+};
 
 export async function overview(
   opts: OutputOptions & {
@@ -28,6 +36,10 @@ export async function overview(
 
   for (const w of result.warnings ?? []) {
     warn(w);
+  }
+  if (result.problem) {
+    const { state, reason } = result.problem;
+    warn(`${PROBLEMS[state]} (${reason})`);
   }
 
   output(opts, {
