@@ -119,6 +119,15 @@ const SCHEMA_VERSION = 2;
  */
 export const ORD_GAP = 1 << 20;
 
+/**
+ * Page cache of a run that writes many notes, taken only as it is used. Their
+ * rows land all over the term indexes, so a cache smaller than the database
+ * writes the same pages out again and again, and the run then waits for the
+ * disk: at 16 MB a 360 MB database cost over 5 GB of writes and took minutes,
+ * at 512 MB 1.4 GB and 21 s (#175). Such runs are rare; the others keep 2 MB.
+ */
+const BULK_CACHE_KIB = 512 * 1024;
+
 let busyTimeoutMs = 5000;
 /** Test seam: SQLite busy timeout in ms (default 5000). */
 export function setOverviewBusyTimeoutForTests(ms: number): void {
@@ -1279,14 +1288,10 @@ export class SqliteOverviewStore {
    * resetData: the whole store is rebuilt folder by folder in batches, and
    * every batch interns through SQL — there is no in-memory dictionary, so
    * the UNIQUE term index must exist while the terms load (the table is
-   * empty here, so creating it is free). The page cache is raised to 16 MB
-   * for this transaction only: the measured optimum for bulk row loads
-   * (r3 migrate2: 11 s at 16 MB vs 15 s at 2 MB, and a larger cache only
-   * adds RSS). endColdBuild restores the 2 MB default.
+   * empty here, so creating it is free).
    */
   beginColdBuild(): void {
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS terms_term ON terms(term)");
-    this.db.exec("PRAGMA cache_size = -16384");
     this.cold = true;
     this.coldSeen = new Uint32Array(coldFilterBits >>> 5);
   }
@@ -1296,6 +1301,15 @@ export class SqliteOverviewStore {
     this.coldSeen = null;
     if (!this.cold || this.closed) return;
     this.cold = false;
+  }
+
+  /** Raise the page cache for this transaction (see BULK_CACHE_KIB). */
+  beginBulkWrite(): void {
+    this.db.exec(`PRAGMA cache_size = -${BULK_CACHE_KIB}`);
+  }
+
+  /** Back to the usual cache; a rolled-back run closes the database instead. */
+  endBulkWrite(): void {
     this.db.exec("PRAGMA cache_size = -2048");
   }
 

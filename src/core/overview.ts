@@ -956,6 +956,9 @@ interface OverviewRows {
   warnings: string[];
 }
 
+/** From how many notes to write a run gets the large page cache. */
+const BULK_NOTES = 256;
+
 /**
  * Bring the stored rows up to date and read the overview from them.
  *
@@ -1065,6 +1068,11 @@ function syncAndRead(
     foldersToDelete.length > 0 ||
     dfDepthMismatch
   ) {
+    let writes = 0;
+    for (const f of toAggregate) writes += folderFiles.get(f)?.length ?? 0;
+    for (const ops of deltas.values()) writes += ops.size;
+    const bulk = writes > BULK_NOTES;
+    if (bulk) store.beginBulkWrite();
     if (wipe) {
       store.resetData(
         OVERVIEW_CACHE_VERSION,
@@ -1205,6 +1213,7 @@ function syncAndRead(
     for (const folder of foldersToDelete) store.deleteFolder(folder);
     if (wipe) store.rebuildDft(maxDepth);
     store.endColdBuild();
+    if (bulk) store.endBulkWrite();
     globalScratch = new Int32Array(0);
     syncStats.whole = toAggregate;
     syncStats.delta = [...deltas.keys()];
