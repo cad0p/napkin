@@ -96,9 +96,21 @@ re-tokenization of that note plus a per-note delta on the rows of the terms
 it touches — the first-seen keys reproduce the exact term order a cold
 build produces — and keywords are scored with a top-k query per shown
 folder. The schema-v1 store of older versions (`overview-v2.db`) is
-migrated into a copy on first use and left in place for them. The JSON
-`overview-folders-cache.json` remains only as the fallback for
-environments where `node:sqlite` is unavailable.
+migrated into a copy on first use and left in place for them.
+
+One transaction covers reading the stored notes, writing the changes and
+scoring (#174): every process builds the overview on its own, and a note two
+of them see as new must be added by one.
+
+There is no second store to fall back to (#175). When the database fails, the
+overview is still built, and its `problem` field says what happened (the CLI
+prints it as a warning):
+
+- `rebuilt`: the stored data was unusable and was built again from the notes.
+- `outdated`: another process holds the database, so this is the last saved
+  overview. With none saved, the run waits for the other process.
+- `unsaved`: the database can't be written (a read-only vault), so the
+  overview was built in a temporary one and every run builds it again.
 
 A cold build (first run, a new store format, or an ignore/templates
 change) and any folder with no stored rows are built in batches (#131):

@@ -309,7 +309,7 @@ describe("cold batch build (#131)", () => {
   test("internList gives a repeated term one id (no UNIQUE failure)", () => {
     const v = vault(fixture());
     overview(v);
-    const store = createOverviewStore(v.vaultPath) as SqliteOverviewStore;
+    const store = createOverviewStore(v.vaultPath);
     expect(store).not.toBeNull();
     const before = store.maxTermId();
     const g = store.internList(["zz dup", "zz other", "zz dup"]);
@@ -451,7 +451,7 @@ describe("cold build memory (#131)", () => {
       },
     );
     const result = JSON.parse(out.trim().split("\n").pop() ?? "{}");
-    // Every folder was built through the SQLite store (no JSON fallback).
+    // Every folder was built through the SQLite store.
     expect(result).toEqual({ rows: 60, whole: 60, warnings: [] });
     const sqlite = loadSqlite();
     if (sqlite === null) throw new Error("node:sqlite unavailable");

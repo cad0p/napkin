@@ -11,7 +11,6 @@ import {
 } from "../core/overview.js";
 import {
   createOverviewStore,
-  lastOverviewOpenError,
   ORD_GAP,
   resetOverviewStoresForTests,
   SqliteOverviewStore,
@@ -142,7 +141,7 @@ function i32(u: Uint8Array): Int32Array {
  * and dft equals a recount over the folders at depth ≤ meta.df_depth.
  */
 function expectStoreConsistent(v: TempVault): void {
-  const store = createOverviewStore(v.vaultPath) as SqliteOverviewStore;
+  const store = createOverviewStore(v.vaultPath);
   expect(store).not.toBeNull();
   const meta = store.metaState();
   const bound = meta.dfDepth ?? 0;
@@ -317,7 +316,7 @@ describe("overview store schema v2 (#125)", () => {
     expectStoreConsistent(v);
   });
 
-  test("a locked v1 file is neither parked nor migrated: this run falls back", () => {
+  test("a locked v1 file is neither parked nor migrated: the open throws busy", () => {
     const { v, v1Path } = fixtureVaultWithV1();
     const sqlite = loadSqlite() as NonNullable<ReturnType<typeof loadSqlite>>;
     // A writer mid-commit in rollback-journal mode excludes readers.
@@ -326,7 +325,9 @@ describe("overview store schema v2 (#125)", () => {
     holder.exec("BEGIN EXCLUSIVE");
     setOverviewBusyTimeoutForTests(50);
     try {
-      expect(SqliteOverviewStore.open(v.vaultPath)).toBeNull();
+      expect(() => SqliteOverviewStore.open(v.vaultPath)).toThrow(
+        /locked|busy/i,
+      );
       const files = cacheFiles(v.vaultPath);
       expect(files.some((f) => f.includes(".corrupt-"))).toBe(false);
       expect(files.some((f) => f.includes(".migrating-"))).toBe(false);
@@ -337,13 +338,11 @@ describe("overview store schema v2 (#125)", () => {
       setOverviewBusyTimeoutForTests(5000);
     }
     // Lock released: the next run migrates.
-    const s = SqliteOverviewStore.open(v.vaultPath);
-    expect(s).not.toBeNull();
-    s?.close();
+    SqliteOverviewStore.open(v.vaultPath).close();
     expect(userVersion(v.vaultPath, V2_FILE)).toBe(2);
   });
 
-  test("a locked store file is never parked (busy open returns null)", () => {
+  test("a locked store file is never parked (the open throws busy)", () => {
     const v = vault(FIXTURE);
     getOverview(v.vaultPath, v.vaultPath);
     resetOverviewStoresForTests();
@@ -357,8 +356,9 @@ describe("overview store schema v2 (#125)", () => {
     holder.exec("CREATE TABLE IF NOT EXISTS held(x)");
     setOverviewBusyTimeoutForTests(50);
     try {
-      expect(SqliteOverviewStore.open(v.vaultPath)).toBeNull();
-      expect(lastOverviewOpenError()).toMatch(/locked|busy/i);
+      expect(() => SqliteOverviewStore.open(v.vaultPath)).toThrow(
+        /locked|busy/i,
+      );
       expect(cacheFiles(v.vaultPath).some((f) => f.includes(".corrupt-"))).toBe(
         false,
       );
@@ -370,7 +370,7 @@ describe("overview store schema v2 (#125)", () => {
     expectStoreConsistent(v);
   });
 
-  test("a write-locked WAL store opens without parking; the write falls back", () => {
+  test("a write-locked WAL store opens without parking; the run gives the saved overview", () => {
     const v = vault(FIXTURE);
     const first = getOverview(v.vaultPath, v.vaultPath);
     resetOverviewStoresForTests();
@@ -381,17 +381,16 @@ describe("overview store schema v2 (#125)", () => {
     holder.exec("CREATE TABLE IF NOT EXISTS held(x)");
     setOverviewBusyTimeoutForTests(50);
     try {
-      const s = SqliteOverviewStore.open(v.vaultPath);
-      expect(s).not.toBeNull();
-      s?.close();
-      // A miss needs the write lock: this run falls back to the JSON path,
-      // with the same output, and nothing is parked.
+      SqliteOverviewStore.open(v.vaultPath).close();
+      // A miss needs the write lock, and nothing is parked.
       fs.writeFileSync(
         path.join(v.vaultPath, "beta/extra.md"),
         "# Extra\nledger addendum",
       );
       const out = getOverview(v.vaultPath, v.vaultPath);
-      expect(out.overview.length).toBe(first.overview.length);
+      const { problem, ...rest } = out;
+      expect(rest).toEqual(first);
+      expect(problem?.state).toBe("outdated");
       expect(cacheFiles(v.vaultPath).some((f) => f.includes(".corrupt-"))).toBe(
         false,
       );
@@ -422,11 +421,8 @@ describe("overview store schema v2 (#125)", () => {
       "# Gamma\nunprecedented zymurgic quixotism",
     );
     const incremental = getOverview(v.vaultPath, v.vaultPath);
-    // The delta committed through the store — no JSON fallback.
+    // The delta committed: not a rebuild.
     expect(_lastOverviewSyncStats().delta).toEqual(["alpha"]);
-    expect(
-      fs.existsSync(path.join(v.vaultPath, "overview-folders-cache.json")),
-    ).toBe(false);
     const after = rawDb(v.vaultPath);
     expect(
       after

@@ -18,16 +18,13 @@ import { loadSqlite, type SqliteModule } from "./sqlite-loader.js";
  * on-disk schema, so napkin versions on different schemas (pi's pinned copy
  * and the CLI, say) each keep their own file instead of parking and
  * rebuilding each other's: schema v1 (#118) lives in `overview-v2.db`,
- * schema v2 (#125) in `overview-v3.db`. It replaces
- * `overview-folders-cache.json` as the per-folder data store — the JSON
- * file stays only as the fallback for environments where SQLite cannot be
- * used, the same rule the search store follows.
+ * schema v2 (#125) in `overview-v3.db`.
  *
  * The #86 folder cache re-tokenized every note of a folder when one note
  * changed: a miss touching a 2,000-note folder re-read and re-tokenized all
  * of them. This store keeps ONE ROW PER NOTE with the note's term data as a
  * blob, so a changed folder re-aggregates from its notes' blobs in sorted
- * path order — which reproduces buildFolderData's term order exactly (the
+ * path order — which keeps the term order of a cold build exactly (the
  * file list is sorted path order; the folder Map's insertion order is
  * (note rank, first-seen position within the note)) — and re-tokenizes only
  * the notes whose (mtime, size) actually changed.
@@ -44,8 +41,7 @@ import { loadSqlite, type SqliteModule } from "./sqlite-loader.js";
  *                                           included); ids carry no meaning
  *                                           beyond identity within this DB
  *   notes(path, folder, mtime, size,        one row per note; (mtime, size)
- *         skip, tags, heads, data, ord)     is the freshness key (the same
- *                                           pair the JSON folder sig uses).
+ *         skip, tags, heads, data, ord)     is the freshness key.
  *                                           skip=1 marks a malformed-
  *                                           frontmatter note; tags is JSON,
  *                                           heads is JSON
@@ -101,10 +97,11 @@ import { loadSqlite, type SqliteModule } from "./sqlite-loader.js";
  * builds `overview-v3.db`; the v1 file stays for older napkin versions.
  *
  * The DB is disposable: open failure, corruption, or a schema-version
- * mismatch renames the file aside and recreates it; a second failure makes
- * `open()` return null so `createOverviewStore` falls back to the JSON
- * folder cache. A BUSY/locked database is never parked — another process
- * holds it and it is healthy — `open()` returns null for this run instead.
+ * mismatch renames the file aside and recreates it, and a second failure
+ * throws. A BUSY/locked database is never parked — another process holds it
+ * and it is healthy — so `open()` throws the busy error. What a run does
+ * about either is decided in one place, getOverview (#175): there is no
+ * second store that could hide a broken one.
  */
 
 type DatabaseSync = import("node:sqlite").DatabaseSync;
@@ -1232,7 +1229,7 @@ export class SqliteOverviewStore {
   /**
    * The validation keys the stored data was built under: the folder-data
    * format version, the ignore fingerprint, and the templates folder. A
-   * mismatch means the whole store is a miss — like the JSON cache, it is
+   * mismatch means the whole store is a miss: it is
    * discarded wholesale rather than partially trusted. df_depth is the
    * depth bound dft currently counts folders under.
    */
@@ -1372,8 +1369,8 @@ export class SqliteOverviewStore {
       list[a] < list[b] ? -1 : list[a] > list[b] ? 1 : 0,
     );
     // The list is meant to be distinct; a repeated term must still get one
-    // id, not a second insert that fails the UNIQUE index and rolls the run
-    // back into the JSON fallback.
+    // id, not a second insert that fails the UNIQUE index and undoes
+    // the run.
     const unique: string[] = [];
     const first = this.maxId + 1;
     for (let j = 0; j < missing.length; j++) {
@@ -2090,7 +2087,7 @@ export class SqliteOverviewStore {
   /** Park a database a query found unusable aside, so the next open rebuilds. */
   discard(): void {
     this.closeDb();
-    parkAside(this.dbPath);
+    if (this.dbPath !== "") parkAside(this.dbPath);
   }
 
   /** Close the underlying database handle (tests; stores are cached). */

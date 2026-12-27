@@ -187,7 +187,7 @@ function rowSnapshot(vaultPath: string, bound: number) {
 
 /** Every folder's cand rows equal the oracle; dft equals a recount. */
 function expectOracleConsistent(v: TempVault): void {
-  const store = createOverviewStore(v.vaultPath) as SqliteOverviewStore;
+  const store = createOverviewStore(v.vaultPath);
   expect(store).not.toBeNull();
   const bound = store.metaState().dfDepth ?? 0;
   const byFolder = new Map<string, string[]>();

@@ -209,18 +209,19 @@ function groupFilesByFolder(
 
 // ─── SQLite-backed pipeline (#118) ─────────────────────────────────
 //
-// The same collect → collapse → TF-IDF pipeline as above, but the per-folder
+// Collect → collapse → TF-IDF. The per-folder
 // data lives in .napkin/cache/overview-v3.db (SqliteOverviewStore): one row
 // PER NOTE holding that note's term data as an Int32 blob, plus one derived
 // row per folder. A miss re-tokenizes only notes whose (mtime, size)
 // changed and re-aggregates each touched folder from its notes' blobs in
-// sorted path order — which reproduces buildFolderData's term order exactly
+// sorted path order — which keeps the term order of a cold build exactly
 // (the file list is sorted path order, and the folder Map's insertion order
 // is (note rank, first-seen position within the note)). Document frequency
 // is recomputed on every miss from the folders' tfids blobs, so it is exact
 // by construction — no stored df to keep in sync.
 //
-// Byte-identity invariants against the in-memory path:
+// Byte-identity invariants, checked against the in-memory pipeline kept in
+// src/core/__tests__/overview-original.ts:
 //  - note blob order: non-heading weighted terms then body terms, each in
 //    the note's own first-seen order (filename, title, frontmatter, body;
 //    then heading lines, then body).
@@ -229,7 +230,7 @@ function groupFilesByFolder(
 //  - candidate order: the tf order filtered by isCandidateKeyword — every
 //    input is folder-local, so the filter runs at aggregation time.
 //  - merge order: collapse children merge in folder-listing order, parent
-//    row first, exactly like mergeFolderData.
+//    row first.
 
 /**
  * Reinterpret a SQLite blob as Int32 pairs. node:sqlite returns Uint8Arrays
@@ -278,8 +279,7 @@ const SKIPPED_TOKENS: NoteTokens = {
 };
 
 /**
- * One note's term data — exactly the slices buildFolderData computes for a
- * file: non-heading weighted counts (filename ×2, title ×2, frontmatter ×2,
+ * One note's term data: non-heading weighted counts (filename ×2, title ×2, frontmatter ×2,
  * body ×1) in first-seen order, body counts (heading lines then body text)
  * in first-seen order, the note's tags, and per-unique-heading-text term
  * lists in first-seen order. Term text only: encodeNote maps it to ids.
@@ -585,7 +585,7 @@ export function _aggregateFolder(
   };
 }
 
-/** Stable top-60 of a flat (id, count) pair list — topTermPairs' contract. */
+/** Stable top-60 of a flat (id, count) pair list. */
 function topTermPairsArray(pairs: number[] | Int32Array): Int32Array {
   const idx: number[] = [];
   for (let i = 0; i < pairs.length; i += 2) idx.push(i);
@@ -654,7 +654,7 @@ function folderDataOf(
   };
 }
 
-/** Merge id-space folder data — mergeFolderData's exact semantics. */
+/** Merge id-space folder data: counts add up, tags and terms unite. */
 function mergeIdFolderData(items: IdFolderData[]): IdFolderData {
   const head = new Map<number, number>();
   const headOnly = new Set<number>();
@@ -694,7 +694,7 @@ function mergeIdFolderData(items: IdFolderData[]): IdFolderData {
   };
 }
 
-/** Cosine over two flat top-N (id, count) pair lists — tfCosine's math. */
+/** Cosine over two flat top-N (id, count) pair lists. */
 function topPairsCosine(a: Int32Array, b: Int32Array): number {
   const bMap = new Map<number, number>();
   for (let i = 0; i < b.length; i += 2) bMap.set(b[i], b[i + 1]);
@@ -712,8 +712,7 @@ function topPairsCosine(a: Int32Array, b: Int32Array): number {
 }
 
 /**
- * Score a folder's (id, tf) pairs and select keywords — id-space
- * extractKeywordsTFIDF. The pairs arrive in first-occurrence order, which
+ * Score a folder's (id, tf) pairs (TF-IDF) and select keywords. The pairs arrive in first-occurrence order, which
  * is behavior: the score sort is stable, so ties break identically to the
  * Map-order pipeline. Term text is resolved only for the ~maxKeywords
  * selected ids and the unigram parts of selected bigrams.
@@ -810,12 +809,16 @@ type NoteOp = "add" | "edit" | "del";
 /** What the last store sync did — a test seam (#126): which folders were
  *  aggregated whole vs updated by per-note deltas, how many later notes
  *  the orphan scans read, and how many folder renumbers ran. */
-const syncStats = {
-  whole: [] as string[],
-  delta: [] as string[],
-  orphanScans: 0,
-  renumbers: 0,
-};
+const syncStats = nothingSynced();
+
+function nothingSynced() {
+  return {
+    whole: [] as string[],
+    delta: [] as string[],
+    orphanScans: 0,
+    renumbers: 0,
+  };
+}
 
 /** Test-only: the last store sync's statistics (see syncStats). */
 export function _lastOverviewSyncStats(): Readonly<typeof syncStats> {
@@ -1041,10 +1044,7 @@ function syncAndRead(
   }
   for (const folder of whole) deltas.delete(folder);
   const toAggregate = [...folderFiles.keys()].filter((f) => whole.has(f));
-  syncStats.whole = [];
-  syncStats.delta = [];
-  syncStats.orphanScans = 0;
-  syncStats.renumbers = 0;
+  Object.assign(syncStats, nothingSynced());
   const foldersToDelete: string[] = [];
   for (const folder of storedFolders.keys()) {
     // Beyond-depth rows are carried over: the bounded walk cannot verify
@@ -1093,7 +1093,7 @@ function syncAndRead(
       const tags = new Set<string>();
       const warn: string[] = [];
       // Notes aggregate in path order, ord spaced 2^20 — the first-seen
-      // keys (nord/npos, hord/hpos) reproduce buildFolderData's tf order
+      // keys (nord/npos, hord/hpos) reproduce that tf order
       // exactly. Batches of up to COLD_BATCH notes (or COLD_BATCH_TERMS
       // distinct terms) are tokenized, then interned through SQL in one
       // lookup (#131): no whole-vault dictionary.
@@ -1234,7 +1234,7 @@ function syncAndRead(
     dfDelta.set(id, (dfDelta.get(id) ?? 0) + by);
   };
 
-  // ── Collapse decision (mirror of collapseHomogeneousSiblings) ──
+  // ── Collapse decision ──
   const removed = new Set<string>();
   const mergedData = new Map<string, IdFolderData>();
   const collapsedCounts = new Map<string, number>();
@@ -1332,7 +1332,7 @@ function syncAndRead(
     for (let i = 0; i < data.tf.length; i += 2) bump(data.tf[i], 1);
   }
 
-  // ── Final row list (same ordering rules as buildOverviewRows) ──
+  // ── Final row list ──
   interface Entry {
     path: string;
     notes: number;
@@ -1453,7 +1453,7 @@ function buildThroughStore(
     } catch (err) {
       store.endWrite(false);
       globalScratch = new Int32Array(0);
-      Object.assign(syncStats, NOTHING_SYNCED);
+      Object.assign(syncStats, nothingSynced());
       // The connection may still know statements and ids of the undone write.
       if (isOverviewStoreCorrupt(err)) store.discard();
       else store.release();
@@ -1514,8 +1514,8 @@ interface OverviewFileSig {
  * fingerprints independently.
  *
  * The walk is bounded to maxDepth: notes in folders deeper than the
- * configured overview depth can never reach the output (collectFolderData
- * only builds folders up to maxDepth, and the collapse only sees that set),
+ * configured overview depth can never reach the output (only
+ * folders up to maxDepth are built, and the collapse only sees that set),
  * so they are not walked, not statted, and do not feed either fingerprint —
  * a deep write no longer invalidates a shallow result (#117). The bound uses
  * walkDir's shouldEnter, so symlink and ignore semantics are unchanged.

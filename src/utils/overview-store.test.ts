@@ -5,14 +5,10 @@ import { getOverview } from "../core/overview.js";
 import {
   createOverviewStore,
   resetOverviewStoresForTests,
-  SqliteOverviewStore,
+  type SqliteOverviewStore,
 } from "./overview-store.js";
 import { loadSqlite } from "./sqlite-store.js";
-import {
-  createTempVault,
-  dropOverviewStoreFiles,
-  useJsonOverviewStore,
-} from "./test-helpers.js";
+import { createTempVault, dropOverviewStoreFiles } from "./test-helpers.js";
 
 /**
  * The SQLite per-note overview store (#118): per-note re-tokenization,
@@ -51,9 +47,7 @@ function vault(files: Record<string, string>): TempVault {
 }
 
 function store(v: TempVault): SqliteOverviewStore {
-  const s = createOverviewStore(v.vaultPath);
-  expect(s).toBeInstanceOf(SqliteOverviewStore);
-  return s as SqliteOverviewStore;
+  return createOverviewStore(v.vaultPath);
 }
 
 function writeNote(vaultPath: string, file: string, content: string): void {
@@ -192,36 +186,6 @@ describe("SqliteOverviewStore", () => {
     expect(s.flagForTests("levain hydration")).toBe(1);
   });
 
-  test("JSON fallback produces the identical overview", () => {
-    const vSql = vault(FIXTURE);
-    const viaSqlite = getOverview(vSql.vaultPath, vSql.vaultPath);
-    // The default path did not write the legacy file.
-    expect(
-      fs.existsSync(path.join(vSql.vaultPath, "overview-folders-cache.json")),
-    ).toBe(false);
-
-    const vJson = vault(FIXTURE);
-    useJsonOverviewStore(vJson.vaultPath);
-    const viaJson = getOverview(vJson.vaultPath, vJson.vaultPath);
-    expect(
-      fs.existsSync(path.join(vJson.vaultPath, "overview-folders-cache.json")),
-    ).toBe(true);
-
-    expect(JSON.stringify(viaSqlite)).toBe(JSON.stringify(viaJson));
-
-    // And a mutation+incremental run still agrees across the two stores.
-    for (const v of [vSql, vJson]) {
-      writeNote(
-        v.vaultPath,
-        "beta/extra.md",
-        "# Extra\ninvoice dunning reminders reconciliation overdue",
-      );
-    }
-    const s2 = getOverview(vSql.vaultPath, vSql.vaultPath);
-    const j2 = getOverview(vJson.vaultPath, vJson.vaultPath);
-    expect(JSON.stringify(s2)).toBe(JSON.stringify(j2));
-  });
-
   test("a garbage database file is parked aside and rebuilt", () => {
     const v = vault(FIXTURE);
     const first = getOverview(v.vaultPath, v.vaultPath);
@@ -232,7 +196,9 @@ describe("SqliteOverviewStore", () => {
     // Remove the whole-result cache so the run must consult the store.
     fs.rmSync(path.join(v.vaultPath, "overview-cache.json"), { force: true });
     const second = getOverview(v.vaultPath, v.vaultPath);
-    expect(second).toEqual(first);
+    const { problem, ...rest } = second;
+    expect(rest).toEqual(first);
+    expect(problem?.state).toBe("rebuilt");
     expect(fs.existsSync(dbPath)).toBe(true);
     expect(
       fs
@@ -260,7 +226,9 @@ describe("SqliteOverviewStore", () => {
     // Remove the whole-result cache so the run must consult the store.
     fs.rmSync(path.join(v.vaultPath, "overview-cache.json"), { force: true });
     const second = getOverview(v.vaultPath, v.vaultPath);
-    expect(second).toEqual(first);
+    const { problem, ...rest } = second;
+    expect(rest).toEqual(first);
+    expect(problem?.state).toBe("rebuilt");
     expect(store(v).folderForTests("alpha")).toBeDefined();
   });
 

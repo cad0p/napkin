@@ -4,9 +4,9 @@ import { describe, expect, test } from "vitest";
 import {
   createTempVault,
   dropOverviewStoreFiles,
-  useJsonOverviewStore,
+  resetOverviewIndexForTests,
 } from "../utils/test-helpers.js";
-import { getOverview } from "./overview.js";
+import { _lastOverviewSyncStats, getOverview } from "./overview.js";
 
 /**
  * Incremental-path tests: the per-folder cache must be indistinguishable from
@@ -14,15 +14,11 @@ import { getOverview } from "./overview.js";
  *
  * Every test computes the overview once (cold, writing the cache), mutates the
  * vault, computes again (where the per-folder layer decides what to rebuild),
- * then clears both cache files and recomputes cold on the mutated vault. The
+ * then drops the store and the saved result and recomputes cold on the mutated vault. The
  * incremental result must deep-equal the cold one — for edits, adds, removes,
  * folder deletes/adds, option changes, and ignore-rule changes.
  *
- * #118 moved the default per-folder store to SQLite
- * (.napkin/cache/overview-v3.db). Tests that assert on the JSON cache FILE
- * (overview-folders-cache.json — its bytes, its mtime, its compaction) pin the
- * vault to the JSON fallback via useJsonOverviewStore; behavioral tests run
- * the default store. overview-store.test.ts covers the SQLite side directly.
+ * overview-store.test.ts looks at the store's rows directly.
  *
  * Notes are well-formed markdown on purpose: gray-matter memoizes by content
  * string (see overview.equivalence.test.ts), so re-parsing identical content
@@ -57,64 +53,15 @@ for (let i = 0; i < 6; i++) {
 }
 
 const RESULT_CACHE = "overview-cache.json";
-const FOLDERS_CACHE = "overview-folders-cache.json";
 
-function cacheFiles(vaultPath: string): { result: string; folders: string } {
-  return {
-    result: path.join(vaultPath, RESULT_CACHE),
-    folders: path.join(vaultPath, FOLDERS_CACHE),
-  };
+function resultFile(vaultPath: string): string {
+  return path.join(vaultPath, RESULT_CACHE);
 }
 
 /** Cold recomputation of the current vault state: all caches removed first. */
 function cold(vaultPath: string, opts?: Parameters<typeof getOverview>[2]) {
   dropOverviewStoreFiles(vaultPath);
   return getOverview(vaultPath, vaultPath, opts);
-}
-
-interface CachedEntryShape {
-  sig: string;
-  n: number;
-  tf: number[];
-  body: number[];
-  head: number[];
-  headOnly: number[];
-  tags: string[];
-  warn: string[];
-}
-
-/** The persisted per-folder cache, as written to disk. */
-function readFoldersCache(vaultPath: string): {
-  terms: string[];
-  folders: Record<string, CachedEntryShape>;
-} {
-  return JSON.parse(fs.readFileSync(cacheFiles(vaultPath).folders, "utf-8"));
-}
-
-/**
- * Semantic view of a cache entry: dictionary indices resolved to terms, so
- * two encodings of the same FolderData compare equal (rebuilding one folder
- * interns new terms and compacts the dictionary, which renumbers indices
- * without changing what any entry means).
- */
-function decodeEntry(entry: CachedEntryShape, terms: string[]) {
-  const pairs = (flat: number[]) => {
-    const out: [string, number][] = [];
-    for (let i = 0; i < flat.length; i += 2) {
-      out.push([terms[flat[i]], flat[i + 1]]);
-    }
-    return out;
-  };
-  return {
-    sig: entry.sig,
-    n: entry.n,
-    tf: pairs(entry.tf),
-    body: pairs(entry.body),
-    head: pairs(entry.head),
-    headOnly: entry.headOnly.map((index) => terms[index]),
-    tags: entry.tags,
-    warn: entry.warn,
-  };
 }
 
 function writeNote(vaultPath: string, file: string, content: string): void {
@@ -126,8 +73,6 @@ function writeNote(vaultPath: string, file: string, content: string): void {
 type Mutation = {
   name: string;
   apply: (vaultPath: string) => void;
-  /** Folder expected to be rebuilt by the mutation. */
-  rebuilt: string;
 };
 
 const MUTATIONS: Mutation[] = [
@@ -139,7 +84,6 @@ const MUTATIONS: Mutation[] = [
         "alpha/kubernetes.md",
         "# Cluster\nkubernetes ingress routing sourdough fermentation hydration",
       ),
-    rebuilt: "alpha",
   },
   {
     name: "add a note to an existing folder",
@@ -149,17 +93,14 @@ const MUTATIONS: Mutation[] = [
         "beta/invoices.md",
         "# Invoices\ninvoice numbering dunning reminders reconciliation",
       ),
-    rebuilt: "beta",
   },
   {
     name: "delete a note, leaving the folder in place",
     apply: (v) => fs.rmSync(path.join(v, "gamma/sourdough.md")),
-    rebuilt: "gamma",
   },
   {
     name: "delete every note in a folder (the folder disappears)",
     apply: (v) => fs.rmSync(path.join(v, "gamma"), { recursive: true }),
-    rebuilt: "gamma",
   },
   {
     name: "add a new folder",
@@ -169,21 +110,17 @@ const MUTATIONS: Mutation[] = [
         "delta/telescope.md",
         "# Optics\ntelescope collimation reflector focal ratio astrophotography",
       ),
-    rebuilt: "delta",
   },
 ];
 
 describe("per-folder overview cache", () => {
   test.each(MUTATIONS)(
     "one folder changed ($name): incremental ≡ cold",
-    ({ apply, rebuilt }) => {
+    ({ apply }) => {
       const vault = createTempVault(FIXTURE);
-      // White-box assertions read the JSON cache file — pin the fallback.
-      useJsonOverviewStore(vault.vaultPath);
       try {
         const before = getOverview(vault.vaultPath, vault.vaultPath);
         expect(before.overview.length).toBeGreaterThan(0);
-        const cacheBefore = readFoldersCache(vault.vaultPath);
 
         apply(vault.vaultPath);
         const incremental = getOverview(vault.vaultPath, vault.vaultPath);
@@ -192,26 +129,6 @@ describe("per-folder overview cache", () => {
         // JSON-level equality: byte-identical output, list order included.
         expect(JSON.stringify(incremental)).toBe(JSON.stringify(coldResult));
         expect(incremental).toEqual(coldResult);
-
-        // The white-box half: the untouched folders kept their cached
-        // FolderData (semantically identical — the dictionary may renumber),
-        // and the changed folder's fingerprint moved.
-        const cacheAfter = readFoldersCache(vault.vaultPath);
-        for (const folder of [
-          "alpha",
-          "beta",
-          "gamma",
-          "imports/tenant-0",
-          "imports/tenant-5",
-        ]) {
-          if (folder === rebuilt) continue;
-          if (!(folder in cacheAfter.folders)) continue;
-          expect(
-            decodeEntry(cacheAfter.folders[folder], cacheAfter.terms),
-          ).toEqual(
-            decodeEntry(cacheBefore.folders[folder], cacheBefore.terms),
-          );
-        }
       } finally {
         vault.cleanup();
       }
@@ -265,8 +182,6 @@ describe("per-folder overview cache", () => {
 
   test("same mtime but a different size is visible (size is part of the fingerprint)", () => {
     const vault = createTempVault(FIXTURE);
-    // White-box: reads the rebuilt folder's terms from the JSON cache file.
-    useJsonOverviewStore(vault.vaultPath);
     const notePath = path.join(vault.vaultPath, "alpha/kubernetes.md");
     const fixed = new Date("2024-06-01T12:00:00Z");
     try {
@@ -285,13 +200,8 @@ describe("per-folder overview cache", () => {
       const changed = getOverview(vault.vaultPath, vault.vaultPath, {
         keywords: 4,
       });
-      // White-box: the rebuilt folder's cached terms now contain the rewrite's
-      // vocabulary, so the stale entry was definitely not reused.
-      const cache = readFoldersCache(vault.vaultPath);
-      const alphaTerms = decodeEntry(cache.folders.alpha, cache.terms).tf.map(
-        ([term]) => term,
-      );
-      expect(alphaTerms).toContain("sourdough");
+      const alpha = changed.overview.find((f) => f.path === "alpha");
+      expect(alpha?.keywords).not.toContain("dashboards");
       expect(changed.overview).toEqual(
         cold(vault.vaultPath, { keywords: 4 }).overview,
       );
@@ -300,126 +210,22 @@ describe("per-folder overview cache", () => {
     }
   });
 
-  test("option change reuses every folder entry and does not rewrite the folder cache", () => {
+  test("warm result hit does not open the store", () => {
     const vault = createTempVault(FIXTURE);
-    // Asserts on the JSON cache file's bytes and mtime — pin the fallback.
-    useJsonOverviewStore(vault.vaultPath);
-    const files = cacheFiles(vault.vaultPath);
-    const fixed = new Date("2024-06-01T12:00:00Z");
-    try {
-      const base = getOverview(vault.vaultPath, vault.vaultPath);
-      expect(base.overview.length).toBeGreaterThan(0);
-
-      // Pin the folder cache's mtime: an unchanged mtime after the next run
-      // proves it was neither recomputed nor rewritten.
-      fs.utimesSync(files.folders, fixed, fixed);
-      const foldersBefore = fs.readFileSync(files.folders, "utf-8");
-
-      const changed = getOverview(vault.vaultPath, vault.vaultPath, {
-        keywords: 3,
-      });
-
-      // Checked BEFORE the cold reference run, which rewrites both caches.
-      expect(fs.readFileSync(files.folders, "utf-8")).toBe(foldersBefore);
-      expect(fs.statSync(files.folders).mtimeMs).toBe(fixed.getTime());
-      expect(changed.overview).toEqual(
-        cold(vault.vaultPath, { keywords: 3 }).overview,
-      );
-      expect(readFoldersCache(vault.vaultPath).terms.length).toBeGreaterThan(0);
-    } finally {
-      vault.cleanup();
-    }
-  });
-
-  test("warm result hit does not touch the per-folder cache", () => {
-    const vault = createTempVault(FIXTURE);
-    // Asserts on the JSON cache file's mtime — pin the fallback.
-    useJsonOverviewStore(vault.vaultPath);
-    const files = cacheFiles(vault.vaultPath);
+    const storeDir = path.join(vault.vaultPath, "cache");
     const fixed = new Date("2024-06-01T12:00:00Z");
     try {
       const first = getOverview(vault.vaultPath, vault.vaultPath);
-      fs.utimesSync(files.folders, fixed, fixed);
-      fs.utimesSync(files.result, fixed, fixed);
+      fs.utimesSync(resultFile(vault.vaultPath), fixed, fixed);
+      resetOverviewIndexForTests();
+      fs.rmSync(storeDir, { recursive: true });
 
       const second = getOverview(vault.vaultPath, vault.vaultPath);
       expect(second).toEqual(first);
-      expect(fs.statSync(files.folders).mtimeMs).toBe(fixed.getTime());
-      expect(fs.statSync(files.result).mtimeMs).toBe(fixed.getTime());
-    } finally {
-      vault.cleanup();
-    }
-  });
-
-  test("corrupt folder cache is a miss, never an error", () => {
-    const vault = createTempVault(FIXTURE);
-    // Asserts on the JSON cache file — pin the fallback.
-    useJsonOverviewStore(vault.vaultPath);
-    const files = cacheFiles(vault.vaultPath);
-    try {
-      getOverview(vault.vaultPath, vault.vaultPath);
-      fs.writeFileSync(files.folders, "{not json!!");
-
-      // Touch a note so the whole-result fast path misses too.
-      writeNote(
-        vault.vaultPath,
-        "beta/payroll.md",
-        "# Payroll\npayroll withholding contractors ledger invoices audited",
+      expect(fs.existsSync(storeDir)).toBe(false);
+      expect(fs.statSync(resultFile(vault.vaultPath)).mtimeMs).toBe(
+        fixed.getTime(),
       );
-      const after = getOverview(vault.vaultPath, vault.vaultPath);
-      expect(after).toEqual(cold(vault.vaultPath));
-
-      // The cache was rewritten in the current format.
-      const rewritten = readFoldersCache(vault.vaultPath);
-      expect(typeof rewritten.folders.alpha.sig).toBe("string");
-    } finally {
-      vault.cleanup();
-    }
-  });
-
-  test("old cache version is a miss", () => {
-    const vault = createTempVault(FIXTURE);
-    // Asserts on the JSON cache file — pin the fallback.
-    useJsonOverviewStore(vault.vaultPath);
-    const files = cacheFiles(vault.vaultPath);
-    try {
-      getOverview(vault.vaultPath, vault.vaultPath);
-      const stale = JSON.parse(fs.readFileSync(files.folders, "utf-8"));
-      stale.version = 1;
-      fs.writeFileSync(files.folders, JSON.stringify(stale));
-      fs.rmSync(files.result, { force: true });
-
-      // Also poison one entry: a v1 file must be discarded wholesale, so the
-      // poisoned data must never reach the output.
-      const poisoned = JSON.parse(fs.readFileSync(files.folders, "utf-8"));
-      poisoned.folders.alpha.tf = [poisoned.terms.length + 5, 3];
-      fs.writeFileSync(files.folders, JSON.stringify(poisoned));
-
-      const result = getOverview(vault.vaultPath, vault.vaultPath);
-      const alpha = result.overview.find((f) => f.path === "alpha");
-      expect(alpha?.keywords).toContain("kubernetes");
-      expect(result).toEqual(cold(vault.vaultPath));
-    } finally {
-      vault.cleanup();
-    }
-  });
-
-  test("an entry with an out-of-range term index rebuilds only that folder", () => {
-    const vault = createTempVault(FIXTURE);
-    // Asserts on the JSON cache file — pin the fallback.
-    useJsonOverviewStore(vault.vaultPath);
-    const files = cacheFiles(vault.vaultPath);
-    try {
-      getOverview(vault.vaultPath, vault.vaultPath);
-      const data = JSON.parse(fs.readFileSync(files.folders, "utf-8"));
-      data.folders.alpha.tf = [data.terms.length + 5, 3];
-      fs.writeFileSync(files.folders, JSON.stringify(data));
-      fs.rmSync(files.result, { force: true });
-
-      const result = getOverview(vault.vaultPath, vault.vaultPath);
-      const alpha = result.overview.find((f) => f.path === "alpha");
-      expect(alpha?.keywords).toContain("kubernetes");
-      expect(result).toEqual(cold(vault.vaultPath));
     } finally {
       vault.cleanup();
     }
@@ -466,32 +272,6 @@ describe("per-folder overview cache", () => {
     }
   });
 
-  test("deleted folders' dictionary terms are compacted away", () => {
-    const fixture = {
-      ...FIXTURE,
-      "ephemeral/temporary.md":
-        "# Ephemeral\nquarantine placeholder temporary scaffolding",
-    };
-    const vault = createTempVault(fixture);
-    // Asserts dictionary compaction in the JSON cache file — pin the fallback.
-    useJsonOverviewStore(vault.vaultPath);
-    try {
-      getOverview(vault.vaultPath, vault.vaultPath);
-      const before = readFoldersCache(vault.vaultPath);
-      expect(before.terms).toContain("quarantine");
-
-      fs.rmSync(path.join(vault.vaultPath, "ephemeral"), { recursive: true });
-      getOverview(vault.vaultPath, vault.vaultPath);
-
-      const after = readFoldersCache(vault.vaultPath);
-      expect(after.folders.ephemeral).toBeUndefined();
-      expect(after.terms).not.toContain("quarantine");
-      expect(after.terms).toContain("kubernetes");
-    } finally {
-      vault.cleanup();
-    }
-  });
-
   test("deep folders survive a shallow run and are reused by a later deep run", () => {
     const fixture = {
       ...FIXTURE,
@@ -499,16 +279,12 @@ describe("per-folder overview cache", () => {
         "# Buried\ntelescope collimation reflector focal optics",
     };
     const vault = createTempVault(fixture);
-    // Asserts on the JSON cache file's retained entries — pin the fallback.
-    useJsonOverviewStore(vault.vaultPath);
     try {
       // maxDepth 3 builds deep/one/two (depth 3).
       const deep = getOverview(vault.vaultPath, vault.vaultPath, {
         depth: 3,
       });
       expect(deep.overview.some((f) => f.path === "deep/one/two")).toBe(true);
-
-      const deepBefore = readFoldersCache(vault.vaultPath);
 
       // Shallow run: the deep entry is retained (still valid) but not built.
       const shallow = getOverview(vault.vaultPath, vault.vaultPath, {
@@ -517,17 +293,12 @@ describe("per-folder overview cache", () => {
       expect(shallow.overview.some((f) => f.path === "deep/one/two")).toBe(
         false,
       );
-      const deepAfter = readFoldersCache(vault.vaultPath);
-      expect(
-        decodeEntry(deepAfter.folders["deep/one/two"], deepAfter.terms),
-      ).toEqual(
-        decodeEntry(deepBefore.folders["deep/one/two"], deepBefore.terms),
-      );
 
-      // Deep again: result equals a cold deep run.
+      // Deep again: nothing is read again, and it equals a cold deep run.
       const again = getOverview(vault.vaultPath, vault.vaultPath, {
         depth: 3,
       });
+      expect(_lastOverviewSyncStats()).toMatchObject({ whole: [], delta: [] });
       expect(again).toEqual(cold(vault.vaultPath, { depth: 3 }));
     } finally {
       vault.cleanup();
@@ -668,33 +439,6 @@ describe("sibling collapse at depth 3", () => {
       vault.cleanup();
     }
   });
-
-  test("SQLite and JSON stores agree on collapsed output", () => {
-    const vSql = createTempVault(DEEP_FIXTURE);
-    const vJson = createTempVault(DEEP_FIXTURE);
-    useJsonOverviewStore(vJson.vaultPath);
-    try {
-      const a = getOverview(vSql.vaultPath, vSql.vaultPath, OPTS);
-      const b = getOverview(vJson.vaultPath, vJson.vaultPath, OPTS);
-      expect(JSON.stringify(a)).toBe(JSON.stringify(b));
-      // Same agreement after a mutation inside a collapsed child.
-      for (const v of [vSql, vJson]) {
-        writeNote(
-          v.vaultPath,
-          "area/y/tenant-1/contract.md",
-          `# Converted document 1\n${SHARED.join("\n")}\nSuite 777.`,
-        );
-      }
-      expect(
-        JSON.stringify(getOverview(vSql.vaultPath, vSql.vaultPath, OPTS)),
-      ).toBe(
-        JSON.stringify(getOverview(vJson.vaultPath, vJson.vaultPath, OPTS)),
-      );
-    } finally {
-      vSql.cleanup();
-      vJson.cleanup();
-    }
-  });
 });
 
 /**
@@ -711,9 +455,7 @@ describe("bounded vault walk", () => {
 
   test("a change below the configured depth does not invalidate the whole-vault cache", () => {
     const vault = createTempVault(DEEP_FIXTURE);
-    // Asserts on the JSON cache file's mtime — pin the fallback.
-    useJsonOverviewStore(vault.vaultPath);
-    const files = cacheFiles(vault.vaultPath);
+    const saved = resultFile(vault.vaultPath);
     const fixed = new Date("2024-06-01T12:00:00Z");
     try {
       const first = getOverview(vault.vaultPath, vault.vaultPath, {
@@ -721,12 +463,11 @@ describe("bounded vault walk", () => {
       });
       // "deep/one/two" is folder depth 3 — outside the bound.
       expect(first.overview.some((f) => f.path === "deep/one/two")).toBe(false);
-      fs.utimesSync(files.result, fixed, fixed);
-      fs.utimesSync(files.folders, fixed, fixed);
+      fs.utimesSync(saved, fixed, fixed);
 
       // Rewriting the deep note must leave the bounded fingerprint alone:
       // a whole-result hit returns the previous result without rewriting
-      // either cache file (a miss always rewrites the result cache).
+      // it (a miss always rewrites the result cache).
       writeNote(
         vault.vaultPath,
         "deep/one/two/buried.md",
@@ -736,8 +477,7 @@ describe("bounded vault walk", () => {
         depth: 2,
       });
       expect(second).toEqual(first);
-      expect(fs.statSync(files.result).mtimeMs).toBe(fixed.getTime());
-      expect(fs.statSync(files.folders).mtimeMs).toBe(fixed.getTime());
+      expect(fs.statSync(saved).mtimeMs).toBe(fixed.getTime());
 
       // The same file is still visible to a run deep enough to reach it.
       const deep = getOverview(vault.vaultPath, vault.vaultPath, {
@@ -751,13 +491,13 @@ describe("bounded vault walk", () => {
 
   test("a change at the boundary depth invalidates the whole-vault cache", () => {
     const vault = createTempVault(FIXTURE);
-    const files = cacheFiles(vault.vaultPath);
+    const saved = resultFile(vault.vaultPath);
     const fixed = new Date("2024-06-01T12:00:00Z");
     try {
       const first = getOverview(vault.vaultPath, vault.vaultPath, {
         depth: 2,
       });
-      fs.utimesSync(files.result, fixed, fixed);
+      fs.utimesSync(saved, fixed, fixed);
 
       // "imports/tenant-0" is folder depth 2 — exactly at the bound.
       writeNote(
@@ -770,7 +510,7 @@ describe("bounded vault walk", () => {
       });
 
       // Miss: the result cache was rewritten, and the answer is the cold one.
-      expect(fs.statSync(files.result).mtimeMs).not.toBe(fixed.getTime());
+      expect(fs.statSync(saved).mtimeMs).not.toBe(fixed.getTime());
       expect(second).not.toEqual(first);
       expect(second).toEqual(cold(vault.vaultPath, { depth: 2 }));
     } finally {
