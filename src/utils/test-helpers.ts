@@ -4,7 +4,6 @@ import * as path from "node:path";
 import { DEFAULT_CONFIG, saveConfig } from "./config.js";
 import { forceJsonIndexStoreForTests } from "./index-store.js";
 import {
-  forceJsonOverviewStoreForTests,
   overviewStoreDbFileForTests,
   resetOverviewStoresForTests,
 } from "./overview-store.js";
@@ -112,29 +111,14 @@ export function dropSearchStoreFiles(vaultPath: string): void {
 }
 
 /**
- * Pin the vault's overview folder-data store to the JSON cache (#118): for
- * tests that assert on overview-folders-cache.json itself — its bytes, its
- * mtime, its compaction — now that the store is SQLite
- * (.napkin/cache/overview-v3.db). Test-only seam: there is no user-facing
- * store selection, the pin lives in overview-store module state keyed by
- * this vault's config dir.
- */
-export function useJsonOverviewStore(vaultPath: string): void {
-  forceJsonOverviewStoreForTests(vaultPath);
-}
-
-/**
- * Drop every on-disk overview store — overview-folders-cache.json AND the
- * SQLite store's cache/overview-v3.db and the v1 overview-v2.db it migrates from (+ WAL/SHM sidecars) — so the next
- * overview rebuilds every folder regardless of the configured store (#118).
+ * Drop the overview store — cache/overview-v3.db and the v1 overview-v2.db
+ * it migrates from (+ WAL/SHM sidecars) — so the next overview rebuilds
+ * every folder (#118).
  * The whole-result overview-cache.json is removed too: a "cold" run means
  * computing, not answering from the result cache.
  */
 export function dropOverviewStoreFiles(vaultPath: string): void {
   fs.rmSync(path.join(vaultPath, "overview-cache.json"), { force: true });
-  fs.rmSync(path.join(vaultPath, "overview-folders-cache.json"), {
-    force: true,
-  });
   for (const file of [overviewStoreDbFileForTests(), "overview-v2.db"]) {
     const db = path.join(vaultPath, "cache", file);
     for (const suffix of ["", "-wal", "-shm"]) {

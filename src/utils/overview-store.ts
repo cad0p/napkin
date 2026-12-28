@@ -18,16 +18,13 @@ import { loadSqlite, type SqliteModule } from "./sqlite-loader.js";
  * on-disk schema, so napkin versions on different schemas (pi's pinned copy
  * and the CLI, say) each keep their own file instead of parking and
  * rebuilding each other's: schema v1 (#118) lives in `overview-v2.db`,
- * schema v2 (#125) in `overview-v3.db`. It replaces
- * `overview-folders-cache.json` as the per-folder data store — the JSON
- * file stays only as the fallback for environments where SQLite cannot be
- * used, the same rule the search store follows.
+ * schema v2 (#125) in `overview-v3.db`.
  *
  * The #86 folder cache re-tokenized every note of a folder when one note
  * changed: a miss touching a 2,000-note folder re-read and re-tokenized all
  * of them. This store keeps ONE ROW PER NOTE with the note's term data as a
  * blob, so a changed folder re-aggregates from its notes' blobs in sorted
- * path order — which reproduces buildFolderData's term order exactly (the
+ * path order — which keeps the term order of a cold build exactly (the
  * file list is sorted path order; the folder Map's insertion order is
  * (note rank, first-seen position within the note)) — and re-tokenizes only
  * the notes whose (mtime, size) actually changed.
@@ -44,8 +41,7 @@ import { loadSqlite, type SqliteModule } from "./sqlite-loader.js";
  *                                           included); ids carry no meaning
  *                                           beyond identity within this DB
  *   notes(path, folder, mtime, size,        one row per note; (mtime, size)
- *         skip, tags, heads, data, ord)     is the freshness key (the same
- *                                           pair the JSON folder sig uses).
+ *         skip, tags, heads, data, ord)     is the freshness key.
  *                                           skip=1 marks a malformed-
  *                                           frontmatter note; tags is JSON,
  *                                           heads is JSON
@@ -101,10 +97,11 @@ import { loadSqlite, type SqliteModule } from "./sqlite-loader.js";
  * builds `overview-v3.db`; the v1 file stays for older napkin versions.
  *
  * The DB is disposable: open failure, corruption, or a schema-version
- * mismatch renames the file aside and recreates it; a second failure makes
- * `open()` return null so `createOverviewStore` falls back to the JSON
- * folder cache. A BUSY/locked database is never parked — another process
- * holds it and it is healthy — `open()` returns null for this run instead.
+ * mismatch renames the file aside and recreates it, and a second failure
+ * throws. A BUSY/locked database is never parked — another process holds it
+ * and it is healthy — so `open()` throws the busy error. What a run does
+ * about either is decided in one place, getOverview (#175): there is no
+ * second store that could hide a broken one.
  */
 
 type DatabaseSync = import("node:sqlite").DatabaseSync;
@@ -121,6 +118,15 @@ const SCHEMA_VERSION = 2;
  * renumbered (the 2^20 gap allows twenty halvings).
  */
 export const ORD_GAP = 1 << 20;
+
+/**
+ * Page cache of a run that writes many notes, taken only as it is used. Their
+ * rows land all over the term indexes, so a cache smaller than the database
+ * writes the same pages out again and again, and the run then waits for the
+ * disk: at 16 MB a 360 MB database cost over 5 GB of writes and took minutes,
+ * at 512 MB 1.4 GB and 21 s (#175). Such runs are rare; the others keep 2 MB.
+ */
+const BULK_CACHE_KIB = 512 * 1024;
 
 let busyTimeoutMs = 5000;
 /** Test seam: SQLite busy timeout in ms (default 5000). */
@@ -822,14 +828,11 @@ function inChunks<T>(arr: T[], size: number, fn: (json: string) => void): void {
   }
 }
 
-/** Why the last tryOpen failed, so a reopen failure can say corrupt vs busy. */
-let lastOpenError = "";
-/** Set when the last tryOpen failed because another connection holds the
- *  database (BUSY/LOCKED): the file is healthy, so it must not be parked. */
-let openBusy = false;
-
-/** SQLITE_BUSY (5) or SQLITE_LOCKED (6), including extended codes. */
-function isBusyError(error: unknown): boolean {
+/**
+ * SQLITE_BUSY (5) or SQLITE_LOCKED (6), including extended codes: another
+ * process holds the store. The file is healthy, so it must not be parked.
+ */
+export function isOverviewStoreBusy(error: unknown): boolean {
   const code = (error as { errcode?: unknown } | null)?.errcode;
   if (typeof code === "number") {
     const primary = code & 0xff;
@@ -839,11 +842,6 @@ function isBusyError(error: unknown): boolean {
   return /database is locked|database table is locked|SQLITE_BUSY/i.test(
     message,
   );
-}
-
-/** Test/diagnostic seam: the error string of the most recent failed open. */
-export function lastOverviewOpenError(): string {
-  return lastOpenError;
 }
 
 /** Write .napkin/cache/.gitignore once so the DB is never committed. */
@@ -975,7 +973,7 @@ function tryOpen(
   sqlite: SqliteModule,
   dbPath: string,
   journalMode: "WAL" | "DELETE",
-): DatabaseSync | null {
+): DatabaseSync {
   let db: DatabaseSync | undefined;
   try {
     db = new sqlite.DatabaseSync(dbPath, { timeout: busyTimeoutMs });
@@ -1017,14 +1015,12 @@ function tryOpen(
     db.prepare("SELECT fid, text, n FROM headrc LIMIT 0").get();
     return db;
   } catch (error) {
-    lastOpenError = error instanceof Error ? error.message : String(error);
-    openBusy = isBusyError(error);
     try {
       db?.close();
     } catch {
       // Nothing to close cleanly.
     }
-    return null;
+    throw error;
   }
 }
 
@@ -1039,16 +1035,16 @@ const STALE_MIGRATION_MS = 60 * 60 * 1000;
  * into place — never over an existing file, so a concurrent process that
  * won the race keeps its store.
  *
- * "busy" when the v1 file is locked (the caller falls back for this run
- * and retries next run); "none" when there is nothing to migrate or the
- * migration failed (the cold path builds dbPath; the v1 file is untouched).
+ * Throws the busy error when the v1 file is locked, so a later run migrates
+ * it. When there is nothing to migrate, or the migration failed, the cold
+ * path builds dbPath; the v1 file is untouched.
  */
 function migrateLegacyStore(
   sqlite: SqliteModule,
   legacyPath: string,
   dbPath: string,
-): "done" | "busy" | "none" {
-  if (fs.existsSync(dbPath) || !fs.existsSync(legacyPath)) return "none";
+): void {
+  if (fs.existsSync(dbPath) || !fs.existsSync(legacyPath)) return;
   const dir = path.dirname(dbPath);
   const prefix = `${path.basename(dbPath)}.migrating-`;
   try {
@@ -1079,13 +1075,13 @@ function migrateLegacyStore(
     const version = (
       src.prepare("PRAGMA user_version").get() as { user_version: number }
     ).user_version;
-    if (version !== 1) return "none";
+    if (version !== 1) return;
     const format = (
       src.prepare("SELECT v FROM meta WHERE k = 'format'").get() as
         | { v: unknown }
         | undefined
     )?.v;
-    if (format !== OVERVIEW_CACHE_VERSION) return "none";
+    if (format !== OVERVIEW_CACHE_VERSION) return;
     src.exec(`VACUUM INTO '${tmp.replaceAll("'", "''")}'`);
     src.close();
     src = undefined;
@@ -1107,10 +1103,8 @@ function migrateLegacyStore(
         fs.renameSync(tmp, dbPath);
       }
     }
-    return fs.existsSync(dbPath) ? "done" : "none";
   } catch (error) {
-    lastOpenError = error instanceof Error ? error.message : String(error);
-    return isBusyError(error) ? "busy" : "none";
+    if (isOverviewStoreBusy(error)) throw error;
   } finally {
     for (const conn of [src, db]) {
       try {
@@ -1134,7 +1128,7 @@ export class SqliteOverviewStore {
    * hand because DatabaseSync#isTransaction is missing on the Node 22.13
    * engines floor (later 22.x and 24.x have it): there it is undefined, so a check on it never
    * committed and the next BEGIN failed ("cannot start a transaction within
-   * a transaction"), silently pinning the overview to the JSON fallback.
+   * a transaction").
    */
   private txOpen = false;
   private maxId = -1;
@@ -1156,11 +1150,20 @@ export class SqliteOverviewStore {
   /** The SQL top-k statement over this connection's temp scoring tables. */
   private topStmt: StatementSync | null = null;
 
+  /** Why the last open put the file aside and started an empty one. */
+  private parkedBecause: string | null;
+  private db: DatabaseSync;
+  private stmts: Stmts;
+
   private constructor(
+    /** Empty for a temporary database, which can't be opened again. */
     private readonly dbPath: string,
-    private db: DatabaseSync,
-    private stmts: Stmts,
-  ) {}
+    opened: OpenedDb,
+  ) {
+    this.db = opened.db;
+    this.parkedBecause = opened.parkedBecause;
+    this.stmts = prepareAll(opened.db);
+  }
 
   /**
    * Reopen the database if it was closed after release(). Reopen cost is a
@@ -1168,25 +1171,27 @@ export class SqliteOverviewStore {
    */
   private ensureOpen(): void {
     if (!this.closed) return;
-    const sqlite = loadSqlite();
-    if (sqlite === null) throw new Error("node:sqlite unavailable");
-    const db = openDb(sqlite, this.dbPath);
-    if (db !== null) {
-      this.db = db;
-      this.stmts = prepareAll(db);
-      this.deltaStmts = null;
-      this.topStmt = null;
-      this.ftBulk = null;
-      this.closed = false;
-      return;
-    }
-    throw new Error(`cannot reopen overview store: ${lastOpenError}`);
+    const opened = openDb(requireSqlite(), this.dbPath);
+    this.db = opened.db;
+    this.parkedBecause = opened.parkedBecause;
+    this.stmts = prepareAll(opened.db);
+    this.closed = false;
+  }
+
+  /** Why the stored data was lost at the last open; answers once. */
+  takeParkedReason(): string | null {
+    const reason = this.parkedBecause;
+    this.parkedBecause = null;
+    return reason;
   }
 
   private closeDb(): void {
     if (this.closed) return;
     this.closed = true;
+    this.txOpen = false;
     this.maxId = -1;
+    // A rolled-back write may have taken the index with it.
+    this.termIndexReady = false;
     this.deltaStmts = null;
     this.topStmt = null;
     this.ftBulk = null;
@@ -1200,38 +1205,32 @@ export class SqliteOverviewStore {
   }
 
   /**
-   * Open (or create) the vault's overview store; null when the file cannot
-   * be used at all (the caller falls back to the JSON folder cache).
-   *
-   * An existing overview-folders-cache.json is NOT imported — a cold build
-   * is one pass over the vault, well inside the miss budget, and importing
-   * would materialise exactly the in-memory structures this store exists to
-   * avoid. The JSON file is left in place for the fallback path.
+   * Open the vault's store, making or repairing the file when needed. Throws
+   * when it can't be used: the busy error while another process holds it.
    */
-  static open(configPath: string): SqliteOverviewStore | null {
-    const sqlite = loadSqlite();
-    if (sqlite === null) return null;
-
+  static open(configPath: string): SqliteOverviewStore {
+    const sqlite = requireSqlite();
     const dir = path.join(configPath, CACHE_DIR);
     const dbPath = path.join(dir, DB_FILE);
     try {
       fs.mkdirSync(dir, { recursive: true });
       writeCacheGitignore(dir);
-    } catch {
-      return null;
+    } catch (error) {
+      throw new Error(`cannot write to ${dir}`, { cause: error });
     }
-
     // First run on the v2 schema: migrate from the v1 file, leaving it for
-    // older napkin versions. A locked v1 file means this run falls back.
-    if (
-      migrateLegacyStore(sqlite, path.join(dir, LEGACY_V1_DB_FILE), dbPath) ===
-      "busy"
-    ) {
-      return null;
-    }
-    const db = openDb(sqlite, dbPath);
-    if (db === null) return null;
-    return new SqliteOverviewStore(dbPath, db, prepareAll(db));
+    // older napkin versions.
+    migrateLegacyStore(sqlite, path.join(dir, LEGACY_V1_DB_FILE), dbPath);
+    return new SqliteOverviewStore(dbPath, openDb(sqlite, dbPath));
+  }
+
+  /**
+   * An empty store that SQLite keeps in a temporary file and deletes on
+   * close(): for a vault whose own store can't be written.
+   */
+  static openTemporary(): SqliteOverviewStore {
+    const db = tryOpen(requireSqlite(), "", "DELETE");
+    return new SqliteOverviewStore("", { db, parkedBecause: null });
   }
 
   // ── Metadata ──────────────────────────────────────────────────────
@@ -1239,7 +1238,7 @@ export class SqliteOverviewStore {
   /**
    * The validation keys the stored data was built under: the folder-data
    * format version, the ignore fingerprint, and the templates folder. A
-   * mismatch means the whole store is a miss — like the JSON cache, it is
+   * mismatch means the whole store is a miss: it is
    * discarded wholesale rather than partially trusted. df_depth is the
    * depth bound dft currently counts folders under.
    */
@@ -1289,14 +1288,10 @@ export class SqliteOverviewStore {
    * resetData: the whole store is rebuilt folder by folder in batches, and
    * every batch interns through SQL — there is no in-memory dictionary, so
    * the UNIQUE term index must exist while the terms load (the table is
-   * empty here, so creating it is free). The page cache is raised to 16 MB
-   * for this transaction only: the measured optimum for bulk row loads
-   * (r3 migrate2: 11 s at 16 MB vs 15 s at 2 MB, and a larger cache only
-   * adds RSS). endColdBuild restores the 2 MB default.
+   * empty here, so creating it is free).
    */
   beginColdBuild(): void {
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS terms_term ON terms(term)");
-    this.db.exec("PRAGMA cache_size = -16384");
     this.cold = true;
     this.coldSeen = new Uint32Array(coldFilterBits >>> 5);
   }
@@ -1306,6 +1301,15 @@ export class SqliteOverviewStore {
     this.coldSeen = null;
     if (!this.cold || this.closed) return;
     this.cold = false;
+  }
+
+  /** Raise the page cache for this transaction (see BULK_CACHE_KIB). */
+  beginBulkWrite(): void {
+    this.db.exec(`PRAGMA cache_size = -${BULK_CACHE_KIB}`);
+  }
+
+  /** Back to the usual cache; a rolled-back run closes the database instead. */
+  endBulkWrite(): void {
     this.db.exec("PRAGMA cache_size = -2048");
   }
 
@@ -1379,8 +1383,8 @@ export class SqliteOverviewStore {
       list[a] < list[b] ? -1 : list[a] > list[b] ? 1 : 0,
     );
     // The list is meant to be distinct; a repeated term must still get one
-    // id, not a second insert that fails the UNIQUE index and rolls the run
-    // back into the JSON fallback.
+    // id, not a second insert that fails the UNIQUE index and undoes
+    // the run.
     const unique: string[] = [];
     const first = this.maxId + 1;
     for (let j = 0; j < missing.length; j++) {
@@ -1458,7 +1462,16 @@ export class SqliteOverviewStore {
   endWrite(commit: boolean): void {
     if (this.closed || !this.txOpen) return;
     this.txOpen = false;
-    this.db.exec(commit ? "COMMIT" : "ROLLBACK");
+    if (commit) {
+      this.db.exec("COMMIT");
+      return;
+    }
+    try {
+      this.db.exec("ROLLBACK");
+    } catch {
+      // SQLite rolled back by itself (a full disk): the error that led here
+      // is the one to report.
+    }
   }
 
   /** Drop every row and record the validation keys (whole-store miss). */
@@ -1926,21 +1939,6 @@ export class SqliteOverviewStore {
   // term data are read per folder from the row tables — df comes from dft,
   // never from a per-folder scan.
 
-  /** Run the read phase inside one read transaction (consistent snapshot). */
-  readSnapshot<T>(fn: () => T): T {
-    this.ensureOpen();
-    this.db.exec("BEGIN DEFERRED");
-    this.txOpen = true;
-    try {
-      return fn();
-    } finally {
-      if (!this.closed && this.txOpen) {
-        this.txOpen = false;
-        this.db.exec("COMMIT");
-      }
-    }
-  }
-
   /** Every stored folder's row (scalars + fdir id). */
   folderRows(): StoredFolderRow[] {
     this.ensureOpen();
@@ -2103,7 +2101,7 @@ export class SqliteOverviewStore {
   /** Park a database a query found unusable aside, so the next open rebuilds. */
   discard(): void {
     this.closeDb();
-    parkAside(this.dbPath);
+    if (this.dbPath !== "") parkAside(this.dbPath);
   }
 
   /** Close the underlying database handle (tests; stores are cached). */
@@ -2187,82 +2185,48 @@ export class SqliteOverviewStore {
   }
 }
 
-// ─── Store selection ─────────────────────────────────────────────────
-//
-// The one place the implementation is chosen — automatically. SQLite is THE
-// store; the JSON folder cache engages only when the database genuinely
-// cannot be used (an older Node without node:sqlite, a read-only or network
-// filesystem). Same rule as the search store — there is no user-facing
-// choice.
+// ─── Opening ─────────────────────────────────────────────────────────
 
 const stores = new Map<string, SqliteOverviewStore>();
-const failures = new Map<string, number>();
-const PIN_AFTER = 3;
 
-/** Messages that mean the database FILE is unusable, not just busy. */
+/** Messages that mean the database FILE is unusable, not just its rows. */
 const CORRUPTION =
   /malformed|not a database|corrupt|disk image|file is encrypted/i;
 
+/** Whether an error says the database file itself is unusable. */
+export function isOverviewStoreCorrupt(error: unknown): boolean {
+  return CORRUPTION.test(error instanceof Error ? error.message : "");
+}
+
 /**
- * The vault's SQLite overview store, or null when SQLite cannot be used —
- * the caller then takes the JSON folder-cache path. Stores are cached per
- * configPath (a Napkin instance is constructed per call).
+ * The vault's overview store. Stores are cached per configPath (a Napkin
+ * instance is constructed per call). Throws when it can't be opened.
  */
-export function createOverviewStore(
-  configPath: string,
-): SqliteOverviewStore | null {
-  if (
-    forcedJsonConfigs.has(configPath) ||
-    failures.get(configPath) === PIN_AFTER
-  ) {
-    return null;
-  }
+export function createOverviewStore(configPath: string): SqliteOverviewStore {
   const cached = stores.get(configPath);
   if (cached) return cached;
   const store = SqliteOverviewStore.open(configPath);
-  if (store !== null) stores.set(configPath, store);
+  stores.set(configPath, store);
   return store;
 }
 
-/**
- * A call against the store threw (locked, corrupt, I/O). The caller falls
- * back to the JSON path for this run; here the store is cleaned up for the
- * next one. After PIN_AFTER failures this process stops trying SQLite.
- */
-export function reportOverviewStoreFailure(
-  configPath: string,
-  store: SqliteOverviewStore,
-  error: unknown,
-): void {
-  failures.set(configPath, (failures.get(configPath) ?? 0) + 1);
-  const message = error instanceof Error ? error.message : String(error);
+/** How many busy timeouts a run waits that has no other answer to give. */
+const PATIENCE = 24;
+
+/** Run fn with a lock wait long enough for another process's cold build. */
+export function waitForOverviewStore<T>(fn: () => T): T {
+  const usual = busyTimeoutMs;
+  busyTimeoutMs = usual * PATIENCE;
   try {
-    if (CORRUPTION.test(message)) {
-      store.discard();
-      stores.delete(configPath);
-    } else {
-      store.release();
-    }
-  } catch {
-    // Cleanup is best-effort; the run already fell back to the JSON path.
+    return fn();
+  } finally {
+    busyTimeoutMs = usual;
   }
-}
-
-/**
- * Test-only seam: config dirs pinned to the JSON folder cache (see
- * useJsonOverviewStore in test-helpers). Keyed per configPath — every
- * createTempVault gets a unique path, so pins never leak between tests.
- */
-const forcedJsonConfigs = new Set<string>();
-
-/** Test-only: pin one vault's config dir to the JSON folder cache. */
-export function forceJsonOverviewStoreForTests(configPath: string): void {
-  forcedJsonConfigs.add(configPath);
 }
 
 /**
  * Test-only hook: drop the cached store objects, so a test observes a fresh
- * selection (and a fresh SQLite connection) the way a new process would.
+ * SQLite connection the way a new process would.
  */
 export function resetOverviewStoresForTests(): void {
   for (const store of stores.values()) {
@@ -2273,7 +2237,20 @@ export function resetOverviewStoresForTests(): void {
     }
   }
   stores.clear();
-  failures.clear();
+}
+
+function requireSqlite(): SqliteModule {
+  const sqlite = loadSqlite();
+  if (sqlite === null) {
+    throw new Error("node:sqlite is missing: napkin needs Node 22.16 or later");
+  }
+  return sqlite;
+}
+
+interface OpenedDb {
+  db: DatabaseSync;
+  /** Why the file that was there was put aside; null when it was used. */
+  parkedBecause: string | null;
 }
 
 /**
@@ -2281,24 +2258,27 @@ export function resetOverviewStoresForTests(): void {
  * shared-memory WAL cannot mmap); on open failure park the file aside
  * (with its -wal/-shm sidecars — an orphaned WAL replays into the fresh
  * database and resurrects the very rows we parked) and repeat once. A
- * BUSY/locked failure returns null at once: another connection holds a
- * healthy file, and parking it would rename it under a live writer (the
- * caller falls back for this run and the next run retries). Returns null
- * when a freshly created database still cannot be opened.
+ * BUSY/locked failure is thrown at once: another connection holds a healthy
+ * file, and parking it would rename it under a live writer.
  */
-function openDb(sqlite: SqliteModule, dbPath: string): DatabaseSync | null {
-  for (const mode of ["WAL", "DELETE"] as const) {
-    const db = tryOpen(sqlite, dbPath, mode);
-    if (db !== null) return db;
-    if (openBusy) return null;
+function openDb(sqlite: SqliteModule, dbPath: string): OpenedDb {
+  const climb = (): DatabaseSync => {
+    try {
+      return tryOpen(sqlite, dbPath, "WAL");
+    } catch (error) {
+      if (isOverviewStoreBusy(error)) throw error;
+      return tryOpen(sqlite, dbPath, "DELETE");
+    }
+  };
+  try {
+    return { db: climb(), parkedBecause: null };
+  } catch (error) {
+    if (isOverviewStoreBusy(error)) throw error;
+    parkAside(dbPath);
+    const parkedBecause =
+      error instanceof Error ? error.message : String(error);
+    return { db: climb(), parkedBecause };
   }
-  parkAside(dbPath);
-  for (const mode of ["WAL", "DELETE"] as const) {
-    const db = tryOpen(sqlite, dbPath, mode);
-    if (db !== null) return db;
-    if (openBusy) return null;
-  }
-  return null;
 }
 
 /** Rename the DB and its WAL/SHM sidecars together (see openDb). */
