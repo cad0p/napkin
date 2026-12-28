@@ -40,6 +40,7 @@ All notable changes to this project will be documented in this file.
 - *(land)* Read and write paths under a clean filter (git-lfs) through git's filters (closes #139) ([#147](https://github.com/cad0p/napkin/pull/147))
 - *(search)* Publish the build lock with its owner instead of creating it empty (closes #159)
 - *(land)* A checkout that moved after the snapshot reaches the tip (closes #162)
+- *(overview)* One transaction per run, and a broken database is rebuilt and reported (closes #174, closes #175) ([#176](https://github.com/cad0p/napkin/pull/176))
 
 ### 💼 Other
 
