@@ -16,7 +16,11 @@ export type {
   ScaffoldResult,
   TemplateInfo,
 } from "./core/init.js";
-export type { OverviewFolder, VaultOverview } from "./core/overview.js";
+export type {
+  OverviewFolder,
+  OverviewProblem,
+  VaultOverview,
+} from "./core/overview.js";
 export type { SearchOptions, SearchResult } from "./core/search.js";
 export type { TagInfo } from "./core/tags.js";
 export type { TaskShowResult, TaskWithFile } from "./core/tasks.js";

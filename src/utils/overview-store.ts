@@ -2221,6 +2221,8 @@ export function waitForOverviewStore<T>(fn: () => T): T {
     return fn();
   } finally {
     busyTimeoutMs = usual;
+    // A connection keeps the timeout it was opened with.
+    for (const store of stores.values()) store.release();
   }
 }
 

@@ -188,6 +188,17 @@ describe("another process holds the overview's database", () => {
     await once(holder.stdout, "data");
     expect(overview(v)).toEqual(first);
     await exited;
+
+    // The long wait was that run's alone.
+    fs.writeFileSync(path.join(v.vaultPath, "b/four.md"), "# Four\npayroll");
+    setOverviewBusyTimeoutForTests(20);
+    const next = openDb(v);
+    next.exec("BEGIN IMMEDIATE");
+    const start = Date.now();
+    expect(overview(v).problem?.state).toBe("outdated");
+    expect(Date.now() - start).toBeLessThan(1000);
+    next.exec("ROLLBACK");
+    next.close();
   });
 
   test("nobody can write between this run's changes and its scoring", () => {
@@ -216,6 +227,11 @@ test("many updated notes: a large page cache, and past 15% a rebuild", () => {
   }
   const v = createTempVault(files);
   vaults.push(v);
+  // Templates are not among the overview's notes, so not in the share either.
+  fs.mkdirSync(path.join(v.vaultPath, "Templates"));
+  for (let i = 0; i < 100; i++) {
+    fs.writeFileSync(path.join(v.vaultPath, `Templates/t${i}.md`), "# T");
+  }
   overview(v);
   const bulk = vi.spyOn(SqliteOverviewStore.prototype, "beginBulkWrite");
   const names = Object.keys(files);
@@ -249,7 +265,15 @@ test("the JSON files of older versions are deleted once the store works", () => 
   const old = ["", ".123.abc.tmp"].map((suffix) =>
     path.join(v.vaultPath, `overview-folders-cache.json${suffix}`),
   );
+  const left = () => old.filter((file) => fs.existsSync(file));
   for (const file of old) fs.writeFileSync(file, "{}");
   overview(v);
-  expect(old.filter((file) => fs.existsSync(file))).toEqual([]);
+  expect(left()).toEqual([]);
+
+  // A repaired store works too.
+  for (const file of old) fs.writeFileSync(file, "{}");
+  change(v, COUNTED_TWICE);
+  fs.rmSync(path.join(v.vaultPath, "a/two.md"));
+  expect(overview(v).problem?.state).toBe("rebuilt");
+  expect(left()).toEqual([]);
 });

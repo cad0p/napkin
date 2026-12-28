@@ -56,7 +56,7 @@ export interface OverviewProblem {
    * rebuilt: the stored data was unusable and was built again; all is well.
    * outdated: another process holds the database, so this is the last saved
    * overview.
-   * unsaved: the overview is current, but the next run builds it all again.
+   * unsaved: the overview is current, but the next change builds it all again.
    */
   state: "rebuilt" | "outdated" | "unsaved";
   /** The error, as the database gave it. */
@@ -1055,7 +1055,9 @@ function syncAndRead(
   for (const folder of whole) deltas.delete(folder);
   let updates = 0;
   for (const ops of deltas.values()) updates += ops.size;
-  if (updates > BULK_NOTES && updates > sigs.size * REBUILD_SHARE) {
+  let notes = 0;
+  for (const list of folderFiles.values()) notes += list.length;
+  if (updates > BULK_NOTES && updates > notes * REBUILD_SHARE) {
     return syncAndRead(
       store,
       vaultPath,
@@ -1696,9 +1698,8 @@ export function getOverview(
     // A read-only vault or a full disk costs the next run a recompute, not
     // this one an error.
   }
-  if (problem) return { ...result, problem };
-  dropOldFoldersCache(configPath);
-  return result;
+  if (problem?.state !== "unsaved") dropOldFoldersCache(configPath);
+  return problem ? { ...result, problem } : result;
 }
 
 // Exported for differential testing against the pre-optimization oracle
