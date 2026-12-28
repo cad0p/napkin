@@ -109,8 +109,9 @@ prints it as a warning):
 - `rebuilt`: the stored data was unusable and was built again from the notes.
 - `outdated`: another process holds the database, so this is the last saved
   overview. With none saved, the run waits for the other process.
-- `unsaved`: the database can't be written (a read-only vault), so the
-  overview was built in a temporary one and every run builds it again.
+- `unsaved`: the database can't be written, so the overview was built in a
+  temporary one, and every change builds it all again. In a read-only vault
+  the result can't be saved either, so there every run does.
 
 A cold build (first run, a new store format, or an ignore/templates
 change) and any folder with no stored rows are built in batches (#131):

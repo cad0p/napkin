@@ -12,7 +12,8 @@ const PROBLEMS: Record<OverviewProblem["state"], string> = {
   rebuilt: "The overview's database was unusable and has been rebuilt",
   outdated:
     "Another process holds the overview's database: this is the last saved overview",
-  unsaved: "The overview could not be saved, so each run builds it again",
+  unsaved:
+    "The overview's database can't be written, so each change builds it all again",
 };
 
 export async function overview(
