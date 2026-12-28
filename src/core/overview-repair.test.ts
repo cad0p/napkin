@@ -209,6 +209,41 @@ describe("another process holds the overview's database", () => {
   });
 });
 
+test("many updated notes: a large page cache, and past 15% a rebuild", () => {
+  const files: Record<string, string> = {};
+  for (let i = 0; i < 700; i++) {
+    files[`${i % 2 ? "a" : "b"}/n${i}.md`] = `# Note ${i}\nshared word${i}`;
+  }
+  const v = createTempVault(files);
+  vaults.push(v);
+  overview(v);
+  const bulk = vi.spyOn(SqliteOverviewStore.prototype, "beginBulkWrite");
+  const names = Object.keys(files);
+  const edit = (count: number, word: string) => {
+    for (const name of names.slice(0, count)) {
+      fs.appendFileSync(path.join(v.vaultPath, name), ` ${word}`);
+    }
+    return overview(v);
+  };
+
+  edit(100, "first");
+  expect(bulk).not.toHaveBeenCalled();
+  expect(_lastOverviewSyncStats().whole).toEqual([]);
+
+  // 14.4% of the notes
+  edit(101, "second");
+  expect(bulk).toHaveBeenCalledTimes(1);
+  expect(_lastOverviewSyncStats().whole).toEqual([]);
+
+  // 15.7%
+  const rebuilt = edit(110, "third");
+  expect(bulk).toHaveBeenCalledTimes(2);
+  expect(_lastOverviewSyncStats()).toMatchObject({ delta: [] });
+  expect([..._lastOverviewSyncStats().whole].sort()).toEqual(["a", "b"]);
+  expect(rebuilt.problem).toBeUndefined();
+  expect(rebuilt).toEqual(cold(v));
+});
+
 test("the JSON files of older versions are deleted once the store works", () => {
   const v = vault();
   const old = ["", ".123.abc.tmp"].map((suffix) =>

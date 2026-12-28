@@ -118,14 +118,20 @@ up to 256 notes or 65,536 distinct terms are tokenized, interned through
 SQL in one lookup (a 2 MB Bloom filter skips the lookup for terms the
 build has never seen), and aggregated per folder in typed arrays before
 the folder's rows are bulk-inserted in term-id order. There is no
-in-memory term dictionary, so memory stays bounded by one batch and one
-folder rather than by the vault: on a 29.5k-note vault the cold build
-peaks around 210–250 MB instead of ~600 MB with the flags pi-napkin runs
-the overview child with (`--max-semi-space-size=2`, `MALLOC_ARENA_MAX=1`);
-with V8's default young generation the peak is higher (279 MB on a
-synthetic 30k-note vault with 1.47M terms). Document frequency is counted
-once at the end with one `GROUP BY`, and the build runs with a 16 MB page
-cache for its transaction only.
+in-memory term dictionary. Document frequency is counted once at the end
+with one `GROUP BY`.
+
+A run that writes more than 100 notes takes a page cache of up to 512 MB for
+its transaction only, because a small one writes the same pages out again and
+again (#175). On an 11k-note vault a rebuild then takes 20–30 s and peaks
+around 640 MB, with the flags pi-napkin runs the overview child with
+(`--max-semi-space-size=2`, `MALLOC_ARENA_MAX=1`). Every other run keeps a
+2 MB cache and peaks below 100 MB.
+
+When such a run would update more than 15% of the notes one by one, it builds
+the store again instead: an update costs about 9 ms, a rebuilt note about
+2 ms. Notes in new folders don't count, since they are built at the rebuild's
+speed anyway.
 
 ## Configuration
 

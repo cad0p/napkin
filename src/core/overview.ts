@@ -956,8 +956,15 @@ interface OverviewRows {
   warnings: string[];
 }
 
-/** From how many notes to write a run gets the large page cache. */
-const BULK_NOTES = 256;
+/** A run that writes more notes than this gets the large page cache. */
+const BULK_NOTES = 100;
+
+/**
+ * A bulk run that updates more than this share of the notes one by one builds
+ * the store again instead: an update costs about 9 ms, a rebuilt note 2 ms
+ * (#175).
+ */
+const REBUILD_SHARE = 0.15;
 
 /**
  * Bring the stored rows up to date and read the overview from them.
@@ -1046,6 +1053,24 @@ function syncAndRead(
     if (ops.size > 0) deltas.set(folder, ops);
   }
   for (const folder of whole) deltas.delete(folder);
+  let updates = 0;
+  for (const ops of deltas.values()) updates += ops.size;
+  if (updates > BULK_NOTES && updates > sigs.size * REBUILD_SHARE) {
+    return syncAndRead(
+      store,
+      vaultPath,
+      ignoreFingerprint,
+      templatesFolder,
+      maxDepth,
+      maxKeywords,
+      collapse,
+      collapseDepth,
+      maxRows,
+      folderFiles,
+      sigs,
+      true,
+    );
+  }
   const toAggregate = [...folderFiles.keys()].filter((f) => whole.has(f));
   Object.assign(syncStats, nothingSynced());
   const foldersToDelete: string[] = [];
@@ -1068,9 +1093,8 @@ function syncAndRead(
     foldersToDelete.length > 0 ||
     dfDepthMismatch
   ) {
-    let writes = 0;
+    let writes = updates;
     for (const f of toAggregate) writes += folderFiles.get(f)?.length ?? 0;
-    for (const ops of deltas.values()) writes += ops.size;
     const bulk = writes > BULK_NOTES;
     if (bulk) store.beginBulkWrite();
     if (wipe) {
