@@ -232,6 +232,41 @@ describe("SqliteOverviewStore", () => {
     expect(store(v).folderForTests("alpha")).toBeDefined();
   });
 
+  test("a write leaves no write-ahead file behind, and a reader never makes it fail", () => {
+    const v = vault(FIXTURE);
+    getOverview(v.vaultPath, v.vaultPath);
+    const dbPath = path.join(v.vaultPath, "cache", "overview-v3.db");
+    const sqlite = loadSqlite();
+    expect(sqlite).not.toBeNull();
+    if (sqlite === null) return;
+    // Another process that has the database open: closing ours doesn't empty
+    // the write-ahead file then, as when a process ends without closing.
+    const other = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    const rows = () =>
+      (other.prepare("SELECT count(*) AS n FROM notes").get() as { n: number })
+        .n;
+    try {
+      const before = rows();
+      writeNote(v.vaultPath, "alpha/new.md", "# New\ntelescope aperture");
+      expect(getOverview(v.vaultPath, v.vaultPath).problem).toBeUndefined();
+      expect(rows()).toBe(before + 1);
+      expect(fs.statSync(`${dbPath}-wal`).size).toBe(0);
+
+      other.exec("BEGIN");
+      rows();
+      writeNote(v.vaultPath, "alpha/newer.md", "# Newer\nmirror eyepiece");
+      const started = Date.now();
+      expect(getOverview(v.vaultPath, v.vaultPath).problem).toBeUndefined();
+      // Not the five seconds a lock is waited for.
+      expect(Date.now() - started).toBeLessThan(4000);
+      expect(rows()).toBe(before + 1);
+      other.exec("COMMIT");
+      expect(rows()).toBe(before + 2);
+    } finally {
+      other.close();
+    }
+  });
+
   test("option-only misses do not rewrite stored rows", () => {
     const v = vault(FIXTURE);
     getOverview(v.vaultPath, v.vaultPath);

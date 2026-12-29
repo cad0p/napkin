@@ -984,6 +984,9 @@ function tryOpen(
     // so nothing stays resident between calls.
     db.exec("PRAGMA cache_size = -2048");
     db.exec("PRAGMA foreign_keys = OFF");
+    // SQLite keeps the write-ahead file at its largest size and only starts
+    // over in it. Past this limit it is cut down when it does (#181).
+    db.exec(`PRAGMA journal_size_limit = ${JOURNAL_LIMIT_BYTES}`);
     const row = db.prepare("PRAGMA user_version").get() as
       | { user_version: number }
       | undefined;
@@ -1023,6 +1026,9 @@ function tryOpen(
     throw error;
   }
 }
+
+/** What the write-ahead file may keep once a write is done (#181). */
+const JOURNAL_LIMIT_BYTES = 4 * 1024 * 1024;
 
 /** A stale migration copy older than this belongs to a crashed process. */
 const STALE_MIGRATION_MS = 60 * 60 * 1000;
@@ -1464,6 +1470,7 @@ export class SqliteOverviewStore {
     this.txOpen = false;
     if (commit) {
       this.db.exec("COMMIT");
+      this.emptyJournal();
       return;
     }
     try {
@@ -1471,6 +1478,27 @@ export class SqliteOverviewStore {
     } catch {
       // SQLite rolled back by itself (a full disk): the error that led here
       // is the one to report.
+    }
+  }
+
+  /**
+   * Empty the write-ahead file, which a rebuild leaves as large as the
+   * database (#181). Closing the last connection would do it too, but a
+   * process may end without closing. Another process that reads right now
+   * keeps the file: SQLite says so in the pragma's row, not as an error, and
+   * the first write that meets no reader empties it. Never waits for it.
+   */
+  private emptyJournal(): void {
+    try {
+      this.db.exec("PRAGMA busy_timeout = 0");
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch {
+      // The rows are committed; the file's size is not worth an error.
+    }
+    try {
+      this.db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+    } catch {
+      // As above: the write itself has succeeded.
     }
   }
 
