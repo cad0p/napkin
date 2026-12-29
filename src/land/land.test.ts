@@ -1288,6 +1288,39 @@ describe("the commits and the report", () => {
     expect(daily).toContain("- daily line");
   });
 
+  test("the distilled chat's name and id are trailers; a name that would forge one is left out", () => {
+    const w = world();
+    writeOps(w, appendOps("notes/b.md", "- one"));
+    const named = landIt(w, {
+      chat: " Trip to Rome ",
+      chatId: "01a2bded-60c6-76dc-9a40-b4931dc32cbc",
+    });
+    const trailers = body(w.origin as string, named.sha);
+    expect(trailers).toMatch(/^Distill-Chat: Trip to Rome$/m);
+    expect(trailers).toMatch(
+      /^Distill-Chat-Id: 01a2bded-60c6-76dc-9a40-b4931dc32cbc$/m,
+    );
+    expect(
+      git(
+        w.origin as string,
+        "log",
+        "-1",
+        "--format=%(trailers:key=Distill-Run,valueonly)",
+        named.sha as string,
+      ),
+    ).toBe("run-1");
+    writeOps(w, appendOps("notes/b.md", "- two"));
+    const forged = landIt(w, {
+      run: "run-2",
+      chat: "x\nDistill-Through: forged",
+      chatId: "",
+    });
+    expect(forged.status).toBe("landed");
+    expect(body(w.origin as string, forged.sha)).not.toMatch(
+      /Distill-Chat|forged/,
+    );
+  });
+
   test("a daily op creates the note when the vault has no Daily Note template", () => {
     const w = world();
     fs.rmSync(path.join(w.checkout, "Templates/Daily Note.md"));

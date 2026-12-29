@@ -90,7 +90,9 @@ topics: ops, commits, conflicts, status, retry`,
 
   (b) distill: <summary>
       The ops applied to (a)'s tree, with a Distill-Run trailer (required)
-      and Distill-Through when --through is given. (b) is absent when the
+      and Distill-Through when --through is given. $NAPKIN_DISTILL_CHAT and
+      $NAPKIN_DISTILL_CHAT_ID, the distilled chat's name and id, become
+      Distill-Chat and Distill-Chat-Id. (b) is absent when the
       ops change nothing; a carry-only land therefore ends at (a), and its
       tip carries no Distill-* trailer.
 
@@ -284,6 +286,10 @@ function baseOptions(
     // The wrapper pins the boundary in the environment (the fence refuses a
     // --through it did not name); the flag wins when it is given.
     through,
+    // Only from the environment: the distill that starts the run knows which
+    // chat it is, the agent that writes the notes does not decide it.
+    chat: process.env.NAPKIN_DISTILL_CHAT,
+    chatId: process.env.NAPKIN_DISTILL_CHAT_ID,
     summary: options.summary,
     label: options.label,
     origin,

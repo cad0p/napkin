@@ -90,6 +90,9 @@ export interface LandOptions extends LandPaths {
   scratchDir: string;
   run?: string;
   through?: string;
+  /** What the distilled chat is called, and its id: who wrote these notes. */
+  chat?: string;
+  chatId?: string;
   summary?: string;
   /** Commit (a)'s "written by session"; defaults to "napkin land". */
   label?: string;
@@ -167,6 +170,8 @@ export interface LandState {
   prefix: string;
   run?: string;
   through?: string;
+  chat?: string;
+  chatId?: string;
   summary?: string;
   label: string;
   origin: string;
@@ -523,7 +528,14 @@ function isLandState(value: unknown): value is LandState {
   if (!strings.every((key) => typeof state[key] === "string")) return false;
   if (state.version !== 1) return false;
   if (state.phase !== "conflict" && state.phase !== "landed") return false;
-  const optionalStrings = ["run", "through", "summary", "landed"];
+  const optionalStrings = [
+    "run",
+    "through",
+    "chat",
+    "chatId",
+    "summary",
+    "landed",
+  ];
   if (
     !optionalStrings.every(
       (key) => state[key] === undefined || typeof state[key] === "string",
@@ -964,6 +976,17 @@ export function distillMessage(ops: OpsFile, options: LandOptions): string {
   if (options.through !== undefined && options.through.length > 0) {
     trailers.push(`Distill-Through: ${options.through}`);
   }
+  // Only a name for the reader: one that cannot be a trailer is left out, and
+  // the notes still land.
+  for (const [key, value] of [
+    ["Distill-Chat", options.chat],
+    ["Distill-Chat-Id", options.chatId],
+  ] as const) {
+    const plain = value?.trim() ?? "";
+    if (plain.length > 0 && !hasControlCharacter(plain)) {
+      trailers.push(`${key}: ${plain}`);
+    }
+  }
   const lines = [subject];
   if (trailers.length > 0) lines.push("", ...trailers);
   return `${lines.join("\n")}\n`;
@@ -1292,6 +1315,8 @@ function blockOnConflicts(
     prefix: options.prefix,
     run: options.run,
     through: options.through,
+    chat: options.chat,
+    chatId: options.chatId,
     summary: options.summary,
     label: options.label ?? "napkin land",
     origin: options.origin,
@@ -2102,6 +2127,8 @@ export function continueOptions(options: LandOptions): LandOptions {
     summary,
     label,
     through,
+    chat: state.chat ?? options.chat,
+    chatId: state.chatId ?? options.chatId,
     skipRecentSeconds: state.skipRecentSeconds,
     overrides,
     ignoredResolutions: ignored,
