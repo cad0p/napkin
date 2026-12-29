@@ -1486,7 +1486,7 @@ export class SqliteOverviewStore {
    * database (#181). Closing the last connection would do it too, but a
    * process may end without closing. Another process that reads right now
    * keeps the file: SQLite says so in the pragma's row, not as an error, and
-   * the next write cuts it to JOURNAL_LIMIT_BYTES. Never waits for it.
+   * the first write that meets no reader empties it. Never waits for it.
    */
   private emptyJournal(): void {
     try {
@@ -1494,8 +1494,11 @@ export class SqliteOverviewStore {
       this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
     } catch {
       // The rows are committed; the file's size is not worth an error.
-    } finally {
+    }
+    try {
       this.db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+    } catch {
+      // As above: the write itself has succeeded.
     }
   }
 
