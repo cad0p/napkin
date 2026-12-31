@@ -16,5 +16,5 @@ export function resolveTemplateVariables(
   return content
     .replace(/\{\{date\}\}/g, dateStr)
     .replace(/\{\{time\}\}/g, timeStr)
-    .replace(/\{\{title\}\}/g, title);
+    .replace(/\{\{title\}\}/g, () => title);
 }

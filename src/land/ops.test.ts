@@ -225,6 +225,28 @@ describe("applyOps", () => {
     expect(result.conflicts[0]?.detail).toContain("Templates/Debugging.md");
   });
 
+  test("a replace keeps every dollar sign of the new text", () => {
+    const text = "5$$ and $& and $1 and $` and $' end";
+    const result = applyOps(
+      new Map([["notes/a.md", "before OLD after\n"]]),
+      [{ op: "replace", path: "notes/a.md", old: "OLD", new: text }],
+      options(),
+    );
+    expect(result.applied[0]?.outcome).toBe("replaced");
+    expect(result.files.get("notes/a.md")).toBe(`before ${text} after\n`);
+  });
+
+  test("a created note's title keeps its dollar signs", () => {
+    const result = applyOps(
+      new Map(),
+      [{ op: "create", path: "notes/5$$ and $&.md", template: "Debugging" }],
+      options(),
+    );
+    expect(result.files.get("notes/5$$ and $&.md")).toBe(
+      "# 5$$ and $&\n\n## Log\n",
+    );
+  });
+
   test("append replays on a moved file and is idempotent", () => {
     const base = new Map([["notes/a.md", "# A\n\n## Log\n- one\n"]]);
     const first = applyOps(

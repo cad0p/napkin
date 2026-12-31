@@ -271,10 +271,10 @@ function translateExpression(
   // Replace this.file.* references with literal values
   if (thisFile && expr.includes("this.")) {
     expr = expr
-      .replace(/this\.file\.name/g, `"${thisFile.name}"`)
-      .replace(/this\.file\.path/g, `"${thisFile.path}"`)
-      .replace(/this\.file\.folder/g, `"${thisFile.folder}"`)
-      .replace(/this\.file/g, `"${thisFile.path}"`);
+      .replace(/this\.file\.name/g, () => `"${thisFile.name}"`)
+      .replace(/this\.file\.path/g, () => `"${thisFile.path}"`)
+      .replace(/this\.file\.folder/g, () => `"${thisFile.folder}"`)
+      .replace(/this\.file/g, () => `"${thisFile.path}"`);
   }
 
   // Handle ! prefix (NOT)

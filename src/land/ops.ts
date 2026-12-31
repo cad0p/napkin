@@ -681,7 +681,12 @@ export function applyOps(
         });
         return;
       }
-      files.set(path, current.replace(op.old, op.new));
+      // A function: in a string, replace() reads `$$`, `$&`, `` $` `` and `$'`
+      // as patterns, and the note would get other words than the op's.
+      files.set(
+        path,
+        current.replace(op.old, () => op.new),
+      );
       applied.push({ index, op: "replace", path, outcome: "replaced" });
       return;
     }
