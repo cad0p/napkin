@@ -496,6 +496,12 @@ describe("this keyword", () => {
     db.close();
   });
 
+  test("a dollar sign in the file's name stays as it is", () => {
+    const thisFile = { name: "5$$ $&.base", path: "5$$ $&.base", folder: "." };
+    const sql = filterToSQL("file.hasLink(this.file.name)", thisFile);
+    expect(sql).toContain("5$$ $&.base");
+  });
+
   test("this.file.name resolves in filter", () => {
     const thisFile = { name: "test.base", path: "test.base", folder: "." };
     const sql = filterToSQL("file.hasLink(this.file.name)", thisFile);
