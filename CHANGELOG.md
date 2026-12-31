@@ -42,6 +42,7 @@ All notable changes to this project will be documented in this file.
 - *(land)* A checkout that moved after the snapshot reaches the tip (closes #162)
 - *(overview)* One transaction per run, and a broken database is rebuilt and reported (closes #174, closes #175) ([#176](https://github.com/cad0p/napkin/pull/176))
 - *(overview)* The long wait ends with its run, and other review findings (closes #177) ([#178](https://github.com/cad0p/napkin/pull/178))
+- *(land)* A replace op keeps the dollar signs of its new text (closes #184)
 
 ### 💼 Other
 
