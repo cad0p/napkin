@@ -51,6 +51,7 @@ All notable changes to this project will be documented in this file.
 - Fuse the word list and the name list, each read 300 deep (closes #166)
 - The first search of a process answers from the published generation and walks in a child (closes #169)
 - A distill's commit can say which chat its notes came from (closes #179)
+- A path the machine cannot read is left out, and the rest of the notes land (closes #188)
 
 ### 🚜 Refactor
 
