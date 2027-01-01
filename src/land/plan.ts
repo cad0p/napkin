@@ -333,10 +333,22 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
     );
     const ours = oursRead?.kind === "content" ? oursRead.content : undefined;
     const base = baseRead.kind === "content" ? baseRead.content : undefined;
-    // A git-side read the path's filters could not produce (git-lfs with a
-    // missing object, or a git too old for --filters) is not an absent side:
-    // treating it as one merges the pointer with the note, or carries the
-    // worktree bytes over a newer origin blob. Refuse the path instead.
+    // A git-side read the path's filters could not produce (git-lfs with an
+    // object this machine does not have and nobody to fetch it from, or a git
+    // too old for --filters) is not an absent side: treating it as one merges
+    // the pointer with the note, or carries the worktree bytes over a newer
+    // origin blob. Nor is it a disagreement about the path: with a side nobody
+    // here can read there is nothing to compare, and nothing to settle.
+    //
+    // SO THE PATH IS LEFT OUT OF THIS LAND, AND EVERYTHING ELSE IS CARRIED
+    // (2027-01-01, measured on a piercloud). It used to be a conflict, which
+    // stopped the whole carry: one unreadable path in a vault — five files
+    // under an `assets/** filter=lfs` rule whose objects this machine could
+    // not download — meant no note of any chat was saved for sixteen hours,
+    // while the save's own line blamed a note nobody had touched. Nothing is
+    // written for such a path on either side: the checkout keeps its copy, the
+    // base keeps its own, and the next land that can read it carries it. The
+    // report names it, so a person can see which file waits.
     const unreadable =
       oursRead?.kind === "failed"
         ? oursRead.detail
@@ -344,23 +356,9 @@ export function planAutocommit(options: PlanOptions): AutocommitPlan {
           ? baseRead.detail
           : undefined;
     if (unreadable !== undefined) {
-      const unavailable: ConflictSide[] = [];
-      if (base === undefined) unavailable.push("base");
-      if (ours === undefined) unavailable.push("ours");
-      conflicted({
+      skipped.push({
         path: entry.path,
-        base: base ?? Buffer.alloc(0),
-        ours: ours ?? Buffer.alloc(0),
-        theirs: working,
-        hunks: [
-          `${entry.path} cannot be read through its git filters at ${options.baseCommit.slice(0, 12)}: ${unreadable}`,
-          "a missing git-lfs object is the usual cause; the checkout's copy is left untouched",
-          "restore it (git lfs pull), then land again; a --continue needs a <path>.resolved with the note's bytes",
-        ].join("\n"),
-        reason: "filter-failed",
-        oursSha: oursEntry?.sha,
-        theirsSha: contentSha(working),
-        unavailable,
+        reason: `cannot be read through its git filters at ${options.baseCommit.slice(0, 12)} (${unreadable}); left as it is here and carried by a later save`,
       });
       continue;
     }
@@ -642,34 +640,17 @@ function refuseUncleanable(pass: CleanPass): {
       carried.push(file);
       continue;
     }
+    // THE SAME RULE AS AN UNREADABLE SIDE (planAutocommit): a path this
+    // machine cannot put through its filter is left out of this land and
+    // everything else is carried. Nothing is written for it — git would
+    // otherwise store the raw bytes (#139) — the checkout keeps its copy,
+    // and the next land whose filter works carries it. Blocking here stopped
+    // every later note in a vault (2027-01-01, a git-lfs rule with objects
+    // the machine could not download).
     const filter = filterName(file.attributes);
-    const baseSide = pass.readSide(
-      pass.checkoutHead,
-      file.path,
-      pass.headAttributes.get(file.path),
-    );
-    const oursSide = pass.readSide(
-      pass.baseCommit,
-      file.path,
-      pass.baseAttributes.get(file.path),
-    );
-    const unavailable: ConflictSide[] = [];
-    if (baseSide.kind !== "content") unavailable.push("base");
-    if (oursSide.kind !== "content") unavailable.push("ours");
-    pass.conflicts.push({
+    pass.skipped.push({
       path: file.path,
-      base: baseSide.kind === "content" ? baseSide.content : Buffer.alloc(0),
-      ours: oursSide.kind === "content" ? oursSide.content : Buffer.alloc(0),
-      theirs: file.source,
-      hunks: [
-        `${file.path} cannot be stored through its git filter${filter === undefined ? "" : ` "${filter}"`}: ${problem}`,
-        "git would fall back to the raw bytes; nothing was committed.",
-        "fix the filter (git lfs install, git lfs pull), then land again",
-      ].join("\n"),
-      reason: "filter-failed",
-      oursSha: pass.baseTree.get(file.path)?.sha,
-      theirsSha: contentSha(file.source),
-      unavailable,
+      reason: `cannot be stored through its git filter${filter === undefined ? "" : ` "${filter}"`} (${problem}); left as it is here and carried by a later save`,
     });
     const index = pass.resolved.indexOf(file.path);
     if (index !== -1) pass.resolved.splice(index, 1);

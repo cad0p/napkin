@@ -330,10 +330,20 @@ function printCarried(result: {
   carried: Array<{ path: string; content: Buffer }>;
   applied: Array<{ path: string; outcome: string }>;
   checkout: { state: string; detail?: string; kept?: readonly string[] };
+  skipped?: Array<{ path: string; reason: string }>;
 }): void {
   if (result.carried.length > 0) {
     hint(`carried: ${result.carried.length} file(s)`);
     for (const file of result.carried) hint(`  ${file.path}`);
+  }
+  // WHAT THIS LAND LEFT OUT, IN ITS OWN WORDS (2027-01-01). A path the machine
+  // cannot read or store through its git filters is carried by a later save;
+  // without this line the caller sees a clean land and a path that never moves,
+  // and nobody can say which file waits.
+  const leftOut = result.skipped ?? [];
+  if (leftOut.length > 0) {
+    hint(`left out: ${leftOut.length} file(s)`);
+    for (const one of leftOut) hint(`  ${one.path} (${one.reason})`);
   }
   if (result.applied.length > 0) {
     hint(`ops: ${result.applied.length} applied`);

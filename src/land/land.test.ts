@@ -1628,7 +1628,7 @@ describe("a path under a clean filter (#139)", () => {
   );
 
   lfsTest(
-    "a missing LFS object is refused as a conflict, never merged as a pointer",
+    "a missing LFS object is left out of the land, never merged as a pointer",
     () => {
       const w = world();
       lfs(w.checkout);
@@ -1651,47 +1651,26 @@ describe("a path under a clean filter (#139)", () => {
       );
       write(w.checkout, "assets/d.md", "# D\nbody, local\n");
       writeOps(w, { version: 1, ops: [] });
-      let blocked: LandConflictError | undefined;
-      try {
-        landIt(w);
-      } catch (e) {
-        blocked = e as LandConflictError;
-      }
-      expect(blocked?.conflicts.map((conflict) => conflict.path)).toEqual([
-        "assets/d.md",
-      ]);
-      expect(blocked?.conflicts[0]?.reason).toBe("filter-failed");
-      // Nothing was pushed, and the checkout keeps the session's bytes.
+      // A PATH NOBODY HERE CAN READ IS NOT A DISAGREEMENT (2027-01-01): it is
+      // left out of this land and everything else goes on. Refusing it stopped
+      // every later note of a vault on a piercloud for sixteen hours.
+      const result = landIt(w);
+      expect(result.skipped.map((one) => one.path)).toEqual(["assets/d.md"]);
+      expect(result.skipped[0]?.reason).toContain(
+        "cannot be read through its git filters",
+      );
+      // Nothing was pushed, and the checkout keeps the session's bytes: the
+      // bytes never became a blob, so origin keeps its own pointer.
       expect(branchHead(w.origin as string, "main")).toBe(before);
       expect(read(w.checkout, "assets/d.md")).toBe("# D\nbody, local\n");
-      // A side the filters could not read is a marker, never a 0-byte file
-      // documented as the real side (#139 LOW).
-      const sides = fs
-        .readdirSync(path.join(w.scratch, "land", "conflicts", "assets"))
-        .sort();
-      expect(sides).toEqual([
-        "d.md.base.unavailable",
-        "d.md.hunks",
-        "d.md.ours.unavailable",
-        "d.md.theirs",
-      ]);
-      const state = readState(options(w), "run-1");
-      expect(state?.conflicts[0]?.sideSha?.base).toBeUndefined();
-      expect(state?.conflicts[0]?.sideSha?.ours).toBeUndefined();
-      expect(state?.conflicts[0]?.sideSha?.theirs).toBeDefined();
-      // The marker says what it is; the hunks carry git's own report.
-      expect(
-        fs.readFileSync(
-          path.join(
-            w.scratch,
-            "land",
-            "conflicts",
-            "assets",
-            "d.md.ours.unavailable",
-          ),
-          "utf-8",
-        ),
-      ).toContain("could not be read through its git filters");
+      expect(show(w.origin as string, "main", "assets/d.md")).not.toContain(
+        "body, local",
+      );
+      // No conflict, no sides: a path left out has nothing to settle.
+      expect(fs.existsSync(path.join(w.scratch, "land", "conflicts"))).toBe(
+        false,
+      );
+      expect(readState(options(w), "run-1")).toBeUndefined();
     },
   );
 
@@ -1784,7 +1763,7 @@ describe("a path under a clean filter (#139)", () => {
     expect(smudges).toBe("");
   });
 
-  test("a filter that cannot run is refused, never stored raw", () => {
+  test("a filter that cannot run leaves the path out, never stored raw", () => {
     const w = world();
     git(
       w.checkout,
@@ -1808,17 +1787,9 @@ describe("a path under a clean filter (#139)", () => {
     const before = branchHead(w.origin as string, "main");
     write(w.checkout, "assets/new.md", "# New\nbody\n");
     writeOps(w, { version: 1, ops: [] });
-    let blocked: LandConflictError | undefined;
-    try {
-      landIt(w);
-    } catch (e) {
-      blocked = e as LandConflictError;
-    }
-    expect(blocked?.conflicts.map((conflict) => conflict.path)).toEqual([
-      "assets/new.md",
-    ]);
-    expect(blocked?.conflicts[0]?.reason).toBe("filter-failed");
-    expect(blocked?.conflicts[0]?.detail).toContain("lfs");
+    const result = landIt(w);
+    expect(result.skipped.map((one) => one.path)).toEqual(["assets/new.md"]);
+    expect(result.skipped[0]?.reason).toContain("lfs");
     // The raw bytes never reached origin, and the checkout keeps them.
     expect(branchHead(w.origin as string, "main")).toBe(before);
     expect(
@@ -1827,7 +1798,7 @@ describe("a path under a clean filter (#139)", () => {
     expect(read(w.checkout, "assets/new.md")).toBe("# New\nbody\n");
   });
 
-  test("a filter the base adds is refused when its clean cannot run", () => {
+  test("a filter the base adds leaves the path out when its clean cannot run", () => {
     const w = world();
     write(w.checkout, "wrapped/n.md", "# N\nbody\n");
     pushFrom(w, w.checkout, "a plain note");
@@ -1853,17 +1824,9 @@ describe("a path under a clean filter (#139)", () => {
     const before = branchHead(w.origin as string, "main");
     write(w.checkout, "wrapped/n.md", "# N\nbody, local\n");
     writeOps(w, { version: 1, ops: [] });
-    let blocked: LandConflictError | undefined;
-    try {
-      landIt(w);
-    } catch (e) {
-      blocked = e as LandConflictError;
-    }
-    expect(blocked?.conflicts.map((conflict) => conflict.path)).toEqual([
-      "wrapped/n.md",
-    ]);
-    expect(blocked?.conflicts[0]?.reason).toBe("filter-failed");
-    expect(blocked?.conflicts[0]?.detail).toContain("cleaner");
+    const result = landIt(w);
+    expect(result.skipped.map((one) => one.path)).toEqual(["wrapped/n.md"]);
+    expect(result.skipped[0]?.reason).toContain("cleaner");
     // No raw blob reached origin.
     expect(branchHead(w.origin as string, "main")).toBe(before);
     expect(read(w.checkout, "wrapped/n.md")).toBe("# N\nbody, local\n");
@@ -1872,25 +1835,17 @@ describe("a path under a clean filter (#139)", () => {
   describe("the git floor (#139)", () => {
     afterEach(() => __setGitVersionForTest(undefined));
 
-    test("a git without cat-file --filters refuses a filtered path, naming the version", () => {
+    test("a git without cat-file --filters leaves a filtered path out, naming the version", () => {
       const w = world();
       wrap(w.checkout);
       pushFrom(w, w.checkout, "filter attributes");
       write(w.checkout, "wrapped/a.md", "# A\n\nbody\n");
       writeOps(w, { version: 1, ops: [] });
       __setGitVersionForTest("2.10.0");
-      let blocked: LandConflictError | undefined;
-      try {
-        landIt(w);
-      } catch (e) {
-        blocked = e as LandConflictError;
-      }
-      expect(blocked?.conflicts.map((conflict) => conflict.path)).toEqual([
-        "wrapped/a.md",
-      ]);
-      expect(blocked?.conflicts[0]?.reason).toBe("filter-failed");
-      expect(blocked?.conflicts[0]?.detail).toContain("2.10");
-      expect(blocked?.conflicts[0]?.detail).toContain("2.11");
+      const result = landIt(w);
+      expect(result.skipped.map((one) => one.path)).toEqual(["wrapped/a.md"]);
+      expect(result.skipped[0]?.reason).toContain("2.10");
+      expect(result.skipped[0]?.reason).toContain("2.11");
       expect(read(w.checkout, "wrapped/a.md")).toBe("# A\n\nbody\n");
     });
 
@@ -2012,7 +1967,7 @@ describe("a path under a clean filter (#139)", () => {
       ).toThrow(/Fast-forward the checkout/);
     });
 
-    test("a filter attribute whose driver is unconfigured is refused, never stored raw", () => {
+    test("a filter attribute whose driver is unconfigured leaves the path out, never stored raw", () => {
       const w = world();
       // The .gitattributes of a git-lfs vault, on a machine that never ran
       // `git lfs install`: git silently ignores the undefined driver, so
@@ -2025,18 +1980,12 @@ describe("a path under a clean filter (#139)", () => {
       write(w.checkout, "assets/new.bin", "raw payload one\n");
       writeOps(w, { version: 1, ops: [] });
       const before = branchHead(w.origin as string, "main");
-      let blocked: LandConflictError | undefined;
-      try {
-        landIt(w);
-      } catch (error) {
-        blocked = error as LandConflictError;
-      }
-      expect(blocked?.conflicts.map((conflict) => conflict.path)).toEqual([
+      const leftOut = landIt(w);
+      expect(leftOut.skipped.map((one) => one.path)).toEqual([
         "assets/new.bin",
       ]);
-      expect(blocked?.conflicts[0]?.reason).toBe("filter-failed");
-      expect(blocked?.conflicts[0]?.detail).toContain('"lfs"');
-      expect(blocked?.conflicts[0]?.detail).toContain("git lfs install");
+      expect(leftOut.skipped[0]?.reason).toContain('"lfs"');
+      expect(leftOut.skipped[0]?.reason).toContain("git lfs install");
       expect(branchHead(w.origin as string, "main")).toBe(before);
       expect(read(w.checkout, "assets/new.bin")).toBe("raw payload one\n");
       // The same vault, .md only: the attribute names nothing on that path,
